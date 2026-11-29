@@ -259,16 +259,21 @@ where
 		if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
 			// Errors for a splice no buy awaits, and for a failed RBF round of one negotiated
 			// before, which may still lock.
-			match lsps2_service_handler.splice_failed(counterparty_node_id, channel_id).await {
-				// The channel is free for buys deferred while the splice was pending.
-				Ok(()) => self.request_buys_served(*counterparty_node_id),
-				Err(e) => log_trace!(
+			if let Err(e) =
+				lsps2_service_handler.splice_failed(counterparty_node_id, channel_id).await
+			{
+				log_trace!(
 					self.logger,
 					"LSPS2 service did not fail a buy for the splice of channel {}: {:?}",
 					channel_id,
 					e
-				),
+				);
 			}
+		}
+		// A failed splice may free the channel for buys deferred while it was pending. A client that
+		// disconnected is served once it reconnects, as serving it now would fail its buys back.
+		if self.is_connected(counterparty_node_id) {
+			self.request_buys_served(*counterparty_node_id);
 		}
 	}
 
@@ -292,6 +297,15 @@ where
 					"LSPS2 service failed to handle HTLCIntercepted event: {:?}",
 					e
 				);
+				return;
+			}
+			// A buy's `OpenChannel` is emitted once, so a payment it takes later, e.g., a retry once
+			// its HTLCs expired, is served from here. An offline client is served on reconnecting.
+			if let Some(counterparty_node_id) = lsps2_service_handler
+				.counterparty_awaiting_channel(intercept_scid)
+				.filter(|counterparty_node_id| self.is_connected(counterparty_node_id))
+			{
+				self.request_buys_served(counterparty_node_id);
 			}
 		}
 	}
@@ -547,6 +561,14 @@ where
 		}
 		self.buys_to_serve.lock().expect("lock").insert(counterparty_node_id);
 		self.buys_to_serve_notify.notify_one();
+	}
+
+	fn is_connected(&self, counterparty_node_id: &PublicKey) -> bool {
+		let peer_manager =
+			self.peer_manager.read().expect("lock").as_ref().and_then(|weak| weak.upgrade());
+		peer_manager.is_some_and(|peer_manager| {
+			peer_manager.peer_by_node_id(counterparty_node_id).is_some()
+		})
 	}
 
 	/// Waits for [`Self::request_buys_served`].
