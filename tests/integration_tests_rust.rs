@@ -45,7 +45,7 @@ use ldk_node::config::{
 	ADDRESS_POOL_SIZE, DEFAULT_FULL_SCAN_STOP_GAP,
 };
 use ldk_node::entropy::NodeEntropy;
-use ldk_node::liquidity::LSPS2ServiceConfig;
+use ldk_node::liquidity::{LSPS2ServiceConfig, LSPS2SpliceFallback};
 use ldk_node::payment::{
 	ConfirmationStatus, ForwardedPaymentId, PayerProofOptions, PaymentDetails, PaymentDirection,
 	PaymentKind, PaymentStatus, TransactionType, UnifiedPaymentResult,
@@ -7232,6 +7232,7 @@ async fn do_lsps2_client_service_integration(client_trusts_lsp: bool) {
 		max_client_to_self_delay: 1024,
 		client_trusts_lsp,
 		disable_client_reserve: false,
+		splice_fallback: LSPS2SpliceFallback::OpenChannel,
 	};
 
 	let service_config = random_config();
@@ -7592,6 +7593,7 @@ async fn bolt12_lsps2_client_service_integration() {
 		max_client_to_self_delay: 1024,
 		client_trusts_lsp: true,
 		disable_client_reserve: false,
+		splice_fallback: LSPS2SpliceFallback::OpenChannel,
 	};
 
 	let service_config = random_config();
@@ -8065,6 +8067,7 @@ async fn lsps2_client_trusts_lsp() {
 		max_client_to_self_delay: 1024,
 		client_trusts_lsp: true,
 		disable_client_reserve: false,
+		splice_fallback: LSPS2SpliceFallback::OpenChannel,
 	};
 
 	let service_config = random_config();
@@ -8238,6 +8241,7 @@ async fn lsps2_lsp_trusts_client_but_client_does_not_claim() {
 		max_client_to_self_delay: 1024,
 		client_trusts_lsp: false,
 		disable_client_reserve: false,
+		splice_fallback: LSPS2SpliceFallback::OpenChannel,
 	};
 
 	let service_config = random_config();
@@ -8357,6 +8361,7 @@ async fn setup_lsps2_nodes<S: PaginatedKVStore + Send + Sync + 'static>(
 		service_funds_sat,
 		client_trusts_0conf,
 		Lsps2Channels::Anchors,
+		LSPS2SpliceFallback::OpenChannel,
 		None,
 	)
 	.await
@@ -8395,7 +8400,7 @@ impl Lsps2Channels {
 /// `service_logs` if given.
 async fn setup_lsps2_nodes_with<S: PaginatedKVStore + Send + Sync + 'static>(
 	bitcoind: &BitcoinD, electrsd: &ElectrsD, service_store: S, service_funds_sat: u64,
-	client_trusts_0conf: bool, channels: Lsps2Channels,
+	client_trusts_0conf: bool, channels: Lsps2Channels, splice_fallback: LSPS2SpliceFallback,
 	service_logs: Option<Arc<CollectingLogWriter>>,
 ) -> (TestNode, TestNode, TestNode) {
 	let spliceable = channels.spliceable();
@@ -8412,6 +8417,7 @@ async fn setup_lsps2_nodes_with<S: PaginatedKVStore + Send + Sync + 'static>(
 		max_client_to_self_delay: 1024,
 		client_trusts_lsp: false,
 		disable_client_reserve: spliceable,
+		splice_fallback,
 	};
 
 	let mut service_config = random_config();
@@ -8699,6 +8705,7 @@ async fn lsps2_service_splices_later_buys_into_the_clients_channel() {
 		10_000_000,
 		true,
 		Lsps2Channels::Spliceable,
+		LSPS2SpliceFallback::OpenChannel,
 		None,
 	)
 	.await;
@@ -8744,6 +8751,7 @@ async fn lsps2_service_fails_payment_if_it_cannot_fund_a_splice() {
 		250_000,
 		true,
 		Lsps2Channels::Spliceable,
+		LSPS2SpliceFallback::OpenChannel,
 		None,
 	)
 	.await;
@@ -8783,6 +8791,36 @@ async fn lsps2_service_fails_payment_if_it_cannot_fund_a_splice() {
 
 #[cfg(feature = "chain-bitcoind")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps2_service_fails_back_a_buy_it_cannot_splice_when_so_configured() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
+	let service_logs = Arc::new(CollectingLogWriter::new());
+	let (service_node, client_node, payer_node) = setup_lsps2_nodes_with(
+		&bitcoind,
+		&electrsd,
+		service_store,
+		10_000_000,
+		true,
+		Lsps2Channels::Spliceable,
+		LSPS2SpliceFallback::FailPayment,
+		Some(Arc::clone(&service_logs)),
+	)
+	.await;
+	// The first buy still opens the client's channel.
+	open_first_jit_channel(&service_node, &client_node, &payer_node, 100_000_000).await;
+
+	// A splice does not raise the HTLC maximum, which the channel's value bounds at its open.
+	let amount_msat = 300_000_000;
+	assert!(client_node.list_channels()[0].channel_value_sats < amount_msat / 1000);
+	pay_jit_invoice(&client_node, &payer_node, amount_msat);
+	expect_event!(payer_node, PaymentFailed);
+	assert_logged(&service_logs, "beside its channel: AboveHtlcMaximum").await;
+	assert_eq!(client_node.list_channels().len(), 1);
+	assert_eq!(service_node.next_event(), None);
+}
+
+#[cfg(feature = "chain-bitcoind")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn lsps2_service_forwards_a_spliced_buy_after_restarting_before_the_lock() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	// The client doesn't trust the service's unconfirmed funding, so the splice locks only once
@@ -8795,6 +8833,7 @@ async fn lsps2_service_forwards_a_spliced_buy_after_restarting_before_the_lock()
 		10_000_000,
 		false,
 		Lsps2Channels::Spliceable,
+		LSPS2SpliceFallback::OpenChannel,
 		None,
 	)
 	.await;
@@ -8957,6 +8996,7 @@ async fn lsps2_service_splices_concurrent_buys_of_a_client_one_at_a_time() {
 		10_000_000,
 		false,
 		Lsps2Channels::Spliceable,
+		LSPS2SpliceFallback::OpenChannel,
 		Some(Arc::clone(&service_logs)),
 	)
 	.await;
@@ -9011,6 +9051,7 @@ async fn lsps2_service_splices_a_buy_made_while_the_jit_channel_is_pending() {
 		10_000_000,
 		false,
 		Lsps2Channels::Spliceable,
+		LSPS2SpliceFallback::OpenChannel,
 		Some(Arc::clone(&service_logs)),
 	)
 	.await;
@@ -9061,6 +9102,7 @@ async fn lsps2_service_splices_two_clients_at_once_from_disjoint_inputs() {
 		10_000_000,
 		false,
 		Lsps2Channels::Spliceable,
+		LSPS2SpliceFallback::OpenChannel,
 		None,
 	)
 	.await;
@@ -9147,6 +9189,7 @@ async fn lsps2_service_fails_payment_if_its_coins_are_unconfirmed() {
 		10_000_000,
 		true,
 		Lsps2Channels::Spliceable,
+		LSPS2SpliceFallback::OpenChannel,
 		Some(Arc::clone(&service_logs)),
 	)
 	.await;
@@ -10081,6 +10124,7 @@ async fn do_lsps2_multi_lsp_picks_cheapest(
 		max_client_to_self_delay: 1024,
 		client_trusts_lsp: true,
 		disable_client_reserve: false,
+		splice_fallback: LSPS2SpliceFallback::OpenChannel,
 	};
 	let cheap_node_config = random_config();
 	setup_builder!(cheap_builder, cheap_node_config.node_config);
@@ -10104,6 +10148,7 @@ async fn do_lsps2_multi_lsp_picks_cheapest(
 		max_client_to_self_delay: 1024,
 		client_trusts_lsp: true,
 		disable_client_reserve: false,
+		splice_fallback: LSPS2SpliceFallback::OpenChannel,
 	};
 	let expensive_node_config = random_config();
 	setup_builder!(expensive_builder, expensive_node_config.node_config);
@@ -10388,6 +10433,7 @@ async fn lsps2_service_funding_fee_does_not_spend_anchor_reserve() {
 		max_client_to_self_delay: 1024,
 		client_trusts_lsp: false,
 		disable_client_reserve: false,
+		splice_fallback: LSPS2SpliceFallback::OpenChannel,
 	};
 
 	let service_config = random_config();

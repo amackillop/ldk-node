@@ -72,7 +72,8 @@ where
 /// LSP-trusts-client, and the channel can carry the payment: LDK fixes the most a channel carries
 /// in flight when it opens, and a splice does not raise it. A buy whose only channel is not yet
 /// usable, or whose HTLCs in flight leave no room for the payment, waits for it. Otherwise a new
-/// channel is opened, as for a client without one.
+/// channel is opened beside it, as for a client without one, or the payment is failed back, as
+/// [`LSPS2ServiceConfig::splice_fallback`] says.
 ///
 /// See [bLIP-52 / LSPS2] for more information.
 ///
@@ -133,6 +134,26 @@ pub struct LSPS2ServiceConfig {
 	///
 	/// [`Node::open_0reserve_channel`]: crate::Node::open_0reserve_channel
 	pub disable_client_reserve: bool,
+	/// What to do with a buy from a client that has a channel with us, when the buy can't be
+	/// spliced into it: the client lacks `option_splice`, [`Self::client_trusts_lsp`] is set, or
+	/// no channel can carry the payment. A client with no channel, or only ones shutting down,
+	/// always gets one opened.
+	///
+	/// With [`LSPS2SpliceFallback::FailPayment`] and [`Self::client_trusts_lsp`] both set, every
+	/// buy from a client that has a channel fails.
+	pub splice_fallback: LSPS2SpliceFallback,
+}
+
+/// What the LSPS2 service does with a buy it can't splice into a channel the client has.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum LSPS2SpliceFallback {
+	/// Fail the buy's payment back, leaving the client one channel. A retry fails the same way
+	/// unless the reason has changed, e.g., the client reconnected signaling `option_splice`.
+	FailPayment,
+	/// Open a new channel beside the client's, as for a client without one.
+	#[default]
+	OpenChannel,
 }
 
 impl<L: Deref> LSPS2ServiceLiquiditySource<L>
@@ -638,6 +659,7 @@ where
 		let plan = plan_jit_liquidity(
 			peer.init_features.supports_splicing(),
 			service_config.client_trusts_lsp,
+			service_config.splice_fallback,
 			buy.amt_to_forward_msat,
 			&client_channels,
 		);
@@ -649,7 +671,17 @@ where
 			plan,
 		);
 		match plan {
-			JitLiquidityPlan::Open(_) => {
+			JitLiquidityPlan::FailBack(reason) => {
+				log_info!(
+					self.logger,
+					"Failing LSPS2 buy {} of {} back rather than opening a channel beside its channel: {:?}",
+					buy.user_channel_id,
+					their_network_key,
+					reason,
+				);
+				self.fail_channel_open(their_network_key, buy.user_channel_id).await
+			},
+			JitLiquidityPlan::Open | JitLiquidityPlan::OpenBeside(_) => {
 				self.open_jit_channel(
 					*their_network_key,
 					peer.init_features,
@@ -960,11 +992,15 @@ fn client_channel_state(
 	}
 }
 
-/// How the LSPS2 service provides the liquidity for a buy.
+/// How the LSPS2 service serves a buy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum JitLiquidityPlan {
-	/// Open a new channel to the client.
-	Open(OpenReason),
+	/// Fail the buy's payment back rather than open a channel beside the client's.
+	FailBack(NoSpliceReason),
+	/// Open a channel to a client that has none, or only ones shutting down.
+	Open,
+	/// Open a new channel beside the client's.
+	OpenBeside(NoSpliceReason),
 	/// Splice the liquidity into this channel with the client.
 	Splice(ChannelId),
 	/// Wait for this channel with the client to become usable, or for its HTLCs in flight to
@@ -972,9 +1008,9 @@ pub(crate) enum JitLiquidityPlan {
 	WaitFor(ChannelId),
 }
 
-/// Why a buy is served by opening a new channel rather than by a splice.
+/// Why a buy from a client with a channel is not spliced into it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OpenReason {
+pub(crate) enum NoSpliceReason {
 	/// No channel can carry the amount to forward, now or once it is usable. A splice does not
 	/// raise the client's `max_htlc_value_in_flight_msat`, which LDK fixes at the channel's open.
 	AboveHtlcMaximum,
@@ -983,8 +1019,6 @@ pub(crate) enum OpenReason {
 	/// The client-trusts-LSP model withholds the funding transaction until the client claims,
 	/// but LDK broadcasts a splice transaction as soon as `tx_signatures` are exchanged.
 	ClientTrustsLsp,
-	/// We have no channel with the client that is not shutting down.
-	NoChannel,
 }
 
 /// A channel with the client, as far as splicing a buy into it is concerned.
@@ -1015,27 +1049,32 @@ pub(crate) enum ClientChannelState {
 	Usable { outbound_htlc_maximum_msat: u64, outbound_htlcs_msat: u64 },
 }
 
-/// Chooses how to provide the liquidity for a buy forwarding `amt_to_forward_msat` to a client
-/// we have `channels` with.
+/// Chooses how to serve a buy forwarding `amt_to_forward_msat` to a client we have `channels`
+/// with.
 ///
-/// A client that can't be spliced with, as it lacks `option_splice` or the service uses the
-/// client-trusts-LSP model, gets a new channel. Otherwise we splice into a usable channel with
-/// room for the payment, and wait for a pending channel that may have room or a usable one whose
-/// HTLCs in flight fill it, rather than open a second channel beside it. Among several, we prefer
-/// the largest and then the lowest channel id. We open a new channel when no channel exists or none
-/// can carry the payment.
+/// A client with no channel, or only ones shutting down, gets one opened. Otherwise we splice into
+/// a usable channel with room for the payment, and wait for a pending channel that may have room
+/// or a usable one whose HTLCs in flight fill it. A buy that can't be spliced, as the client lacks
+/// `option_splice`, the service uses the client-trusts-LSP model, or no channel can carry the
+/// payment, gets a channel opened beside the client's or its payment failed back, as
+/// `splice_fallback` says. Among several channels, we prefer the largest and then the lowest
+/// channel id.
 pub(crate) fn plan_jit_liquidity(
-	client_supports_splicing: bool, client_trusts_lsp: bool, amt_to_forward_msat: u64,
-	channels: &[ClientChannel],
+	client_supports_splicing: bool, client_trusts_lsp: bool, splice_fallback: LSPS2SpliceFallback,
+	amt_to_forward_msat: u64, channels: &[ClientChannel],
 ) -> JitLiquidityPlan {
 	if channels.iter().all(|channel| channel.state == ClientChannelState::ShuttingDown) {
-		return JitLiquidityPlan::Open(OpenReason::NoChannel);
+		return JitLiquidityPlan::Open;
 	}
+	let fall_back = |reason| match splice_fallback {
+		LSPS2SpliceFallback::FailPayment => JitLiquidityPlan::FailBack(reason),
+		LSPS2SpliceFallback::OpenChannel => JitLiquidityPlan::OpenBeside(reason),
+	};
 	if !client_supports_splicing {
-		return JitLiquidityPlan::Open(OpenReason::ClientLacksSplicing);
+		return fall_back(NoSpliceReason::ClientLacksSplicing);
 	}
 	if client_trusts_lsp {
-		return JitLiquidityPlan::Open(OpenReason::ClientTrustsLsp);
+		return fall_back(NoSpliceReason::ClientTrustsLsp);
 	}
 
 	let preference =
@@ -1062,7 +1101,7 @@ pub(crate) fn plan_jit_liquidity(
 	if let Some(channel) = channels.iter().filter(may_have_room).max_by_key(preference) {
 		return JitLiquidityPlan::WaitFor(channel.channel_id);
 	}
-	JitLiquidityPlan::Open(OpenReason::AboveHtlcMaximum)
+	fall_back(NoSpliceReason::AboveHtlcMaximum)
 }
 
 #[cfg(test)]
@@ -1096,7 +1135,11 @@ mod tests {
 	}
 
 	fn plan(channels: &[ClientChannel]) -> JitLiquidityPlan {
-		plan_jit_liquidity(true, false, AMOUNT_MSAT, channels)
+		plan_jit_liquidity(true, false, LSPS2SpliceFallback::OpenChannel, AMOUNT_MSAT, channels)
+	}
+
+	fn plan_failing_back(channels: &[ClientChannel]) -> JitLiquidityPlan {
+		plan_jit_liquidity(true, false, LSPS2SpliceFallback::FailPayment, AMOUNT_MSAT, channels)
 	}
 
 	#[test]
@@ -1135,13 +1178,13 @@ mod tests {
 
 	#[test]
 	fn a_client_without_a_channel_gets_one_opened() {
-		assert_eq!(plan(&[]), JitLiquidityPlan::Open(OpenReason::NoChannel));
+		assert_eq!(plan(&[]), JitLiquidityPlan::Open);
 	}
 
 	#[test]
 	fn a_channel_shutting_down_is_not_spliced_into() {
 		let closing = with_state(1, 100_000, ClientChannelState::ShuttingDown);
-		assert_eq!(plan(&[closing]), JitLiquidityPlan::Open(OpenReason::NoChannel));
+		assert_eq!(plan(&[closing]), JitLiquidityPlan::Open);
 	}
 
 	#[test]
@@ -1152,25 +1195,28 @@ mod tests {
 
 	#[test]
 	fn a_client_without_option_splice_gets_a_channel_opened() {
+		let open = LSPS2SpliceFallback::OpenChannel;
 		assert_eq!(
-			plan_jit_liquidity(false, false, AMOUNT_MSAT, &[usable(1, 100_000)]),
-			JitLiquidityPlan::Open(OpenReason::ClientLacksSplicing)
+			plan_jit_liquidity(false, false, open, AMOUNT_MSAT, &[usable(1, 100_000)]),
+			JitLiquidityPlan::OpenBeside(NoSpliceReason::ClientLacksSplicing)
 		);
 	}
 
 	#[test]
 	fn a_client_without_option_splice_gets_a_channel_opened_beside_a_pending_one() {
+		let open = LSPS2SpliceFallback::OpenChannel;
 		assert_eq!(
-			plan_jit_liquidity(false, false, AMOUNT_MSAT, &[pending(1, 100_000)]),
-			JitLiquidityPlan::Open(OpenReason::ClientLacksSplicing)
+			plan_jit_liquidity(false, false, open, AMOUNT_MSAT, &[pending(1, 100_000)]),
+			JitLiquidityPlan::OpenBeside(NoSpliceReason::ClientLacksSplicing)
 		);
 	}
 
 	#[test]
 	fn the_client_trusts_lsp_model_opens_a_channel() {
+		let open = LSPS2SpliceFallback::OpenChannel;
 		assert_eq!(
-			plan_jit_liquidity(true, true, AMOUNT_MSAT, &[usable(1, 100_000)]),
-			JitLiquidityPlan::Open(OpenReason::ClientTrustsLsp)
+			plan_jit_liquidity(true, true, open, AMOUNT_MSAT, &[usable(1, 100_000)]),
+			JitLiquidityPlan::OpenBeside(NoSpliceReason::ClientTrustsLsp)
 		);
 	}
 
@@ -1184,7 +1230,56 @@ mod tests {
 				outbound_htlcs_msat: 0,
 			},
 		);
-		assert_eq!(plan(&[channel]), JitLiquidityPlan::Open(OpenReason::AboveHtlcMaximum));
+		assert_eq!(
+			plan(&[channel]),
+			JitLiquidityPlan::OpenBeside(NoSpliceReason::AboveHtlcMaximum)
+		);
+	}
+
+	#[test]
+	fn a_buy_that_cant_be_spliced_fails_back_when_so_configured() {
+		let fail_payment = LSPS2SpliceFallback::FailPayment;
+		let channel = usable(1, 100_000);
+		assert_eq!(
+			plan_jit_liquidity(false, false, fail_payment, AMOUNT_MSAT, &[channel]),
+			JitLiquidityPlan::FailBack(NoSpliceReason::ClientLacksSplicing)
+		);
+		assert_eq!(
+			plan_jit_liquidity(true, true, fail_payment, AMOUNT_MSAT, &[channel]),
+			JitLiquidityPlan::FailBack(NoSpliceReason::ClientTrustsLsp)
+		);
+		let full = with_state(
+			1,
+			1_000_000,
+			ClientChannelState::Usable {
+				outbound_htlc_maximum_msat: AMOUNT_MSAT - 1,
+				outbound_htlcs_msat: 0,
+			},
+		);
+		assert_eq!(
+			plan_failing_back(&[full]),
+			JitLiquidityPlan::FailBack(NoSpliceReason::AboveHtlcMaximum)
+		);
+	}
+
+	#[test]
+	fn failing_back_leaves_a_client_without_a_channel_one_opened() {
+		let closing = with_state(1, 100_000, ClientChannelState::ShuttingDown);
+		assert_eq!(plan_failing_back(&[]), JitLiquidityPlan::Open);
+		assert_eq!(plan_failing_back(&[closing]), JitLiquidityPlan::Open);
+	}
+
+	#[test]
+	fn failing_back_still_splices_or_waits() {
+		let channel = usable(1, 100_000);
+		assert_eq!(plan_failing_back(&[channel]), JitLiquidityPlan::Splice(channel.channel_id));
+		let channel = pending(1, 100_000);
+		assert_eq!(plan_failing_back(&[channel]), JitLiquidityPlan::WaitFor(channel.channel_id));
+	}
+
+	#[test]
+	fn the_fallback_opens_a_channel_by_default() {
+		assert_eq!(LSPS2SpliceFallback::default(), LSPS2SpliceFallback::OpenChannel);
 	}
 
 	#[test]
@@ -1268,7 +1363,10 @@ mod tests {
 			100_000,
 			ClientChannelState::Pending { outbound_htlc_maximum_msat: Some(AMOUNT_MSAT - 1) },
 		);
-		assert_eq!(plan(&[channel]), JitLiquidityPlan::Open(OpenReason::AboveHtlcMaximum));
+		assert_eq!(
+			plan(&[channel]),
+			JitLiquidityPlan::OpenBeside(NoSpliceReason::AboveHtlcMaximum)
+		);
 	}
 
 	#[test]
