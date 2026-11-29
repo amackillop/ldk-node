@@ -927,12 +927,13 @@ fn client_channel(details: &ChannelDetails) -> ClientChannel {
 	}
 }
 
-/// Whether an HTLC to the client counts against its `max_htlc_value_in_flight_msat`. As in LDK's own
-/// check, it stops counting once the client has resolved it and we have revoked the commitment
-/// that held it.
+/// Whether an HTLC to the client counts against its `max_htlc_value_in_flight_msat`. It counts from
+/// when LDK queues it for the channel and, as in LDK's own check, stops once the client has
+/// resolved it and we have revoked the commitment that held it.
 fn counts_against_htlc_maximum(state: Option<&OutboundHTLCStateDetails>) -> bool {
 	match state {
 		None
+		| Some(OutboundHTLCStateDetails::AwaitingForward)
 		| Some(OutboundHTLCStateDetails::AwaitingRemoteRevokeToAdd)
 		| Some(OutboundHTLCStateDetails::Committed) => true,
 		Some(OutboundHTLCStateDetails::AwaitingRemoteRevokeToRemoveFailure)
@@ -1227,9 +1228,10 @@ mod tests {
 	}
 
 	#[test]
-	fn htlcs_count_against_the_htlc_maximum_until_the_client_removes_them() {
+	fn htlcs_count_against_the_htlc_maximum_from_queued_until_the_client_removes_them() {
 		for state in [
 			None,
+			Some(OutboundHTLCStateDetails::AwaitingForward),
 			Some(OutboundHTLCStateDetails::AwaitingRemoteRevokeToAdd),
 			Some(OutboundHTLCStateDetails::Committed),
 		] {

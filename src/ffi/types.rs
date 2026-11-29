@@ -1826,6 +1826,13 @@ pub enum OutboundHTLCStateDetails {
 	/// returning revoke_and_ack. We are awaiting the appropriate revoke_and_ack's from the remote
 	/// for the removal from its commitment transaction.
 	AwaitingRemoteRevokeToRemoveFailure,
+	/// The HTLC is queued to be forwarded over this channel, and will be added to it once pending
+	/// HTLC forwards are next processed. It may instead be failed back, or forwarded over another
+	/// channel with the same counterparty.
+	///
+	/// While forwards are being processed, an HTLC taken from the queue but not yet added to the
+	/// channel is not listed, and one added meanwhile may be listed both in this state and as added.
+	AwaitingForward,
 }
 
 /// Exposes details around pending outbound HTLCs.
@@ -1836,7 +1843,8 @@ pub struct OutboundHTLCDetails {
 	/// They are unique per channel and inbound/outbound direction, unless an HTLC was only announced
 	/// and not part of any commitment transaction.
 	///
-	/// Not present when we are awaiting a remote revocation and the HTLC is not added yet.
+	/// Not present when we are awaiting a remote revocation and the HTLC is not added yet, or when
+	/// it is [`OutboundHTLCStateDetails::AwaitingForward`].
 	pub htlc_id: Option<u64>,
 	/// The amount in msat.
 	pub amount_msat: u64,
