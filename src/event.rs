@@ -1205,6 +1205,19 @@ where
 								counterparty_node_id,
 								channel_id: ChannelId::v1_from_funding_outpoint(funding_txo),
 							};
+							if let Err(ReplayEvent()) = self
+								.liquidity_source
+								.lsps2_service()
+								.handle_channel_open_initiated(
+									&counterparty_node_id,
+									user_channel_id,
+									&channel.channel_id,
+								)
+								.await
+							{
+								release_unused_funding(final_tx).await;
+								return Err(ReplayEvent());
+							}
 							let facts = ChannelTxFacts::new(txid)
 								.with_outputs(
 									&channel,
@@ -2010,7 +2023,11 @@ where
 				};
 
 				match self.event_queue.add_event(event).await {
-					Ok(_) => return Ok(()),
+					Ok(_) => {
+						// Settling an outbound HTLC may free room for a deferred LSPS2 buy.
+						self.liquidity_source.lsps2_service().request_all_pending_buys_served();
+						return Ok(());
+					},
 					Err(e) => {
 						log_error!(self.logger, "Failed to push to event queue: {}", e);
 						return Err(ReplayEvent());
@@ -2064,7 +2081,11 @@ where
 				);
 				let event = Event::PaymentFailed { payment_id, payment_hash, reason };
 				match self.event_queue.add_event(event).await {
-					Ok(_) => return Ok(()),
+					Ok(_) => {
+						// Failing an outbound HTLC may free room for a deferred LSPS2 buy.
+						self.liquidity_source.lsps2_service().request_all_pending_buys_served();
+						return Ok(());
+					},
 					Err(e) => {
 						log_error!(self.logger, "Failed to push to event queue: {}", e);
 						return Err(ReplayEvent());
@@ -2111,7 +2132,7 @@ where
 				self.liquidity_source
 					.lsps2_service()
 					.handle_htlc_handling_failed(failure_type, &prev_htlcs)
-					.await;
+					.await?;
 			},
 			LdkEvent::SpendableOutputs { outputs, channel_id, counterparty_node_id } => {
 				let spendable_outpoints = sweepable_outpoints(&outputs);
@@ -2388,7 +2409,7 @@ where
 							&prev_htlcs,
 							skimmed_fee_msat.unwrap_or(0),
 						)
-						.await;
+						.await?;
 				}
 
 				self.forwarding_store
@@ -2577,7 +2598,7 @@ where
 						&counterparty_node_id,
 						user_splice_id,
 					)
-					.await;
+					.await?;
 
 				// A buy may have waited for this channel, or for its splice to lock.
 				self.liquidity_source.lsps2_service().request_buys_served(counterparty_node_id);
@@ -2684,6 +2705,12 @@ where
 					None
 				};
 
+				// Replay-safe via `channel_open_failed_for_channel`, so run before queuing the event.
+				self.liquidity_source
+					.lsps2_service()
+					.handle_channel_closed(user_channel_id, channel_id, &counterparty_node_id)
+					.await?;
+
 				let event = Event::ChannelClosed {
 					channel_id,
 					user_channel_id: UserChannelId(user_channel_id),
@@ -2699,12 +2726,6 @@ where
 					},
 				};
 
-				// We only tell the LSPS2 service once the event can't be replayed anymore, as it
-				// would otherwise fail the HTLCs of a payment retried in the meantime.
-				self.liquidity_source
-					.lsps2_service()
-					.handle_channel_closed(user_channel_id, channel_id, &counterparty_node_id)
-					.await;
 				// A buy deferred for this channel is planned again without it.
 				self.liquidity_source.lsps2_service().request_buys_served(counterparty_node_id);
 
@@ -2815,7 +2836,7 @@ where
 						payment_hash,
 						inbound_amount_msat,
 					)
-					.await;
+					.await?;
 			},
 			LdkEvent::InvoiceReceived { .. } => {
 				debug_assert!(false, "We currently don't handle BOLT12 invoices manually, so this event should never be emitted.");
@@ -3162,7 +3183,7 @@ where
 				self.liquidity_source
 					.lsps2_service()
 					.handle_splice_negotiated(&counterparty_node_id, &channel_id, user_splice_id)
-					.await;
+					.await?;
 
 				let event = Event::SpliceNegotiated {
 					channel_id,
@@ -3228,7 +3249,7 @@ where
 						&reason,
 						user_splice_id,
 					)
-					.await;
+					.await?;
 
 				let parameters =
 					contribution.as_ref().map(|c| SpliceParameters::from(c.contribution()));

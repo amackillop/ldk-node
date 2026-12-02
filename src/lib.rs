@@ -445,6 +445,7 @@ impl Node {
 			}
 		}
 		self.liquidity_source.lsps2_service().apply_channel_splice_min_depths();
+		self.runtime.block_on(self.liquidity_source.lsps2_service().reconcile_on_startup())?;
 
 		// Synchronize Lightning chain state before peers or event processing can act on stale
 		// confirmations. Each restored ChannelMonitor may have been persisted at a different tip.

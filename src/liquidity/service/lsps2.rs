@@ -14,7 +14,9 @@ use std::time::Duration;
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::{Amount, Transaction};
 use chrono::Utc;
-use lightning::events::{HTLCHandlingFailureType, InboundHTLCLocator, NegotiationFailureReason};
+use lightning::events::{
+	HTLCHandlingFailureType, InboundHTLCLocator, NegotiationFailureReason, ReplayEvent,
+};
 use lightning::ln::channel_state::{
 	ChannelDetails, ChannelShutdownState, OutboundHTLCStateDetails,
 };
@@ -29,7 +31,7 @@ use lightning_liquidity::lsps0::ser::LSPSDateTime;
 use lightning_liquidity::lsps2::event::LSPS2ServiceEvent;
 use lightning_liquidity::lsps2::msgs::LSPS2RawOpeningFeeParams;
 use lightning_liquidity::lsps2::service::{
-	BuyAwaitingChannel, LSPS2ServiceConfig as LdkLSPS2ServiceConfig,
+	BuyAwaitingChannel, LSPS2ServiceConfig as LdkLSPS2ServiceConfig, LSPS2ServiceError,
 };
 use lightning_types::features::InitFeatures;
 use lightning_types::payment::PaymentHash;
@@ -41,7 +43,7 @@ use crate::fee_estimator::{
 };
 use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger};
 use crate::types::{ChannelManager, KeysManager, LiquidityManager, PeerManager, Wallet};
-use crate::{total_anchor_channels_reserve_sats, Config};
+use crate::{total_anchor_channels_reserve_sats, Config, Error};
 
 const LSPS2_GETINFO_REQUEST_EXPIRY: Duration = Duration::from_secs(60 * 60 * 48);
 const LSPS2_CHANNEL_CLTV_EXPIRY_DELTA: u32 = 72;
@@ -224,6 +226,67 @@ where
 		}
 	}
 
+	/// Reconciles persisted LSPS2 splice state against `ChannelManager` on startup and cancels
+	/// any unnegotiated pending splice before peers reconnect.
+	pub(crate) async fn reconcile_on_startup(&self) -> Result<(), Error> {
+		let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() else {
+			return Ok(());
+		};
+		match lsps2_service_handler.reconcile_on_startup().await {
+			Ok(()) => {},
+			Err(LSPS2ServiceError::InvalidState(e)) => {
+				log_error!(
+					self.logger,
+					"LSPS2 startup reconciliation reported invalid state: {}",
+					e
+				);
+			},
+			Err(LSPS2ServiceError::PersistenceFailed(e)) => {
+				log_error!(self.logger, "Failed to persist LSPS2 startup reconciliation: {}", e);
+				return Err(Error::PersistenceFailed);
+			},
+		}
+
+		for ps in lsps2_service_handler.pending_splices(None) {
+			if !ps.negotiated {
+				if let Err(e) = self.channel_manager.cancel_funding_contributed_for(
+					&ps.channel_id,
+					&ps.counterparty_node_id,
+					ps.user_splice_id,
+				) {
+					log_debug!(
+						self.logger,
+						"Did not cancel pending LSPS2 splice {} on channel {} at startup: {:?}",
+						ps.user_splice_id,
+						ps.channel_id,
+						e,
+					);
+				}
+			}
+		}
+
+		self.request_all_pending_buys_served();
+		Ok(())
+	}
+
+	/// Wakes buy-serving for every counterparty with a live channel and buys awaiting liquidity.
+	pub(crate) fn request_all_pending_buys_served(&self) {
+		let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() else {
+			return;
+		};
+		let counterparties: HashSet<PublicKey> = self
+			.channel_manager
+			.list_channels()
+			.into_iter()
+			.map(|channel| channel.counterparty.node_id)
+			.collect();
+		for counterparty_node_id in counterparties {
+			if !lsps2_service_handler.buys_awaiting_channel(&counterparty_node_id).is_empty() {
+				self.request_buys_served(counterparty_node_id);
+			}
+		}
+	}
+
 	pub(crate) fn lsps2_channel_needs_manual_broadcast(
 		&self, counterparty_node_id: PublicKey, user_channel_id: u128,
 	) -> bool {
@@ -293,10 +356,42 @@ where
 		}
 	}
 
+	pub(crate) async fn handle_channel_open_initiated(
+		&self, counterparty_node_id: &PublicKey, user_channel_id: u128, channel_id: &ChannelId,
+	) -> Result<(), ReplayEvent> {
+		if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
+			if let Err(e) = lsps2_service_handler
+				.channel_open_initiated(counterparty_node_id, user_channel_id, channel_id)
+				.await
+			{
+				match e {
+					LSPS2ServiceError::InvalidState(e) => {
+						log_trace!(
+							self.logger,
+							"LSPS2 service did not record channel_open_initiated for channel {}: {}",
+							channel_id,
+							e
+						);
+					},
+					LSPS2ServiceError::PersistenceFailed(e) => {
+						log_error!(
+							self.logger,
+							"LSPS2 service failed to persist channel_open_initiated for channel {}: {}",
+							channel_id,
+							e
+						);
+						return Err(ReplayEvent());
+					},
+				}
+			}
+		}
+		Ok(())
+	}
+
 	pub(crate) async fn handle_channel_ready(
 		&self, user_channel_id: u128, channel_id: &ChannelId, counterparty_node_id: &PublicKey,
 		user_splice_id: Option<u128>,
-	) {
+	) -> Result<(), ReplayEvent> {
 		if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
 			if let Err(e) = lsps2_service_handler
 				.channel_ready(user_channel_id, channel_id, counterparty_node_id, user_splice_id)
@@ -307,14 +402,16 @@ where
 					"LSPS2 service failed to handle ChannelReady event: {:?}",
 					e
 				);
+				return lsps2_error_to_replay(&e);
 			}
 		}
+		Ok(())
 	}
 
 	pub(crate) async fn handle_splice_negotiated(
 		&self, counterparty_node_id: &PublicKey, channel_id: &ChannelId,
 		user_splice_id: Option<u128>,
-	) {
+	) -> Result<(), ReplayEvent> {
 		if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
 			if let Err(e) = lsps2_service_handler
 				.splice_negotiated(counterparty_node_id, channel_id, user_splice_id)
@@ -326,14 +423,16 @@ where
 					channel_id,
 					e
 				);
+				return lsps2_error_to_replay(&e);
 			}
 		}
+		Ok(())
 	}
 
 	pub(crate) async fn handle_splice_negotiation_failed(
 		&self, counterparty_node_id: &PublicKey, channel_id: &ChannelId,
 		reason: &NegotiationFailureReason, user_splice_id: Option<u128>,
-	) {
+	) -> Result<(), ReplayEvent> {
 		if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
 			let res = match reason {
 				NegotiationFailureReason::CannotInitiateRbf
@@ -360,16 +459,18 @@ where
 					channel_id,
 					e
 				);
+				lsps2_error_to_replay(&e)?;
 			}
 		}
 		// A failed splice may free the channel for buys deferred while it was pending.
 		self.request_buys_served(*counterparty_node_id);
+		Ok(())
 	}
 
 	pub(crate) async fn handle_htlc_intercepted(
 		&self, intercept_scid: u64, intercept_id: InterceptId, expected_outbound_amount_msat: u64,
 		payment_hash: PaymentHash, inbound_amount_msat: u64,
-	) {
+	) -> Result<(), ReplayEvent> {
 		if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
 			if let Err(e) = lsps2_service_handler
 				.htlc_intercepted(
@@ -386,7 +487,7 @@ where
 					"LSPS2 service failed to handle HTLCIntercepted event: {:?}",
 					e
 				);
-				return;
+				return lsps2_error_to_replay(&e);
 			}
 			// A buy's `OpenChannel` is emitted once, so a payment it takes later, e.g., a retry once
 			// its HTLCs expired, is served from here.
@@ -396,11 +497,12 @@ where
 				self.request_buys_served(counterparty_node_id);
 			}
 		}
+		Ok(())
 	}
 
 	pub(crate) async fn handle_htlc_handling_failed(
 		&self, failure_type: HTLCHandlingFailureType, prev_htlcs: &[InboundHTLCLocator],
-	) {
+	) -> Result<(), ReplayEvent> {
 		let next_node_id = match &failure_type {
 			HTLCHandlingFailureType::Forward { node_id, .. } => *node_id,
 			_ => None,
@@ -414,18 +516,20 @@ where
 					"LSPS2 service failed to handle HTLCHandlingFailed event: {:?}",
 					e
 				);
+				lsps2_error_to_replay(&e)?;
 			}
 		}
 		// The HTLC to the peer failed back, leaving room for a buy waiting on its channel.
 		if let Some(next_node_id) = next_node_id {
 			self.request_buys_served(next_node_id);
 		}
+		Ok(())
 	}
 
 	pub(crate) async fn handle_payment_forwarded(
 		&self, next_channel_id: Option<ChannelId>, next_node_id: Option<PublicKey>,
 		prev_htlcs: &[InboundHTLCLocator], skimmed_fee_msat: u64,
-	) {
+	) -> Result<(), ReplayEvent> {
 		if let Some(next_channel_id) = next_channel_id {
 			if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
 				if let Err(e) = lsps2_service_handler
@@ -437,6 +541,7 @@ where
 						"LSPS2 service failed to handle PaymentForwarded: {:?}",
 						e
 					);
+					lsps2_error_to_replay(&e)?;
 				}
 			}
 		}
@@ -444,35 +549,56 @@ where
 		if let Some(next_node_id) = next_node_id {
 			self.request_buys_served(next_node_id);
 		}
+		Ok(())
 	}
 
 	pub(crate) async fn handle_channel_closed(
 		&self, user_channel_id: u128, channel_id: ChannelId, counterparty_node_id: &PublicKey,
-	) {
-		self.buy_max_client_to_self_delay.lock().expect("lock").remove(&user_channel_id);
+	) -> Result<(), ReplayEvent> {
 		if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
-			// A JIT channel closing before it became ready is a failed channel open. This errors
-			// for any channel that isn't such a JIT channel, which is the common case.
-			if let Err(e) = lsps2_service_handler
-				.channel_open_failed(counterparty_node_id, user_channel_id)
-				.await
-			{
-				log_trace!(
-					self.logger,
-					"LSPS2 service did not treat the closure of channel {} as a failed channel open: {:?}",
-					channel_id,
-					e
-				);
-			}
-
 			if let Err(e) = lsps2_service_handler.channel_closed(channel_id).await {
 				log_error!(
 					self.logger,
 					"LSPS2 service failed to handle ChannelClosed event: {:?}",
 					e
 				);
+				lsps2_error_to_replay(&e)?;
+			}
+
+			// A JIT channel closing before it became ready is a failed channel open. Scoped to
+			// `channel_id` so replaying this event cannot fail a later retry of the same buy.
+			if let Err(e) = lsps2_service_handler
+				.channel_open_failed_for_channel(
+					counterparty_node_id,
+					user_channel_id,
+					&channel_id,
+					InterceptedHTLCFailureReason::TemporaryChannelFailure,
+				)
+				.await
+			{
+				match e {
+					LSPS2ServiceError::InvalidState(e) => {
+						log_trace!(
+							self.logger,
+							"LSPS2 service did not treat the closure of channel {} as a failed channel open: {}",
+							channel_id,
+							e
+						);
+					},
+					LSPS2ServiceError::PersistenceFailed(e) => {
+						log_error!(
+							self.logger,
+							"LSPS2 service failed to persist failed channel open on closure of channel {}: {}",
+							channel_id,
+							e
+						);
+						return Err(ReplayEvent());
+					},
+				}
 			}
 		}
+		self.buy_max_client_to_self_delay.lock().expect("lock").remove(&user_channel_id);
+		Ok(())
 	}
 
 	/// Fails the HTLCs held for the given JIT channel back, allowing the payer to retry.
@@ -910,7 +1036,27 @@ where
 		};
 
 		match result {
-			Ok(_) => {},
+			Ok(temp_channel_id) => {
+				if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler()
+				{
+					if let Err(e) = lsps2_service_handler
+						.channel_open_initiated(
+							&their_network_key,
+							user_channel_id,
+							&temp_channel_id,
+						)
+						.await
+					{
+						log_error!(
+							self.logger,
+							"Failed to record opening channel {} for LSPS2 buy {}: {:?}",
+							temp_channel_id,
+							user_channel_id,
+							e,
+						);
+					}
+				}
+			},
 			Err(e) => {
 				let zero_reserve_string =
 					if service_config.disable_client_reserve { "0reserve " } else { "" };
@@ -1342,6 +1488,13 @@ pub(crate) fn plan_jit_liquidity(
 	fall_back(NoSpliceReason::AboveHtlcMaximum)
 }
 
+fn lsps2_error_to_replay(err: &LSPS2ServiceError) -> Result<(), ReplayEvent> {
+	match err {
+		LSPS2ServiceError::InvalidState(_) => Ok(()),
+		LSPS2ServiceError::PersistenceFailed(_) => Err(ReplayEvent()),
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use bitcoin::FeeRate;
@@ -1682,5 +1835,17 @@ mod tests {
 		for failure in failures {
 			assert!(!failure.channel_busy(), "{:?}", failure);
 		}
+	}
+
+	#[test]
+	fn lsps2_persistence_error_requests_replay() {
+		let persist_err = LSPS2ServiceError::PersistenceFailed(lightning::io::Error::new(
+			lightning::io::ErrorKind::Other,
+			"disk full",
+		));
+		assert!(lsps2_error_to_replay(&persist_err).is_err());
+
+		let invalid_state = LSPS2ServiceError::InvalidState("not ours".to_string());
+		assert!(lsps2_error_to_replay(&invalid_state).is_ok());
 	}
 }
