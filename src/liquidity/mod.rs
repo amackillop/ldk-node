@@ -26,8 +26,8 @@ use lightning_liquidity::lsps1::client::LSPS1ClientConfig as LdkLSPS1ClientConfi
 use lightning_liquidity::lsps2::client::LSPS2ClientConfig as LdkLSPS2ClientConfig;
 use lightning_liquidity::lsps2::service::LSPS2ServiceConfig as LdkLSPS2ServiceConfig;
 use lightning_liquidity::{LiquidityClientConfig, LiquidityServiceConfig};
-pub use service::lsps2::LSPS2ServiceConfig;
-use tokio::sync::oneshot;
+pub use service::lsps2::{LSPS2ServiceConfig, LSPS2SpliceFallback};
+use tokio::sync::{oneshot, Notify};
 
 use crate::builder::BuildError;
 use crate::connection::ConnectionManager;
@@ -442,6 +442,9 @@ where
 				liquidity_manager: Arc::clone(&liquidity_manager),
 				config: self.config.clone(),
 				logger: self.logger.clone(),
+				buys_to_serve: Mutex::new(HashMap::new()),
+				buys_to_serve_notify: Notify::new(),
+				buy_max_client_to_self_delay: Mutex::new(HashMap::new()),
 			}),
 			pending_lsps0_discovery: Mutex::new(HashMap::new()),
 			discovery_done_tx,

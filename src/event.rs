@@ -2384,6 +2384,7 @@ where
 						.lsps2_service()
 						.handle_payment_forwarded(
 							Some(next_htlc.channel_id),
+							next_htlc.node_id,
 							&prev_htlcs,
 							skimmed_fee_msat.unwrap_or(0),
 						)
@@ -2578,6 +2579,9 @@ where
 					)
 					.await;
 
+				// A buy may have waited for this channel, or for its splice to lock.
+				self.liquidity_source.lsps2_service().request_buys_served(counterparty_node_id);
+
 				let event = Event::ChannelReady {
 					channel_id,
 					user_channel_id: UserChannelId(user_channel_id),
@@ -2701,6 +2705,8 @@ where
 					.lsps2_service()
 					.handle_channel_closed(user_channel_id, channel_id, &counterparty_node_id)
 					.await;
+				// A buy deferred for this channel is planned again without it.
+				self.liquidity_source.lsps2_service().request_buys_served(counterparty_node_id);
 
 				if let Some(peer_info) = peer_to_reconnect {
 					self.remove_peer_after_reconnect(peer_info, channel_id);
@@ -3109,6 +3115,7 @@ where
 				user_channel_id,
 				counterparty_node_id,
 				new_funding_txo,
+				user_splice_id,
 				..
 			} => {
 				log_info!(
@@ -3151,6 +3158,11 @@ where
 					);
 					return Err(ReplayEvent());
 				}
+
+				self.liquidity_source
+					.lsps2_service()
+					.handle_splice_negotiated(&counterparty_node_id, &channel_id, user_splice_id)
+					.await;
 
 				let event = Event::SpliceNegotiated {
 					channel_id,
@@ -3205,6 +3217,18 @@ where
 						return Err(ReplayEvent());
 					}
 				}
+
+				let user_splice_id =
+					contribution.as_ref().and_then(|c| c.contribution().user_splice_id());
+				self.liquidity_source
+					.lsps2_service()
+					.handle_splice_negotiation_failed(
+						&counterparty_node_id,
+						&channel_id,
+						&reason,
+						user_splice_id,
+					)
+					.await;
 
 				let parameters =
 					contribution.as_ref().map(|c| SpliceParameters::from(c.contribution()));

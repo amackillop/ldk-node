@@ -6,26 +6,40 @@
 // accordance with one or both of these licenses.
 
 use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use bitcoin::secp256k1::PublicKey;
-use bitcoin::Transaction;
+use bitcoin::{Amount, Transaction};
 use chrono::Utc;
-use lightning::events::{HTLCHandlingFailureType, InboundHTLCLocator};
-use lightning::ln::channelmanager::InterceptId;
+use lightning::events::{HTLCHandlingFailureType, InboundHTLCLocator, NegotiationFailureReason};
+use lightning::ln::channel_state::{
+	ChannelDetails, ChannelShutdownState, OutboundHTLCStateDetails,
+};
+use lightning::ln::channelmanager::{
+	InterceptId, InterceptedHTLCFailureReason, SpliceContributionError,
+};
+use lightning::ln::funding::FundingContributionError;
 use lightning::ln::types::ChannelId;
 use lightning::sign::EntropySource;
+use lightning::util::errors::APIError;
 use lightning_liquidity::lsps0::ser::LSPSDateTime;
 use lightning_liquidity::lsps2::event::LSPS2ServiceEvent;
 use lightning_liquidity::lsps2::msgs::LSPS2RawOpeningFeeParams;
-use lightning_liquidity::lsps2::service::LSPS2ServiceConfig as LdkLSPS2ServiceConfig;
+use lightning_liquidity::lsps2::service::{
+	BuyAwaitingChannel, LSPS2ServiceConfig as LdkLSPS2ServiceConfig,
+};
+use lightning_types::features::InitFeatures;
 use lightning_types::payment::PaymentHash;
+use tokio::sync::Notify;
 
 use crate::config::splice_min_depth_config_update;
-use crate::fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator};
-use crate::logger::{log_error, log_trace, LdkLogger};
+use crate::fee_estimator::{
+	max_funding_feerate, ConfirmationTarget, FeeEstimator, OnchainFeeEstimator,
+};
+use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger};
 use crate::types::{ChannelManager, KeysManager, LiquidityManager, PeerManager, Wallet};
 use crate::{total_anchor_channels_reserve_sats, Config};
 
@@ -50,9 +64,24 @@ where
 	pub(crate) liquidity_manager: Arc<LiquidityManager>,
 	pub(crate) config: Arc<Config>,
 	pub(crate) logger: L,
+	/// Clients whose buys awaiting a channel are to be served, by [`Self::serve_requested_buys`],
+	/// each with the buys to fail back if it is offline.
+	pub(crate) buys_to_serve: Mutex<HashMap<PublicKey, HashSet<u128>>>,
+	pub(crate) buys_to_serve_notify: Notify,
+	/// Per-buy `max_client_to_self_delay` captured from `LSPS2ServiceEvent::OpenChannel` until the
+	/// channel is opened (falls back to `service_config.max_client_to_self_delay` across restarts).
+	pub(crate) buy_max_client_to_self_delay: Mutex<HashMap<u128, u32>>,
 }
 
 /// Represents the configuration of the LSPS2 service.
+///
+/// A buy from a client that already has a channel with us is served by splicing the liquidity into
+/// that channel rather than opening another, if the client supports splicing, the trust model is
+/// LSP-trusts-client, and the channel can carry the payment: LDK fixes the most a channel carries
+/// in flight when it opens, and a splice does not raise it. A buy whose only channel is not yet
+/// usable, or whose HTLCs in flight leave no room for the payment, waits for it. Otherwise a new
+/// channel is opened beside it, as for a client without one, or the payment is failed back, as
+/// [`LSPS2ServiceConfig::splice_fallback`] says.
 ///
 /// See [bLIP-52 / LSPS2] for more information.
 ///
@@ -98,6 +127,9 @@ pub struct LSPS2ServiceConfig {
 	/// trust model, i.e., in turn delay *claiming* any HTLCs until they see the funding
 	/// transaction in the mempool.
 	///
+	/// The model also rules out splicing a buy into an existing channel, as LDK broadcasts a splice
+	/// transaction once it is signed.
+	///
 	/// Please refer to [`bLIP-52`] for more information.
 	///
 	/// [`bLIP-52`]: https://github.com/lightning/blips/blob/master/blip-0052.md#trust-models
@@ -117,6 +149,26 @@ pub struct LSPS2ServiceConfig {
 	/// contributes inputs or outputs to on an LSPS2 client channel. Set to `0` for zero-conf
 	/// LSPS2 splice-ins while keeping non-client routing channels at their defaults.
 	pub outbound_splice_min_depth: u32,
+	/// What to do with a buy from a client that has a channel with us, when the buy can't be
+	/// spliced into it: the client lacks `option_splice`, [`Self::client_trusts_lsp`] is set, or
+	/// no channel can carry the payment. A client with no channel, or only ones shutting down,
+	/// always gets one opened.
+	///
+	/// With [`LSPS2SpliceFallback::FailPayment`] and [`Self::client_trusts_lsp`] both set, every
+	/// buy from a client that has a channel fails.
+	pub splice_fallback: LSPS2SpliceFallback,
+}
+
+/// What the LSPS2 service does with a buy it can't splice into a channel the client has.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum LSPS2SpliceFallback {
+	/// Fail the buy's payment back, leaving the client one channel. A retry fails the same way
+	/// unless the reason has changed, e.g., the client reconnected signaling `option_splice`.
+	FailPayment,
+	/// Open a new channel beside the client's, as for a client without one.
+	#[default]
+	OpenChannel,
 }
 
 impl<L: Deref> LSPS2ServiceLiquiditySource<L>
@@ -259,6 +311,61 @@ where
 		}
 	}
 
+	pub(crate) async fn handle_splice_negotiated(
+		&self, counterparty_node_id: &PublicKey, channel_id: &ChannelId,
+		user_splice_id: Option<u128>,
+	) {
+		if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
+			if let Err(e) = lsps2_service_handler
+				.splice_negotiated(counterparty_node_id, channel_id, user_splice_id)
+				.await
+			{
+				log_error!(
+					self.logger,
+					"LSPS2 service failed to handle SpliceNegotiated event for channel {}: {:?}",
+					channel_id,
+					e
+				);
+			}
+		}
+	}
+
+	pub(crate) async fn handle_splice_negotiation_failed(
+		&self, counterparty_node_id: &PublicKey, channel_id: &ChannelId,
+		reason: &NegotiationFailureReason, user_splice_id: Option<u128>,
+	) {
+		if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
+			let res = match reason {
+				NegotiationFailureReason::CannotInitiateRbf
+				| NegotiationFailureReason::FeeRateTooLow => {
+					lsps2_service_handler
+						.splice_abandoned(counterparty_node_id, channel_id, user_splice_id)
+						.await
+				},
+				_ => {
+					lsps2_service_handler
+						.splice_failed(
+							counterparty_node_id,
+							channel_id,
+							user_splice_id,
+							InterceptedHTLCFailureReason::TemporaryChannelFailure,
+						)
+						.await
+				},
+			};
+			if let Err(e) = res {
+				log_error!(
+					self.logger,
+					"LSPS2 service failed to handle SpliceNegotiationFailed event for channel {}: {:?}",
+					channel_id,
+					e
+				);
+			}
+		}
+		// A failed splice may free the channel for buys deferred while it was pending.
+		self.request_buys_served(*counterparty_node_id);
+	}
+
 	pub(crate) async fn handle_htlc_intercepted(
 		&self, intercept_scid: u64, intercept_id: InterceptId, expected_outbound_amount_msat: u64,
 		payment_hash: PaymentHash, inbound_amount_msat: u64,
@@ -279,6 +386,14 @@ where
 					"LSPS2 service failed to handle HTLCIntercepted event: {:?}",
 					e
 				);
+				return;
+			}
+			// A buy's `OpenChannel` is emitted once, so a payment it takes later, e.g., a retry once
+			// its HTLCs expired, is served from here.
+			if let Some(counterparty_node_id) =
+				lsps2_service_handler.counterparty_awaiting_channel(intercept_scid)
+			{
+				self.request_buys_served(counterparty_node_id);
 			}
 		}
 	}
@@ -286,6 +401,10 @@ where
 	pub(crate) async fn handle_htlc_handling_failed(
 		&self, failure_type: HTLCHandlingFailureType, prev_htlcs: &[InboundHTLCLocator],
 	) {
+		let next_node_id = match &failure_type {
+			HTLCHandlingFailureType::Forward { node_id, .. } => *node_id,
+			_ => None,
+		};
 		if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
 			if let Err(e) =
 				lsps2_service_handler.htlc_handling_failed(failure_type, prev_htlcs).await
@@ -297,11 +416,15 @@ where
 				);
 			}
 		}
+		// The HTLC to the peer failed back, leaving room for a buy waiting on its channel.
+		if let Some(next_node_id) = next_node_id {
+			self.request_buys_served(next_node_id);
+		}
 	}
 
 	pub(crate) async fn handle_payment_forwarded(
-		&self, next_channel_id: Option<ChannelId>, prev_htlcs: &[InboundHTLCLocator],
-		skimmed_fee_msat: u64,
+		&self, next_channel_id: Option<ChannelId>, next_node_id: Option<PublicKey>,
+		prev_htlcs: &[InboundHTLCLocator], skimmed_fee_msat: u64,
 	) {
 		if let Some(next_channel_id) = next_channel_id {
 			if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
@@ -317,11 +440,16 @@ where
 				}
 			}
 		}
+		// The HTLC to the peer settled, leaving room for a buy waiting on its channel.
+		if let Some(next_node_id) = next_node_id {
+			self.request_buys_served(next_node_id);
+		}
 	}
 
 	pub(crate) async fn handle_channel_closed(
 		&self, user_channel_id: u128, channel_id: ChannelId, counterparty_node_id: &PublicKey,
 	) {
+		self.buy_max_client_to_self_delay.lock().expect("lock").remove(&user_channel_id);
 		if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
 			// A JIT channel closing before it became ready is a failed channel open. This errors
 			// for any channel that isn't such a JIT channel, which is the common case.
@@ -349,6 +477,7 @@ where
 
 	/// Fails the HTLCs held for the given JIT channel back, allowing the payer to retry.
 	async fn fail_channel_open(&self, counterparty_node_id: &PublicKey, user_channel_id: u128) {
+		self.buy_max_client_to_self_delay.lock().expect("lock").remove(&user_channel_id);
 		if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
 			if let Err(e) = lsps2_service_handler
 				.channel_open_failed(counterparty_node_id, user_channel_id)
@@ -505,208 +634,621 @@ where
 			},
 			LSPS2ServiceEvent::OpenChannel {
 				their_network_key,
-				amt_to_forward_msat,
-				opening_fee_msat: _,
 				user_channel_id,
-				intercept_scid: _,
 				max_client_to_self_delay,
+				..
 			} => {
 				if self.liquidity_manager.lsps2_service_handler().is_none() {
 					log_error!(self.logger, "Failed to handle LSPS2ServiceEvent as LSPS2 liquidity service was not configured.",);
 					return;
 				};
+				if let Some(max_delay) = max_client_to_self_delay {
+					self.buy_max_client_to_self_delay
+						.lock()
+						.expect("lock")
+						.insert(user_channel_id, max_delay);
+				}
+				// Served from the buys awaiting a channel, as a deferred buy is later.
+				self.request_buy_served_or_failed(their_network_key, user_channel_id);
+			},
+		}
+	}
 
-				let service_config = if let Some(service_config) =
-					self.lsps2_service.as_ref().map(|s| s.service_config.clone())
-				{
-					service_config
-				} else {
-					log_error!(self.logger, "Failed to handle LSPS2ServiceEvent as LSPS2 liquidity service was not configured.",);
-					return;
-				};
+	/// Asks for the buys of `counterparty_node_id` awaiting a channel to be served, e.g., once its
+	/// channel became ready or it reconnected. While it is offline they keep waiting.
+	pub(crate) fn request_buys_served(&self, counterparty_node_id: PublicKey) {
+		self.request(counterparty_node_id, None);
+	}
 
-				let peer_manager = self
-					.peer_manager
-					.read()
-					.expect("lock")
-					.as_ref()
-					.and_then(|weak| weak.upgrade());
-				let Some(peer_manager) = peer_manager else {
-					debug_assert!(false, "Failed to handle LSPS2ServiceEvent as peer manager isn't available. This should never happen.",);
-					log_error!(self.logger, "Failed to handle LSPS2ServiceEvent as peer manager isn't available. This should never happen.",);
-					return;
-				};
+	/// Like [`Self::request_buys_served`], but fails the buy `user_channel_id` back if its client is
+	/// offline.
+	fn request_buy_served_or_failed(&self, counterparty_node_id: PublicKey, user_channel_id: u128) {
+		self.request(counterparty_node_id, Some(user_channel_id));
+	}
 
-				// Fail if we're not connected to the prospective channel partner.
-				let Some(peer) = peer_manager.peer_by_node_id(&their_network_key) else {
+	fn request(&self, counterparty_node_id: PublicKey, fail_if_offline: Option<u128>) {
+		if self.liquidity_manager.lsps2_service_handler().is_none() {
+			return;
+		}
+		self.buys_to_serve
+			.lock()
+			.expect("lock")
+			.entry(counterparty_node_id)
+			.or_default()
+			.extend(fail_if_offline);
+		self.buys_to_serve_notify.notify_one();
+	}
+
+	/// Waits for [`Self::request_buys_served`].
+	pub(crate) async fn buys_to_serve_requested(&self) {
+		self.buys_to_serve_notify.notified().await
+	}
+
+	/// Serves the buys asked for through [`Self::request_buys_served`].
+	pub(crate) async fn serve_requested_buys(&self) {
+		let counterparties: Vec<(PublicKey, HashSet<u128>)> =
+			self.buys_to_serve.lock().expect("lock").drain().collect();
+		for (counterparty_node_id, fail_if_offline) in counterparties {
+			self.serve_buys(&counterparty_node_id, &fail_if_offline).await;
+		}
+	}
+
+	/// Provides the liquidity for every buy of `counterparty_node_id` that awaits a channel.
+	///
+	/// lightning-liquidity emits `OpenChannel` once per buy and does not replay it, so a buy we
+	/// deferred is served from its listing in `buys_awaiting_channel` later.
+	async fn serve_buys(&self, counterparty_node_id: &PublicKey, fail_if_offline: &HashSet<u128>) {
+		let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() else {
+			return;
+		};
+		let Some(service_config) = self.lsps2_service.as_ref().map(|s| s.service_config.clone())
+		else {
+			return;
+		};
+		for buy in lsps2_service_handler.buys_awaiting_channel(counterparty_node_id) {
+			let fail_if_offline = fail_if_offline.contains(&buy.user_channel_id);
+			self.serve_buy(counterparty_node_id, buy, &service_config, fail_if_offline).await;
+		}
+	}
+
+	async fn serve_buy(
+		&self, their_network_key: &PublicKey, buy: BuyAwaitingChannel,
+		service_config: &LSPS2ServiceConfig, fail_if_offline: bool,
+	) {
+		let channels = self.channel_manager.list_channels_with_counterparty(their_network_key);
+		// A buy stays listed while the channel opened for it is pending.
+		if channels.iter().any(|channel| channel.user_channel_id == buy.user_channel_id) {
+			return;
+		}
+
+		let peer_manager =
+			self.peer_manager.read().expect("lock").as_ref().and_then(|weak| weak.upgrade());
+		let Some(peer_manager) = peer_manager else {
+			debug_assert!(false, "Failed to handle LSPS2ServiceEvent as peer manager isn't available. This should never happen.",);
+			log_error!(self.logger, "Failed to handle LSPS2ServiceEvent as peer manager isn't available. This should never happen.",);
+			return;
+		};
+
+		let Some(peer) = peer_manager.peer_by_node_id(their_network_key) else {
+			if fail_if_offline {
+				log_error!(
+					self.logger,
+					"Failed to provide LSPS2 liquidity to {} due to peer not being connected.",
+					their_network_key,
+				);
+				// TODO: We fail a new buy's payment back here. Eventually it could wait for the
+				// client to reconnect, as a deferred buy does.
+				self.fail_channel_open(their_network_key, buy.user_channel_id).await;
+			} else {
+				// Served again once the client reconnects.
+				log_debug!(
+					self.logger,
+					"Deferring LSPS2 buy {} until {} reconnects",
+					buy.user_channel_id,
+					their_network_key,
+				);
+			}
+			return;
+		};
+
+		let client_channels: Vec<ClientChannel> = channels.iter().map(client_channel).collect();
+		let plan = plan_jit_liquidity(
+			peer.init_features.supports_splicing(),
+			service_config.client_trusts_lsp,
+			service_config.splice_fallback,
+			buy.amt_to_forward_msat,
+			&client_channels,
+		);
+		log_debug!(
+			self.logger,
+			"Providing LSPS2 liquidity for buy {} of {}: {:?}",
+			buy.user_channel_id,
+			their_network_key,
+			plan,
+		);
+		match plan {
+			JitLiquidityPlan::FailBack(reason) => {
+				log_info!(
+					self.logger,
+					"Failing LSPS2 buy {} of {} back rather than opening a channel beside its channel: {:?}",
+					buy.user_channel_id,
+					their_network_key,
+					reason,
+				);
+				self.fail_channel_open(their_network_key, buy.user_channel_id).await
+			},
+			JitLiquidityPlan::Open | JitLiquidityPlan::OpenBeside(_) => {
+				self.open_jit_channel(
+					*their_network_key,
+					peer.init_features,
+					buy.amt_to_forward_msat,
+					buy.user_channel_id,
+					service_config,
+				)
+				.await
+			},
+			JitLiquidityPlan::Splice(channel_id) => {
+				self.splice_jit_liquidity(their_network_key, &buy, channel_id, service_config).await
+			},
+			// Served again on that channel's `ChannelReady`, or once an HTLC to the client settles or
+			// fails back.
+			JitLiquidityPlan::WaitFor(_) => {},
+		}
+	}
+
+	async fn open_jit_channel(
+		&self, their_network_key: PublicKey, init_features: InitFeatures, amt_to_forward_msat: u64,
+		user_channel_id: u128, service_config: &LSPS2ServiceConfig,
+	) {
+		// Fail if we have insufficient onchain funds available.
+		let channel_amount_sats =
+			jit_liquidity_sats(amt_to_forward_msat, service_config.channel_over_provisioning_ppm);
+		let cur_anchor_reserve_sats =
+			total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
+		let spendable_amount_sats =
+			self.wallet.get_spendable_amount_sats(cur_anchor_reserve_sats).unwrap_or(0);
+		let anchor_channel =
+			crate::peer_may_negotiate_anchor_channel_type(&self.config, &init_features);
+		let additional_reserve_required = crate::new_channel_anchor_reserve_sats(
+			&self.config,
+			&their_network_key,
+			anchor_channel,
+		);
+		let required_funds_sats = channel_amount_sats.saturating_add(additional_reserve_required);
+		if spendable_amount_sats < required_funds_sats {
+			log_error!(self.logger,
+				"Unable to create channel due to insufficient funds. Available: {}sats, Required: {}sats",
+				spendable_amount_sats, required_funds_sats,
+			);
+			// TODO: We fail the payment back here. Eventually we will need to remember
+			// the pending requests and regularly retry opening the channel until we
+			// succeed.
+			self.fail_channel_open(&their_network_key, user_channel_id).await;
+			return;
+		}
+
+		// The funding transaction's fee is paid from the same on-chain funds, so we can't
+		// fund more than we would when opening a channel with all of them.
+		let total_anchor_reserve_sats =
+			cur_anchor_reserve_sats.saturating_add(additional_reserve_required);
+		let funding_fee_rate =
+			self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
+		let max_amount =
+			match self.wallet.get_max_funding_amount(total_anchor_reserve_sats, funding_fee_rate) {
+				Ok(max_amount) => max_amount,
+				Err(e) => {
 					log_error!(
 						self.logger,
-						"Failed to open LSPS2 channel to {} due to peer not being connected.",
-						their_network_key,
+						"Unable to create channel as the maximum funding amount couldn't be determined: {:?}",
+						e,
 					);
-					// TODO: We fail the payment back here. Eventually we will need to remember
-					// the pending requests and regularly retry opening the channel until we
-					// succeed.
 					self.fail_channel_open(&their_network_key, user_channel_id).await;
 					return;
-				};
-				let init_features = peer.init_features;
+				},
+			};
+		if channel_amount_sats > max_amount {
+			log_error!(self.logger,
+				"Unable to create channel due to insufficient funds. Requested: {}sats, Maximum: {}sats (fee rate: {} sat/kw, anchor reserve: {}sats)",
+				channel_amount_sats, max_amount, funding_fee_rate.to_sat_per_kwu(), total_anchor_reserve_sats,
+			);
+			self.fail_channel_open(&their_network_key, user_channel_id).await;
+			return;
+		}
 
-				// Fail if we have insufficient onchain funds available.
-				let over_provisioning_msat = amt_to_forward_msat
-					.saturating_mul(service_config.channel_over_provisioning_ppm as u64)
-					/ 1_000_000;
-				let channel_amount_sats =
-					amt_to_forward_msat.saturating_add(over_provisioning_msat) / 1000;
-				let cur_anchor_reserve_sats =
-					total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
-				let spendable_amount_sats =
-					self.wallet.get_spendable_amount_sats(cur_anchor_reserve_sats).unwrap_or(0);
-				let anchor_channel =
-					crate::peer_may_negotiate_anchor_channel_type(&self.config, &init_features);
-				let additional_reserve_required = crate::new_channel_anchor_reserve_sats(
-					&self.config,
-					&their_network_key,
-					anchor_channel,
+		let mut config = self.channel_manager.get_current_config().clone();
+
+		// If we act as an LSPS2 service, the HTLC-value-in-flight must be 100% of the
+		// channel value to ensure we can forward the initial payment. That cap only
+		// applies to unannounced channels, so the channel must also be unannounced.
+		debug_assert_eq!(
+			config
+				.channel_handshake_config
+				.unannounced_channel_max_inbound_htlc_value_in_flight_percentage,
+			100
+		);
+		debug_assert!(!config.channel_handshake_config.announce_for_forwarding);
+		debug_assert!(config.accept_forwards_to_priv_channels);
+
+		// We set the forwarding fee to 0 for now as we're getting paid by the channel fee.
+		//
+		// TODO: revisit this decision eventually.
+		config.channel_config.forwarding_fee_base_msat = 0;
+		config.channel_config.forwarding_fee_proportional_millionths = 0;
+		config.channel_config.inbound_splice_min_depth = service_config.inbound_splice_min_depth;
+		config.channel_config.outbound_splice_min_depth = service_config.outbound_splice_min_depth;
+
+		// Ensure the client's `to_self_delay` doesn't exceed the limit agreed upon in the
+		// selected opening fee parameters. Events persisted before the limit was carried
+		// in the event fall back to our currently configured limit.
+		let max_client_to_self_delay = self
+			.buy_max_client_to_self_delay
+			.lock()
+			.expect("lock")
+			.remove(&user_channel_id)
+			.unwrap_or(service_config.max_client_to_self_delay);
+		let their_to_self_delay = &mut config.channel_handshake_limits.their_to_self_delay;
+		*their_to_self_delay = (*their_to_self_delay as u32).min(max_client_to_self_delay) as u16;
+
+		let result = if service_config.disable_client_reserve {
+			self.channel_manager.create_channel_to_trusted_peer_0reserve(
+				their_network_key,
+				channel_amount_sats,
+				0,
+				user_channel_id,
+				None,
+				Some(config),
+			)
+		} else {
+			self.channel_manager.create_channel(
+				their_network_key,
+				channel_amount_sats,
+				0,
+				user_channel_id,
+				None,
+				Some(config),
+			)
+		};
+
+		match result {
+			Ok(_) => {},
+			Err(e) => {
+				let zero_reserve_string =
+					if service_config.disable_client_reserve { "0reserve " } else { "" };
+				log_error!(
+					self.logger,
+					"Failed to open LSPS2 {}channel to {}: {:?}",
+					zero_reserve_string,
+					their_network_key,
+					e
 				);
-				let required_funds_sats =
-					channel_amount_sats.saturating_add(additional_reserve_required);
-				if spendable_amount_sats < required_funds_sats {
-					log_error!(self.logger,
-						"Unable to create channel due to insufficient funds. Available: {}sats, Required: {}sats",
-						spendable_amount_sats, required_funds_sats,
-					);
-					// TODO: We fail the payment back here. Eventually we will need to remember
-					// the pending requests and regularly retry opening the channel until we
-					// succeed.
-					self.fail_channel_open(&their_network_key, user_channel_id).await;
-					return;
-				}
+				// TODO: We fail the payment back here. Eventually we will need to remember
+				// the pending requests and regularly retry opening the channel until we
+				// succeed.
+				self.fail_channel_open(&their_network_key, user_channel_id).await;
+			},
+		}
+	}
 
-				// The funding transaction's fee is paid from the same on-chain funds, so we can't
-				// fund more than we would when opening a channel with all of them.
-				let total_anchor_reserve_sats =
-					cur_anchor_reserve_sats.saturating_add(additional_reserve_required);
-				let funding_fee_rate =
-					self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
-				let max_amount = match self
-					.wallet
-					.get_max_funding_amount(total_anchor_reserve_sats, funding_fee_rate)
-				{
-					Ok(max_amount) => max_amount,
-					Err(e) => {
+	/// Splices the liquidity for `buy` into `channel_id`, binding the buy to a fresh
+	/// `user_splice_id` first.
+	async fn splice_jit_liquidity(
+		&self, their_network_key: &PublicKey, buy: &BuyAwaitingChannel, channel_id: ChannelId,
+		service_config: &LSPS2ServiceConfig,
+	) {
+		let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() else {
+			return;
+		};
+		let user_splice_id = u128::from_ne_bytes(
+			self.keys_manager.get_secure_random_bytes()[..16]
+				.try_into()
+				.expect("a 16-byte slice should convert into a [u8; 16]"),
+		);
+		if let Err(e) = lsps2_service_handler
+			.splice_initiated(their_network_key, buy.user_channel_id, &channel_id, user_splice_id)
+			.await
+		{
+			// The buy stays listed, to be served once the channel is free.
+			log_info!(
+				self.logger,
+				"Deferring LSPS2 buy {} as channel {} can't be spliced for it yet: {:?}",
+				buy.user_channel_id,
+				channel_id,
+				e,
+			);
+			return;
+		}
+
+		let splice_amount_sats = jit_liquidity_sats(
+			buy.amt_to_forward_msat,
+			service_config.channel_over_provisioning_ppm,
+		);
+		if let Err(e) = self
+			.initiate_splice(their_network_key, &channel_id, splice_amount_sats, user_splice_id)
+			.await
+		{
+			if e.channel_busy() {
+				let unbound = lsps2_service_handler
+					.splice_abandoned(their_network_key, &channel_id, Some(user_splice_id))
+					.await
+					.map_err(|e| {
 						log_error!(
 							self.logger,
-							"Unable to create channel as the maximum funding amount couldn't be determined: {:?}",
+							"Failed to unbind LSPS2 buy {} from channel {}: {:?}",
+							buy.user_channel_id,
+							channel_id,
 							e,
 						);
-						self.fail_channel_open(&their_network_key, user_channel_id).await;
-						return;
-					},
-				};
-				if channel_amount_sats > max_amount {
-					log_error!(self.logger,
-						"Unable to create channel due to insufficient funds. Requested: {}sats, Maximum: {}sats (fee rate: {} sat/kw, anchor reserve: {}sats)",
-						channel_amount_sats, max_amount, funding_fee_rate.to_sat_per_kwu(), total_anchor_reserve_sats,
+					})
+					.is_ok();
+				// A buy left bound is not served again, so only an unbound one can wait.
+				if unbound {
+					// Served again on the pending splice's `ChannelReady` or failure.
+					log_info!(
+						self.logger,
+						"Deferring LSPS2 buy {} as channel {} took another splice first: {}",
+						buy.user_channel_id,
+						channel_id,
+						e,
 					);
-					self.fail_channel_open(&their_network_key, user_channel_id).await;
 					return;
 				}
-
-				let mut config = self.channel_manager.get_current_config().clone();
-
-				// If we act as an LSPS2 service, the HTLC-value-in-flight must be 100% of the
-				// channel value to ensure we can forward the initial payment. That cap only
-				// applies to unannounced channels, so the channel must also be unannounced.
-				debug_assert_eq!(
-					config
-						.channel_handshake_config
-						.unannounced_channel_max_inbound_htlc_value_in_flight_percentage,
-					100
+			}
+			log_error!(
+				self.logger,
+				"Failed to splice channel {} for LSPS2 buy {}: {}",
+				channel_id,
+				buy.user_channel_id,
+				e,
+			);
+			if let Err(err) = lsps2_service_handler
+				.splice_failed(
+					their_network_key,
+					&channel_id,
+					Some(user_splice_id),
+					InterceptedHTLCFailureReason::TemporaryChannelFailure,
+				)
+				.await
+			{
+				log_error!(
+					self.logger,
+					"LSPS2 service failed to handle failed splice for buy {}: {:?}",
+					buy.user_channel_id,
+					err,
 				);
-				debug_assert!(!config.channel_handshake_config.announce_for_forwarding);
-				debug_assert!(config.accept_forwards_to_priv_channels);
+			}
+			return;
+		}
+		log_info!(
+			self.logger,
+			"Splicing {}sats into channel {} for LSPS2 buy {} (splice_id {})",
+			splice_amount_sats,
+			channel_id,
+			buy.user_channel_id,
+			user_splice_id,
+		);
+	}
 
-				// We set the forwarding fee to 0 for now as we're getting paid by the channel fee.
-				//
-				// TODO: revisit this decision eventually.
-				config.channel_config.forwarding_fee_base_msat = 0;
-				config.channel_config.forwarding_fee_proportional_millionths = 0;
-				config.channel_config.inbound_splice_min_depth =
-					service_config.inbound_splice_min_depth;
-				config.channel_config.outbound_splice_min_depth =
-					service_config.outbound_splice_min_depth;
+	async fn initiate_splice(
+		&self, their_network_key: &PublicKey, channel_id: &ChannelId, splice_amount_sats: u64,
+		user_splice_id: u128,
+	) -> Result<(), SpliceStartError> {
+		let cur_anchor_reserve_sats =
+			total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
+		let available_sats =
+			self.wallet.get_spendable_amount_sats(cur_anchor_reserve_sats).unwrap_or(0);
+		if available_sats < splice_amount_sats {
+			return Err(SpliceStartError::InsufficientFunds {
+				available_sats,
+				required_sats: splice_amount_sats,
+			});
+		}
 
-				// Ensure the client's `to_self_delay` doesn't exceed the limit agreed upon in the
-				// selected opening fee parameters. Events persisted before the limit was carried
-				// in the event fall back to our currently configured limit.
-				let max_client_to_self_delay =
-					max_client_to_self_delay.unwrap_or(service_config.max_client_to_self_delay);
-				let their_to_self_delay = &mut config.channel_handshake_limits.their_to_self_delay;
-				*their_to_self_delay =
-					(*their_to_self_delay as u32).min(max_client_to_self_delay) as u16;
+		let funding_template = self
+			.channel_manager
+			.splice_channel(channel_id, their_network_key)
+			.map_err(SpliceStartError::Template)?;
+		if funding_template.prior_contribution().is_some() {
+			return Err(SpliceStartError::PriorContributionPending);
+		}
 
-				let result = if service_config.disable_client_reserve {
-					self.channel_manager.create_channel_to_trusted_peer_0reserve(
-						their_network_key,
-						channel_amount_sats,
-						0,
-						user_channel_id,
-						None,
-						Some(config),
-					)
-				} else {
-					self.channel_manager.create_channel(
-						their_network_key,
-						channel_amount_sats,
-						0,
-						user_channel_id,
-						None,
-						Some(config),
-					)
-				};
-
-				match result {
-					Ok(_) => {},
-					Err(e) => {
-						let zero_reserve_string =
-							if service_config.disable_client_reserve { "0reserve " } else { "" };
-						log_error!(
-							self.logger,
-							"Failed to open LSPS2 {}channel to {}: {:?}",
-							zero_reserve_string,
-							their_network_key,
-							e
-						);
-						// TODO: We fail the payment back here. Eventually we will need to remember
-						// the pending requests and regularly retry opening the channel until we
-						// succeed.
-						self.fail_channel_open(&their_network_key, user_channel_id).await;
-						return;
-					},
-				}
+		let min_feerate = self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
+		let max_feerate = max_funding_feerate(min_feerate);
+		// Contributing to a pending splice takes at least its RBF feerate, if within our maximum.
+		let feerate = match funding_template.min_rbf_feerate() {
+			Some(min_rbf_feerate) if min_rbf_feerate <= max_feerate => {
+				min_feerate.max(min_rbf_feerate)
 			},
+			_ => min_feerate,
+		};
+		let contribution = funding_template
+			.splice_in(
+				Amount::from_sat(splice_amount_sats),
+				feerate,
+				max_feerate,
+				Arc::clone(&self.wallet),
+			)
+			.await
+			.map_err(SpliceStartError::from)?
+			.with_user_splice_id(user_splice_id);
+		self.channel_manager
+			.funding_contributed(channel_id, their_network_key, contribution, None)
+			.map_err(SpliceStartError::from)
+	}
+}
+
+/// Why the splice for a buy could not be started.
+#[derive(Debug)]
+pub(crate) enum SpliceStartError {
+	/// The channel's pending splice can no longer be replaced, and the buy's contribution can't be
+	/// queued behind it.
+	CannotReplacePending,
+	/// A contribution of ours is queued or under negotiation on the channel.
+	ContributionPending,
+	InsufficientFunds {
+		available_sats: u64,
+		required_sats: u64,
+	},
+	/// Our contribution's fee rate is too low to replace the channel's pending splice.
+	BelowRbfFeeRate,
+	/// The channel's pending splice carries a contribution of ours, which a buy won't amend.
+	PriorContributionPending,
+	/// The channel refused the contribution for another reason.
+	Refused(SpliceContributionError),
+	/// No funding template could be obtained for the channel.
+	Template(APIError),
+	/// No contribution could be built from the template.
+	Unfunded(FundingContributionError),
+}
+
+impl SpliceStartError {
+	/// Whether the channel is busy with another splice, so the buy is to wait for it rather than
+	/// fail.
+	pub(crate) fn channel_busy(&self) -> bool {
+		match self {
+			Self::CannotReplacePending
+			| Self::ContributionPending
+			| Self::BelowRbfFeeRate
+			| Self::PriorContributionPending => true,
+			Self::InsufficientFunds { .. }
+			| Self::Refused(_)
+			| Self::Template(_)
+			| Self::Unfunded(_) => false,
 		}
 	}
 }
 
-/// How the LSPS2 service provides the liquidity for a buy.
+impl std::fmt::Display for SpliceStartError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::CannotReplacePending => {
+				f.write_str("the channel's pending splice can no longer be replaced")
+			},
+			Self::ContributionPending => {
+				f.write_str("a splice contribution is already pending on the channel")
+			},
+			Self::InsufficientFunds { available_sats, required_sats } => write!(
+				f,
+				"insufficient funds: available {}sats, required {}sats",
+				available_sats, required_sats
+			),
+			Self::BelowRbfFeeRate => {
+				f.write_str("the fee rate is too low to replace the channel's pending splice")
+			},
+			Self::PriorContributionPending => f.write_str("a prior splice contribution is pending"),
+			Self::Refused(e) => write!(f, "{}", e),
+			Self::Template(e) => write!(f, "{:?}", e),
+			Self::Unfunded(e) => write!(f, "{}", e),
+		}
+	}
+}
+
+impl From<SpliceContributionError> for SpliceStartError {
+	fn from(error: SpliceContributionError) -> Self {
+		match error {
+			SpliceContributionError::ContributionPending => Self::ContributionPending,
+			SpliceContributionError::NegotiationFailed {
+				reason: NegotiationFailureReason::CannotInitiateRbf,
+			} => Self::CannotReplacePending,
+			SpliceContributionError::NegotiationFailed {
+				reason: NegotiationFailureReason::FeeRateTooLow,
+			} => Self::BelowRbfFeeRate,
+			error => Self::Refused(error),
+		}
+	}
+}
+
+impl From<FundingContributionError> for SpliceStartError {
+	fn from(error: FundingContributionError) -> Self {
+		match error {
+			FundingContributionError::FeeRateBelowRbfMinimum { .. } => Self::BelowRbfFeeRate,
+			error => Self::Unfunded(error),
+		}
+	}
+}
+
+/// The liquidity provided for a buy forwarding `amt_to_forward_msat`: the amount plus the
+/// over-provisioning, in satoshis.
+fn jit_liquidity_sats(amt_to_forward_msat: u64, over_provisioning_ppm: u32) -> u64 {
+	let over_provisioning_msat =
+		amt_to_forward_msat.saturating_mul(over_provisioning_ppm as u64) / 1_000_000;
+	amt_to_forward_msat.saturating_add(over_provisioning_msat) / 1000
+}
+
+fn client_channel(details: &ChannelDetails) -> ClientChannel {
+	let shutting_down = details
+		.channel_shutdown_state
+		.is_some_and(|state| state != ChannelShutdownState::NotShuttingDown);
+	let outbound_htlcs_msat = details
+		.pending_outbound_htlcs
+		.iter()
+		.filter(|htlc| counts_against_htlc_maximum(htlc.state.as_ref()))
+		.map(|htlc| htlc.amount_msat)
+		.sum();
+	ClientChannel {
+		channel_id: details.channel_id,
+		channel_value_sats: details.channel_value_satoshis,
+		state: client_channel_state(
+			details.is_channel_ready,
+			shutting_down,
+			details.counterparty.outbound_htlc_maximum_msat,
+			outbound_htlcs_msat,
+		),
+	}
+}
+
+/// Whether an HTLC to the client counts against its `max_htlc_value_in_flight_msat`. It counts from
+/// when LDK queues it for the channel and, as in LDK's own check, stops once the client has
+/// resolved it.
+fn counts_against_htlc_maximum(state: Option<&OutboundHTLCStateDetails>) -> bool {
+	match state {
+		None
+		| Some(OutboundHTLCStateDetails::AwaitingForward)
+		| Some(OutboundHTLCStateDetails::AwaitingRemoteRevokeToAdd)
+		| Some(OutboundHTLCStateDetails::Committed) => true,
+		Some(OutboundHTLCStateDetails::AwaitingCommitmentToRemoveSuccess)
+		| Some(OutboundHTLCStateDetails::AwaitingRemoteRevokeToRemoveFailure)
+		| Some(OutboundHTLCStateDetails::AwaitingRemoteRevokeToRemoveSuccess) => false,
+	}
+}
+
+/// Where a channel stands for splicing, from LDK's view of it.
+///
+/// A ready channel is usable whether or not its peer is connected: LDK splices a channel that is
+/// ready and not shutting down, and holds the splice until the peer reestablishes it.
+fn client_channel_state(
+	is_channel_ready: bool, shutting_down: bool, outbound_htlc_maximum_msat: Option<u64>,
+	outbound_htlcs_msat: u64,
+) -> ClientChannelState {
+	match (shutting_down, is_channel_ready) {
+		(true, _) => ClientChannelState::ShuttingDown,
+		(false, true) => ClientChannelState::Usable {
+			// LDK learns the maximum when the client accepts the channel, before it is ready.
+			outbound_htlc_maximum_msat: outbound_htlc_maximum_msat.unwrap_or(0),
+			outbound_htlcs_msat,
+		},
+		(false, false) => ClientChannelState::Pending { outbound_htlc_maximum_msat },
+	}
+}
+
+/// How the LSPS2 service serves a buy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-// Not yet acted on: the `OpenChannel` handler always opens.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum JitLiquidityPlan {
-	/// Open a new channel to the client.
-	Open(OpenReason),
+	/// Fail the buy's payment back rather than open a channel beside the client's.
+	FailBack(NoSpliceReason),
+	/// Open a channel to a client that has none, or only ones shutting down.
+	Open,
+	/// Open a new channel beside the client's.
+	OpenBeside(NoSpliceReason),
 	/// Splice the liquidity into this channel with the client.
 	Splice(ChannelId),
-	/// Wait for this channel with the client to become usable, then plan again.
+	/// Wait for this channel with the client to become usable, or for its HTLCs in flight to
+	/// settle, then plan again.
 	WaitFor(ChannelId),
 }
 
-/// Why a buy is served by opening a new channel rather than by a splice.
+/// Why a buy from a client with a channel is not spliced into it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) enum OpenReason {
+pub(crate) enum NoSpliceReason {
 	/// No channel can carry the amount to forward, now or once it is usable. A splice does not
 	/// raise the client's `max_htlc_value_in_flight_msat`, which LDK fixes at the channel's open.
 	AboveHtlcMaximum,
@@ -715,13 +1257,10 @@ pub(crate) enum OpenReason {
 	/// The client-trusts-LSP model withholds the funding transaction until the client claims,
 	/// but LDK broadcasts a splice transaction as soon as `tx_signatures` are exchanged.
 	ClientTrustsLsp,
-	/// We have no channel with the client that is not shutting down.
-	NoChannel,
 }
 
 /// A channel with the client, as far as splicing a buy into it is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct ClientChannel {
 	pub(crate) channel_id: ChannelId,
 	pub(crate) channel_value_sats: u64,
@@ -737,39 +1276,43 @@ pub(crate) struct ClientChannel {
 ///
 /// [`ChannelCounterparty::outbound_htlc_maximum_msat`]: lightning::ln::channel_state::ChannelCounterparty::outbound_htlc_maximum_msat
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum ClientChannelState {
-	/// The channel is not yet usable, e.g., as its funding awaits `channel_ready` or the peer is
-	/// reestablishing it. The HTLC maximum is known once the client accepted the channel.
+	/// The channel's funding awaits `channel_ready`. The HTLC maximum is known once the client
+	/// accepted the channel.
 	Pending { outbound_htlc_maximum_msat: Option<u64> },
 	/// A `shutdown` was sent or received for the channel.
 	ShuttingDown,
-	/// The channel is usable, with `outbound_htlcs_msat` of HTLCs to the client in flight, which
-	/// count against the same maximum.
+	/// The channel is ready, with `outbound_htlcs_msat` of HTLCs to the client in flight, which
+	/// count against the same maximum until they settle. Its peer may be reestablishing it.
 	Usable { outbound_htlc_maximum_msat: u64, outbound_htlcs_msat: u64 },
 }
 
-/// Chooses how to provide the liquidity for a buy forwarding `amt_to_forward_msat` to a client
-/// we have `channels` with.
+/// Chooses how to serve a buy forwarding `amt_to_forward_msat` to a client we have `channels`
+/// with.
 ///
-/// A client that can't be spliced with, as it lacks `option_splice` or the service uses the
-/// client-trusts-LSP model, gets a new channel. Otherwise we splice into a usable channel with
-/// room for the payment and wait for a pending channel that may have room, rather than open a
-/// second channel beside it. Among several, we prefer the largest and then the lowest channel id.
-/// We open a new channel when no channel exists or none can carry the payment.
-#[cfg_attr(not(test), allow(dead_code))]
+/// A client with no channel, or only ones shutting down, gets one opened. Otherwise we splice into
+/// a usable channel with room for the payment, and wait for a pending channel that may have room
+/// or a usable one whose HTLCs in flight fill it. A buy that can't be spliced, as the client lacks
+/// `option_splice`, the service uses the client-trusts-LSP model, or no channel can carry the
+/// payment, gets a channel opened beside the client's or its payment failed back, as
+/// `splice_fallback` says. Among several channels, we prefer the largest and then the lowest
+/// channel id.
 pub(crate) fn plan_jit_liquidity(
-	client_supports_splicing: bool, client_trusts_lsp: bool, amt_to_forward_msat: u64,
-	channels: &[ClientChannel],
+	client_supports_splicing: bool, client_trusts_lsp: bool, splice_fallback: LSPS2SpliceFallback,
+	amt_to_forward_msat: u64, channels: &[ClientChannel],
 ) -> JitLiquidityPlan {
 	if channels.iter().all(|channel| channel.state == ClientChannelState::ShuttingDown) {
-		return JitLiquidityPlan::Open(OpenReason::NoChannel);
+		return JitLiquidityPlan::Open;
 	}
+	let fall_back = |reason| match splice_fallback {
+		LSPS2SpliceFallback::FailPayment => JitLiquidityPlan::FailBack(reason),
+		LSPS2SpliceFallback::OpenChannel => JitLiquidityPlan::OpenBeside(reason),
+	};
 	if !client_supports_splicing {
-		return JitLiquidityPlan::Open(OpenReason::ClientLacksSplicing);
+		return fall_back(NoSpliceReason::ClientLacksSplicing);
 	}
 	if client_trusts_lsp {
-		return JitLiquidityPlan::Open(OpenReason::ClientTrustsLsp);
+		return fall_back(NoSpliceReason::ClientTrustsLsp);
 	}
 
 	let preference =
@@ -784,7 +1327,10 @@ pub(crate) fn plan_jit_liquidity(
 		ClientChannelState::Pending { outbound_htlc_maximum_msat } => {
 			outbound_htlc_maximum_msat.map_or(true, |maximum| maximum >= amt_to_forward_msat)
 		},
-		ClientChannelState::ShuttingDown | ClientChannelState::Usable { .. } => false,
+		ClientChannelState::ShuttingDown => false,
+		ClientChannelState::Usable { outbound_htlc_maximum_msat, .. } => {
+			outbound_htlc_maximum_msat >= amt_to_forward_msat
+		},
 	};
 
 	if let Some(channel) = channels.iter().filter(has_room).max_by_key(preference) {
@@ -793,11 +1339,13 @@ pub(crate) fn plan_jit_liquidity(
 	if let Some(channel) = channels.iter().filter(may_have_room).max_by_key(preference) {
 		return JitLiquidityPlan::WaitFor(channel.channel_id);
 	}
-	JitLiquidityPlan::Open(OpenReason::AboveHtlcMaximum)
+	fall_back(NoSpliceReason::AboveHtlcMaximum)
 }
 
 #[cfg(test)]
 mod tests {
+	use bitcoin::FeeRate;
+
 	use super::*;
 
 	const AMOUNT_MSAT: u64 = 50_000_000;
@@ -827,18 +1375,56 @@ mod tests {
 	}
 
 	fn plan(channels: &[ClientChannel]) -> JitLiquidityPlan {
-		plan_jit_liquidity(true, false, AMOUNT_MSAT, channels)
+		plan_jit_liquidity(true, false, LSPS2SpliceFallback::OpenChannel, AMOUNT_MSAT, channels)
+	}
+
+	fn plan_failing_back(channels: &[ClientChannel]) -> JitLiquidityPlan {
+		plan_jit_liquidity(true, false, LSPS2SpliceFallback::FailPayment, AMOUNT_MSAT, channels)
+	}
+
+	#[test]
+	fn a_channel_shutting_down_is_shutting_down_whatever_else_holds() {
+		for is_channel_ready in [false, true] {
+			let state = client_channel_state(is_channel_ready, true, Some(AMOUNT_MSAT), 0);
+			assert_eq!(state, ClientChannelState::ShuttingDown);
+		}
+	}
+
+	#[test]
+	fn a_ready_channel_is_usable_with_its_htlcs_in_flight() {
+		let state = client_channel_state(true, false, Some(AMOUNT_MSAT), 1_000);
+		assert_eq!(
+			state,
+			ClientChannelState::Usable {
+				outbound_htlc_maximum_msat: AMOUNT_MSAT,
+				outbound_htlcs_msat: 1_000
+			}
+		);
+	}
+
+	#[test]
+	fn a_channel_not_yet_ready_is_pending_with_its_maximum_if_known() {
+		for maximum in [None, Some(AMOUNT_MSAT)] {
+			let state = client_channel_state(false, false, maximum, 0);
+			assert_eq!(state, ClientChannelState::Pending { outbound_htlc_maximum_msat: maximum });
+		}
+	}
+
+	#[test]
+	fn the_liquidity_provided_adds_the_over_provisioning() {
+		assert_eq!(jit_liquidity_sats(100_000_000, 100_000), 110_000);
+		assert_eq!(jit_liquidity_sats(100_000_000, 0), 100_000);
 	}
 
 	#[test]
 	fn a_client_without_a_channel_gets_one_opened() {
-		assert_eq!(plan(&[]), JitLiquidityPlan::Open(OpenReason::NoChannel));
+		assert_eq!(plan(&[]), JitLiquidityPlan::Open);
 	}
 
 	#[test]
 	fn a_channel_shutting_down_is_not_spliced_into() {
 		let closing = with_state(1, 100_000, ClientChannelState::ShuttingDown);
-		assert_eq!(plan(&[closing]), JitLiquidityPlan::Open(OpenReason::NoChannel));
+		assert_eq!(plan(&[closing]), JitLiquidityPlan::Open);
 	}
 
 	#[test]
@@ -849,25 +1435,28 @@ mod tests {
 
 	#[test]
 	fn a_client_without_option_splice_gets_a_channel_opened() {
+		let open = LSPS2SpliceFallback::OpenChannel;
 		assert_eq!(
-			plan_jit_liquidity(false, false, AMOUNT_MSAT, &[usable(1, 100_000)]),
-			JitLiquidityPlan::Open(OpenReason::ClientLacksSplicing)
+			plan_jit_liquidity(false, false, open, AMOUNT_MSAT, &[usable(1, 100_000)]),
+			JitLiquidityPlan::OpenBeside(NoSpliceReason::ClientLacksSplicing)
 		);
 	}
 
 	#[test]
 	fn a_client_without_option_splice_gets_a_channel_opened_beside_a_pending_one() {
+		let open = LSPS2SpliceFallback::OpenChannel;
 		assert_eq!(
-			plan_jit_liquidity(false, false, AMOUNT_MSAT, &[pending(1, 100_000)]),
-			JitLiquidityPlan::Open(OpenReason::ClientLacksSplicing)
+			plan_jit_liquidity(false, false, open, AMOUNT_MSAT, &[pending(1, 100_000)]),
+			JitLiquidityPlan::OpenBeside(NoSpliceReason::ClientLacksSplicing)
 		);
 	}
 
 	#[test]
 	fn the_client_trusts_lsp_model_opens_a_channel() {
+		let open = LSPS2SpliceFallback::OpenChannel;
 		assert_eq!(
-			plan_jit_liquidity(true, true, AMOUNT_MSAT, &[usable(1, 100_000)]),
-			JitLiquidityPlan::Open(OpenReason::ClientTrustsLsp)
+			plan_jit_liquidity(true, true, open, AMOUNT_MSAT, &[usable(1, 100_000)]),
+			JitLiquidityPlan::OpenBeside(NoSpliceReason::ClientTrustsLsp)
 		);
 	}
 
@@ -881,7 +1470,56 @@ mod tests {
 				outbound_htlcs_msat: 0,
 			},
 		);
-		assert_eq!(plan(&[channel]), JitLiquidityPlan::Open(OpenReason::AboveHtlcMaximum));
+		assert_eq!(
+			plan(&[channel]),
+			JitLiquidityPlan::OpenBeside(NoSpliceReason::AboveHtlcMaximum)
+		);
+	}
+
+	#[test]
+	fn a_buy_that_cant_be_spliced_fails_back_when_so_configured() {
+		let fail_payment = LSPS2SpliceFallback::FailPayment;
+		let channel = usable(1, 100_000);
+		assert_eq!(
+			plan_jit_liquidity(false, false, fail_payment, AMOUNT_MSAT, &[channel]),
+			JitLiquidityPlan::FailBack(NoSpliceReason::ClientLacksSplicing)
+		);
+		assert_eq!(
+			plan_jit_liquidity(true, true, fail_payment, AMOUNT_MSAT, &[channel]),
+			JitLiquidityPlan::FailBack(NoSpliceReason::ClientTrustsLsp)
+		);
+		let full = with_state(
+			1,
+			1_000_000,
+			ClientChannelState::Usable {
+				outbound_htlc_maximum_msat: AMOUNT_MSAT - 1,
+				outbound_htlcs_msat: 0,
+			},
+		);
+		assert_eq!(
+			plan_failing_back(&[full]),
+			JitLiquidityPlan::FailBack(NoSpliceReason::AboveHtlcMaximum)
+		);
+	}
+
+	#[test]
+	fn failing_back_leaves_a_client_without_a_channel_one_opened() {
+		let closing = with_state(1, 100_000, ClientChannelState::ShuttingDown);
+		assert_eq!(plan_failing_back(&[]), JitLiquidityPlan::Open);
+		assert_eq!(plan_failing_back(&[closing]), JitLiquidityPlan::Open);
+	}
+
+	#[test]
+	fn failing_back_still_splices_or_waits() {
+		let channel = usable(1, 100_000);
+		assert_eq!(plan_failing_back(&[channel]), JitLiquidityPlan::Splice(channel.channel_id));
+		let channel = pending(1, 100_000);
+		assert_eq!(plan_failing_back(&[channel]), JitLiquidityPlan::WaitFor(channel.channel_id));
+	}
+
+	#[test]
+	fn the_fallback_opens_a_channel_by_default() {
+		assert_eq!(LSPS2SpliceFallback::default(), LSPS2SpliceFallback::OpenChannel);
 	}
 
 	#[test]
@@ -898,7 +1536,7 @@ mod tests {
 	}
 
 	#[test]
-	fn htlcs_in_flight_count_against_the_htlc_maximum() {
+	fn a_usable_channel_whose_htlcs_in_flight_fill_it_is_waited_for() {
 		let channel = with_state(
 			1,
 			1_000_000,
@@ -907,7 +1545,40 @@ mod tests {
 				outbound_htlcs_msat: 1,
 			},
 		);
-		assert_eq!(plan(&[channel]), JitLiquidityPlan::Open(OpenReason::AboveHtlcMaximum));
+		assert_eq!(plan(&[channel]), JitLiquidityPlan::WaitFor(channel.channel_id));
+	}
+
+	#[test]
+	fn a_channel_with_room_is_spliced_into_before_one_whose_htlcs_fill_it_is_waited_for() {
+		let busy = with_state(
+			1,
+			1_000_000,
+			ClientChannelState::Usable {
+				outbound_htlc_maximum_msat: AMOUNT_MSAT,
+				outbound_htlcs_msat: 1,
+			},
+		);
+		let channel = usable(2, 100_000);
+		assert_eq!(plan(&[busy, channel]), JitLiquidityPlan::Splice(channel.channel_id));
+	}
+
+	#[test]
+	fn htlcs_count_against_the_htlc_maximum_from_queued_until_the_client_removes_them() {
+		for state in [
+			None,
+			Some(OutboundHTLCStateDetails::AwaitingForward),
+			Some(OutboundHTLCStateDetails::AwaitingRemoteRevokeToAdd),
+			Some(OutboundHTLCStateDetails::Committed),
+		] {
+			assert!(counts_against_htlc_maximum(state.as_ref()), "{:?}", state);
+		}
+		for state in [
+			Some(OutboundHTLCStateDetails::AwaitingCommitmentToRemoveSuccess),
+			Some(OutboundHTLCStateDetails::AwaitingRemoteRevokeToRemoveFailure),
+			Some(OutboundHTLCStateDetails::AwaitingRemoteRevokeToRemoveSuccess),
+		] {
+			assert!(!counts_against_htlc_maximum(state.as_ref()), "{:?}", state);
+		}
 	}
 
 	#[test]
@@ -933,7 +1604,10 @@ mod tests {
 			100_000,
 			ClientChannelState::Pending { outbound_htlc_maximum_msat: Some(AMOUNT_MSAT - 1) },
 		);
-		assert_eq!(plan(&[channel]), JitLiquidityPlan::Open(OpenReason::AboveHtlcMaximum));
+		assert_eq!(
+			plan(&[channel]),
+			JitLiquidityPlan::OpenBeside(NoSpliceReason::AboveHtlcMaximum)
+		);
 	}
 
 	#[test]
@@ -977,5 +1651,36 @@ mod tests {
 	fn among_channels_not_yet_usable_the_largest_is_waited_for() {
 		let (small, large) = (pending(1, 100_000), pending(2, 200_000));
 		assert_eq!(plan(&[small, large]), JitLiquidityPlan::WaitFor(large.channel_id));
+	}
+
+	fn refused(reason: NegotiationFailureReason) -> SpliceStartError {
+		SpliceContributionError::NegotiationFailed { reason }.into()
+	}
+
+	#[test]
+	fn a_buy_waits_for_a_splice_that_took_its_channel_first() {
+		assert!(SpliceStartError::from(SpliceContributionError::ContributionPending).channel_busy());
+		assert!(refused(NegotiationFailureReason::CannotInitiateRbf).channel_busy());
+		assert!(refused(NegotiationFailureReason::FeeRateTooLow).channel_busy());
+		let feerate = FeeRate::from_sat_per_kwu(253);
+		let min_rbf_feerate = FeeRate::from_sat_per_kwu(1000);
+		let outbid = FundingContributionError::FeeRateBelowRbfMinimum { feerate, min_rbf_feerate };
+		assert!(SpliceStartError::from(outbid).channel_busy());
+		assert!(SpliceStartError::PriorContributionPending.channel_busy());
+	}
+
+	#[test]
+	fn a_buy_whose_splice_fails_otherwise_is_failed_back() {
+		let failures = [
+			SpliceStartError::from(SpliceContributionError::ChannelUnavailable),
+			refused(NegotiationFailureReason::ChannelClosing),
+			refused(NegotiationFailureReason::ContributionInvalid),
+			SpliceStartError::InsufficientFunds { available_sats: 0, required_sats: 1 },
+			SpliceStartError::Template(APIError::ChannelUnavailable { err: String::new() }),
+			SpliceStartError::from(FundingContributionError::InvalidSpliceValue),
+		];
+		for failure in failures {
+			assert!(!failure.channel_busy(), "{:?}", failure);
+		}
 	}
 }
