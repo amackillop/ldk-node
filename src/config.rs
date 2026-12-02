@@ -276,6 +276,8 @@ impl Default for ForwardedPaymentTrackingMode {
 )]
 /// | `manually_handle_unknown_bolt11_payments` | false                              |
 /// | `forwarded_payment_tracking_mode`      | Stats                               |
+/// | `inbound_splice_min_depth`             | None                                |
+/// | `outbound_splice_min_depth`            | None                                |
 ///
 /// See [`AnchorChannelsConfig`], [`RouteParametersConfig`], and
 /// [`ForwardedPaymentTrackingMode`] for more information regarding their respective default values.
@@ -379,6 +381,18 @@ pub struct Config {
 	pub manually_handle_unknown_bolt11_payments: bool,
 	/// The mode used for tracking forwarded payments.
 	pub forwarded_payment_tracking_mode: ForwardedPaymentTrackingMode,
+	/// Default minimum confirmations required before sending `splice_locked` for splices this
+	/// node does not contribute inputs or outputs to. When set, applied to new channels and to
+	/// existing channels at [`Node::start`].
+	///
+	/// [`Node::start`]: crate::Node::start
+	pub inbound_splice_min_depth: Option<u32>,
+	/// Default minimum confirmations required before sending `splice_locked` for splices this
+	/// node contributes inputs or outputs to. When set, applied to new channels and to existing
+	/// channels at [`Node::start`].
+	///
+	/// [`Node::start`]: crate::Node::start
+	pub outbound_splice_min_depth: Option<u32>,
 }
 
 impl Default for Config {
@@ -403,6 +417,8 @@ impl Default for Config {
 			hrn_config: HumanReadableNamesConfig::default(),
 			manually_handle_unknown_bolt11_payments: false,
 			forwarded_payment_tracking_mode: ForwardedPaymentTrackingMode::default(),
+			inbound_splice_min_depth: None,
+			outbound_splice_min_depth: None,
 		}
 	}
 }
@@ -604,6 +620,12 @@ pub(crate) fn default_user_config(config: &Config) -> UserConfig {
 	user_config.channel_handshake_config.negotiate_anchor_zero_fee_commitments =
 		config.anchor_channels_config.enable_zero_fee_commitments;
 	user_config.reject_inbound_splices = false;
+	if let Some(inbound_splice_min_depth) = config.inbound_splice_min_depth {
+		user_config.channel_config.inbound_splice_min_depth = inbound_splice_min_depth;
+	}
+	if let Some(outbound_splice_min_depth) = config.outbound_splice_min_depth {
+		user_config.channel_config.outbound_splice_min_depth = outbound_splice_min_depth;
+	}
 
 	let may_announce = may_announce_channel(config).is_ok();
 	user_config.accept_forwards_to_priv_channels = may_announce;
@@ -868,6 +890,22 @@ pub struct ChannelConfig {
 	///
 	/// Please refer to [`LdkChannelConfig`] for further details.
 	pub accept_underpaying_htlcs: bool,
+	/// Minimum confirmations required before sending `splice_locked` for a splice to which this
+	/// node does not contribute inputs or outputs.
+	///
+	/// Setting this to `0` allows zero-confirmation locking of counterparty-funded splices and
+	/// disables RBF on this channel.
+	///
+	/// Please refer to [`LdkChannelConfig`] for further details.
+	pub inbound_splice_min_depth: u32,
+	/// Minimum confirmations required before sending `splice_locked` for a splice to which this
+	/// node contributes inputs or outputs.
+	///
+	/// Setting this to `0` allows zero-confirmation locking of locally funded splices and
+	/// disables RBF on this channel.
+	///
+	/// Please refer to [`LdkChannelConfig`] for further details.
+	pub outbound_splice_min_depth: u32,
 }
 
 impl From<LdkChannelConfig> for ChannelConfig {
@@ -879,12 +917,13 @@ impl From<LdkChannelConfig> for ChannelConfig {
 			max_dust_htlc_exposure: value.max_dust_htlc_exposure.into(),
 			force_close_avoidance_max_fee_satoshis: value.force_close_avoidance_max_fee_satoshis,
 			accept_underpaying_htlcs: value.accept_underpaying_htlcs,
+			inbound_splice_min_depth: value.inbound_splice_min_depth,
+			outbound_splice_min_depth: value.outbound_splice_min_depth,
 		}
 	}
 }
 
-/// Only sets the fields we expose, leaving any other settings of a channel's [`LdkChannelConfig`],
-/// such as its splice minimum depths, untouched when applied.
+/// Maps all exposed fields of [`ChannelConfig`] into a partial [`ChannelConfigUpdate`].
 impl From<ChannelConfig> for ChannelConfigUpdate {
 	fn from(value: ChannelConfig) -> Self {
 		Self {
@@ -898,9 +937,30 @@ impl From<ChannelConfig> for ChannelConfigUpdate {
 				value.force_close_avoidance_max_fee_satoshis,
 			),
 			accept_underpaying_htlcs: Some(value.accept_underpaying_htlcs),
-			..Default::default()
+			inbound_splice_min_depth: Some(value.inbound_splice_min_depth),
+			outbound_splice_min_depth: Some(value.outbound_splice_min_depth),
 		}
 	}
+}
+
+/// Builds a partial [`ChannelConfigUpdate`] containing only configured splice minimum depths that
+/// differ from `current`.
+pub(crate) fn splice_min_depth_config_update(
+	current: Option<&LdkChannelConfig>, inbound_splice_min_depth: Option<u32>,
+	outbound_splice_min_depth: Option<u32>,
+) -> Option<ChannelConfigUpdate> {
+	let inbound = inbound_splice_min_depth
+		.filter(|&depth| current.map_or(true, |c| c.inbound_splice_min_depth != depth));
+	let outbound = outbound_splice_min_depth
+		.filter(|&depth| current.map_or(true, |c| c.outbound_splice_min_depth != depth));
+	if inbound.is_none() && outbound.is_none() {
+		return None;
+	}
+	Some(ChannelConfigUpdate {
+		inbound_splice_min_depth: inbound,
+		outbound_splice_min_depth: outbound,
+		..Default::default()
+	})
 }
 
 impl From<ChannelConfig> for LdkChannelConfig {
@@ -980,8 +1040,9 @@ mod tests {
 	use std::str::FromStr;
 
 	use super::{
-		clamp_full_scan_stop_gap, default_user_config, may_announce_channel, AnnounceError, Config,
-		ElectrumSyncConfig, EsploraSyncConfig, NodeAlias, SocketAddress,
+		clamp_full_scan_stop_gap, default_user_config, may_announce_channel,
+		splice_min_depth_config_update, AnnounceError, ChannelConfig, ChannelConfigUpdate, Config,
+		ElectrumSyncConfig, EsploraSyncConfig, LdkChannelConfig, NodeAlias, SocketAddress,
 		DEFAULT_FULL_SCAN_STOP_GAP, MAX_FULL_SCAN_STOP_GAP, MIN_FULL_SCAN_STOP_GAP,
 	};
 
@@ -1078,5 +1139,58 @@ mod tests {
 		assert_eq!(clamp_full_scan_stop_gap(MAX_FULL_SCAN_STOP_GAP), MAX_FULL_SCAN_STOP_GAP);
 		assert_eq!(clamp_full_scan_stop_gap(0), MIN_FULL_SCAN_STOP_GAP);
 		assert_eq!(clamp_full_scan_stop_gap(MAX_FULL_SCAN_STOP_GAP + 1), MAX_FULL_SCAN_STOP_GAP);
+	}
+
+	#[test]
+	fn channel_config_maps_splice_min_depths_and_partial_updates() {
+		let default_cfg = ChannelConfig::default();
+		assert_eq!(default_cfg.inbound_splice_min_depth, 6);
+		assert_eq!(default_cfg.outbound_splice_min_depth, 6);
+
+		let custom = ChannelConfig {
+			inbound_splice_min_depth: 3,
+			outbound_splice_min_depth: 0,
+			accept_underpaying_htlcs: true,
+			..default_cfg
+		};
+		let update: ChannelConfigUpdate = custom.into();
+		assert_eq!(update.inbound_splice_min_depth, Some(3));
+		assert_eq!(update.outbound_splice_min_depth, Some(0));
+		assert_eq!(update.accept_underpaying_htlcs, Some(true));
+
+		let ldk: LdkChannelConfig = custom.into();
+		assert_eq!(ldk.inbound_splice_min_depth, 3);
+		assert_eq!(ldk.outbound_splice_min_depth, 0);
+		assert_eq!(ChannelConfig::from(ldk), custom);
+
+		let node_cfg = Config {
+			inbound_splice_min_depth: Some(0),
+			outbound_splice_min_depth: Some(2),
+			..Config::default()
+		};
+		let user_cfg = default_user_config(&node_cfg);
+		assert_eq!(user_cfg.channel_config.inbound_splice_min_depth, 0);
+		assert_eq!(user_cfg.channel_config.outbound_splice_min_depth, 2);
+
+		let existing = LdkChannelConfig {
+			accept_underpaying_htlcs: true,
+			inbound_splice_min_depth: 6,
+			outbound_splice_min_depth: 6,
+			..LdkChannelConfig::default()
+		};
+		assert!(splice_min_depth_config_update(Some(&existing), None, None).is_none());
+		assert!(splice_min_depth_config_update(Some(&existing), Some(6), Some(6)).is_none());
+
+		let partial =
+			splice_min_depth_config_update(Some(&existing), Some(6), Some(0)).expect("differs");
+		assert_eq!(partial.inbound_splice_min_depth, None);
+		assert_eq!(partial.outbound_splice_min_depth, Some(0));
+		assert_eq!(partial.accept_underpaying_htlcs, None);
+
+		let mut applied = existing;
+		applied.apply(&partial);
+		assert!(applied.accept_underpaying_htlcs);
+		assert_eq!(applied.inbound_splice_min_depth, 6);
+		assert_eq!(applied.outbound_splice_min_depth, 0);
 	}
 }

@@ -133,9 +133,9 @@ use bitcoin::{Address, Amount, BlockHash, Network};
 pub use builder::{BuildError, Builder};
 use chain::ChainSource;
 use config::{
-	default_user_config, may_announce_channel, AsyncPaymentsRole, ChannelConfig, Config,
-	LNURL_AUTH_TIMEOUT_SECS, NODE_ANN_BCAST_INTERVAL, PEER_RECONNECTION_INTERVAL,
-	RGS_SYNC_INTERVAL,
+	default_user_config, may_announce_channel, splice_min_depth_config_update, AsyncPaymentsRole,
+	ChannelConfig, Config, LNURL_AUTH_TIMEOUT_SECS, NODE_ANN_BCAST_INTERVAL,
+	PEER_RECONNECTION_INTERVAL, RGS_SYNC_INTERVAL,
 };
 use connection::ConnectionManager;
 pub use error::Error as NodeError;
@@ -417,6 +417,34 @@ impl Node {
 		self.runtime.block_on(self.wallet.unlock_unreferenced_outpoints(|outpoint| {
 			has_untracked_funding || referenced.contains(outpoint)
 		}))?;
+
+		// Apply configured splice minimum depths to existing channels before peers connect.
+		if self.config.inbound_splice_min_depth.is_some()
+			|| self.config.outbound_splice_min_depth.is_some()
+		{
+			for channel in &channels {
+				let Some(update) = splice_min_depth_config_update(
+					channel.config.as_ref(),
+					self.config.inbound_splice_min_depth,
+					self.config.outbound_splice_min_depth,
+				) else {
+					continue;
+				};
+				if let Err(e) = self.channel_manager.update_partial_channel_config(
+					&channel.counterparty.node_id,
+					&[channel.channel_id],
+					&update,
+				) {
+					log_error!(
+						self.logger,
+						"Failed to apply configured splice min depths to channel {}: {:?}",
+						channel.channel_id,
+						e,
+					);
+				}
+			}
+		}
+		self.liquidity_source.lsps2_service().apply_channel_splice_min_depths();
 
 		// Synchronize Lightning chain state before peers or event processing can act on stale
 		// confirmations. Each restored ChannelMonitor may have been persisted at a different tip.
@@ -1523,7 +1551,9 @@ impl Node {
 
 		let mut user_config = default_user_config(&self.config);
 		user_config.channel_handshake_config.announce_for_forwarding = announce_for_forwarding;
-		user_config.channel_config.apply(&channel_config.unwrap_or_default().into());
+		if let Some(channel_config) = channel_config {
+			user_config.channel_config.apply(&channel_config.into());
+		}
 
 		// Unannounced channels rely on LDK's default of 100% inbound HTLC value-in-flight
 		// to support large initial payments via LSPS2.

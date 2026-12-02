@@ -7224,6 +7224,8 @@ async fn do_lsps2_client_service_integration(client_trusts_lsp: bool) {
 		max_client_to_self_delay: 1024,
 		client_trusts_lsp,
 		disable_client_reserve: false,
+		inbound_splice_min_depth: 6,
+		outbound_splice_min_depth: 0,
 	};
 
 	let service_config = random_config();
@@ -7573,6 +7575,8 @@ async fn bolt12_lsps2_client_service_integration() {
 		max_client_to_self_delay: 1024,
 		client_trusts_lsp: true,
 		disable_client_reserve: false,
+		inbound_splice_min_depth: 6,
+		outbound_splice_min_depth: 0,
 	};
 
 	let service_config = random_config();
@@ -8053,6 +8057,8 @@ async fn do_lsps2_service_enforces_max_client_to_self_delay(
 		max_client_to_self_delay,
 		client_trusts_lsp: false,
 		disable_client_reserve: false,
+		inbound_splice_min_depth: 6,
+		outbound_splice_min_depth: 0,
 	};
 
 	let service_config = random_config();
@@ -8149,6 +8155,8 @@ async fn lsps2_client_trusts_lsp() {
 		max_client_to_self_delay: 1024,
 		client_trusts_lsp: true,
 		disable_client_reserve: false,
+		inbound_splice_min_depth: 6,
+		outbound_splice_min_depth: 0,
 	};
 
 	let service_config = random_config();
@@ -8322,6 +8330,8 @@ async fn lsps2_lsp_trusts_client_but_client_does_not_claim() {
 		max_client_to_self_delay: 1024,
 		client_trusts_lsp: false,
 		disable_client_reserve: false,
+		inbound_splice_min_depth: 6,
+		outbound_splice_min_depth: 0,
 	};
 
 	let service_config = random_config();
@@ -8451,6 +8461,8 @@ async fn setup_lsps2_nodes<S: PaginatedKVStore + Send + Sync + 'static>(
 		max_client_to_self_delay: 1024,
 		client_trusts_lsp: false,
 		disable_client_reserve: false,
+		inbound_splice_min_depth: 6,
+		outbound_splice_min_depth: 0,
 	};
 
 	let service_config = random_config();
@@ -9564,6 +9576,8 @@ async fn do_lsps2_multi_lsp_picks_cheapest(
 		max_client_to_self_delay: 1024,
 		client_trusts_lsp: true,
 		disable_client_reserve: false,
+		inbound_splice_min_depth: 6,
+		outbound_splice_min_depth: 0,
 	};
 	let cheap_node_config = random_config();
 	setup_builder!(cheap_builder, cheap_node_config.node_config);
@@ -9587,6 +9601,8 @@ async fn do_lsps2_multi_lsp_picks_cheapest(
 		max_client_to_self_delay: 1024,
 		client_trusts_lsp: true,
 		disable_client_reserve: false,
+		inbound_splice_min_depth: 6,
+		outbound_splice_min_depth: 0,
 	};
 	let expensive_node_config = random_config();
 	setup_builder!(expensive_builder, expensive_node_config.node_config);
@@ -9871,6 +9887,8 @@ async fn lsps2_service_funding_fee_does_not_spend_anchor_reserve() {
 		max_client_to_self_delay: 1024,
 		client_trusts_lsp: false,
 		disable_client_reserve: false,
+		inbound_splice_min_depth: 6,
+		outbound_splice_min_depth: 0,
 	};
 
 	let service_config = random_config();
@@ -9963,6 +9981,261 @@ async fn lsps2_service_funding_fee_does_not_spend_anchor_reserve() {
 		service_funds_sat - anchor_reserve_sat
 	);
 
+	service_node.stop().unwrap();
+	client_node.stop().unwrap();
+	payer_node.stop().unwrap();
+}
+
+/// Verifies the splice minimum-depth policy across new and restarted channels:
+/// - `LSPS2ServiceConfig`'s splice depths apply strictly to LSPS2 client channels (non-client
+///   routing channels keep `(6, 6)`), both at open and on restart via `Node::start`.
+/// - An LSP-funded splice locks at 0-conf without mining a block on both a restarted pre-existing
+///   channel and a newly opened channel.
+/// - A client-contributed splice waits for the LSP's `inbound_splice_min_depth` confirmations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps2_splice_min_depth_policy() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
+
+	let mut sync_config = EsploraSyncConfig::default();
+	sync_config.background_sync_config = None;
+
+	let make_lsps2_cfg = |inbound_splice_min_depth, outbound_splice_min_depth| LSPS2ServiceConfig {
+		require_token: None,
+		advertise_service: false,
+		channel_opening_fee_ppm: 10_000,
+		channel_over_provisioning_ppm: 100_000,
+		max_payment_size_msat: 1_000_000_000,
+		min_payment_size_msat: 0,
+		min_channel_lifetime: 100,
+		min_channel_opening_fee_msat: 1_000,
+		max_client_to_self_delay: 1024,
+		client_trusts_lsp: false,
+		disable_client_reserve: false,
+		inbound_splice_min_depth,
+		outbound_splice_min_depth,
+	};
+
+	// Start with (6, 6) on both service and client to simulate pre-existing channels persisted
+	// before 0-conf splice depths were configured.
+	let service_config = random_config();
+	setup_builder!(service_builder, service_config.node_config.clone());
+	service_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
+	service_builder.enable_liquidity_provider(make_lsps2_cfg(6, 6));
+	let service_node = service_builder.build(service_config.node_entropy.into()).unwrap();
+	service_node.start().unwrap();
+	let service_node_id = service_node.node_id();
+	let service_addr = service_node.listening_addresses().unwrap().first().unwrap().clone();
+
+	let mut client_config = random_config();
+	setup_builder!(client_builder, client_config.node_config.clone());
+	client_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
+	client_builder.add_liquidity_source(service_node_id, service_addr.clone(), None, true);
+	let client_node = client_builder.build(client_config.node_entropy.into()).unwrap();
+	client_node.start().unwrap();
+	let client_node_id = client_node.node_id();
+
+	let payer_config = random_config();
+	setup_builder!(payer_builder, payer_config.node_config);
+	payer_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
+	let payer_node = payer_builder.build(payer_config.node_entropy.into()).unwrap();
+	payer_node.start().unwrap();
+	let payer_node_id = payer_node.node_id();
+
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![
+			service_node.onchain_payment().new_address().unwrap(),
+			service_node.onchain_payment().new_address().unwrap(),
+			service_node.onchain_payment().new_address().unwrap(),
+			client_node.onchain_payment().new_address().unwrap(),
+			payer_node.onchain_payment().new_address().unwrap(),
+		],
+		Amount::from_sat(5_000_000),
+	)
+	.await;
+	service_node.sync_wallets().unwrap();
+	client_node.sync_wallets().unwrap();
+	payer_node.sync_wallets().unwrap();
+
+	// Non-client routing channel between payer and service.
+	open_channel(&payer_node, &service_node, 3_000_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	service_node.sync_wallets().unwrap();
+	payer_node.sync_wallets().unwrap();
+	expect_channel_ready_event!(payer_node, service_node_id);
+	expect_channel_ready_event!(service_node, payer_node_id);
+
+	// Pre-existing LSPS2 channel opened with (6, 6).
+	let desc = Bolt11InvoiceDescription::Direct(Description::new("preexisting".into()).unwrap());
+	let invoice = client_node
+		.bolt11_payment()
+		.receive_via_jit_channel(100_000_000, &desc.into(), 1024)
+		.unwrap();
+	let payment_id = payer_node.bolt11_payment().send(&invoice, None).unwrap();
+	expect_channel_pending_event!(service_node, client_node_id);
+	expect_channel_ready_event!(service_node, client_node_id);
+	expect_channel_pending_event!(client_node, service_node_id);
+	expect_channel_ready_event!(client_node, service_node_id);
+	expect_payment_received_event!(client_node, 99_000_000);
+	expect_event!(service_node, PaymentForwarded);
+	expect_payment_successful_event!(payer_node, payment_id, None);
+
+	// Confirm the funding tx so the channel can be spliced after restart.
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	service_node.sync_wallets().unwrap();
+	client_node.sync_wallets().unwrap();
+
+	let svc_lsps2_chan = service_node
+		.list_channels()
+		.into_iter()
+		.find(|c| c.counterparty.node_id == client_node_id)
+		.unwrap();
+	assert_eq!(svc_lsps2_chan.config.inbound_splice_min_depth, 6);
+	assert_eq!(svc_lsps2_chan.config.outbound_splice_min_depth, 6);
+
+	let cli_chan = client_node.list_channels().into_iter().next().unwrap();
+	assert_eq!(cli_chan.config.inbound_splice_min_depth, 6);
+	assert_eq!(cli_chan.config.outbound_splice_min_depth, 6);
+	assert!(cli_chan.config.accept_underpaying_htlcs);
+
+	// Restart service with LSPS2 depths (inbound: 2, outbound: 0) and client with (0, 0).
+	service_node.stop().unwrap();
+	client_node.stop().unwrap();
+	drop(service_node);
+	drop(client_node);
+
+	setup_builder!(service_builder, service_config.node_config.clone());
+	service_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
+	service_builder.enable_liquidity_provider(make_lsps2_cfg(2, 0));
+	let service_node = service_builder.build(service_config.node_entropy.into()).unwrap();
+	service_node.start().unwrap();
+
+	client_config.node_config.inbound_splice_min_depth = Some(0);
+	client_config.node_config.outbound_splice_min_depth = Some(0);
+	setup_builder!(client_builder, client_config.node_config.clone());
+	client_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
+	client_builder.add_liquidity_source(service_node_id, service_addr.clone(), None, true);
+	let client_node = client_builder.build(client_config.node_entropy.into()).unwrap();
+	client_node.start().unwrap();
+
+	// Node::start updated only the LSPS2 client channel on the LSP, leaving the payer channel at (6, 6).
+	let svc_payer_chan = service_node
+		.list_channels()
+		.into_iter()
+		.find(|c| c.counterparty.node_id == payer_node_id)
+		.unwrap();
+	assert_eq!(svc_payer_chan.config.inbound_splice_min_depth, 6);
+	assert_eq!(svc_payer_chan.config.outbound_splice_min_depth, 6);
+
+	let svc_lsps2_chan = service_node
+		.list_channels()
+		.into_iter()
+		.find(|c| c.counterparty.node_id == client_node_id)
+		.unwrap();
+	assert_eq!(svc_lsps2_chan.config.inbound_splice_min_depth, 2);
+	assert_eq!(svc_lsps2_chan.config.outbound_splice_min_depth, 0);
+
+	let cli_chan = client_node.list_channels().into_iter().next().unwrap();
+	assert_eq!(cli_chan.config.inbound_splice_min_depth, 0);
+	assert_eq!(cli_chan.config.outbound_splice_min_depth, 0);
+	assert!(cli_chan.config.accept_underpaying_htlcs);
+
+	// Wait for client <-> service to reconnect after restart.
+	client_node.connect(service_node_id, service_addr.clone(), true).unwrap();
+	while !client_node.list_channels().iter().all(|c| c.is_usable)
+		|| !service_node
+			.list_channels()
+			.iter()
+			.any(|c| c.counterparty.node_id == client_node_id && c.is_usable)
+	{
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+	// LDK may regenerate `PaymentClaimed` across a restart (best-effort dedup); drain it if so.
+	while matches!(client_node.next_event(), Some(Event::PaymentReceived { .. })) {
+		client_node.event_handled().unwrap();
+	}
+
+	// 1) LSP-funded splice on the restarted pre-existing channel locks at 0-conf without mining.
+	service_node.splice_in(&svc_lsps2_chan.user_channel_id, client_node_id, 50_000, None).unwrap();
+	let lsp_splice = expect_splice_negotiated_event!(service_node, client_node_id);
+	expect_channel_ready_event!(service_node, client_node_id);
+	expect_channel_ready_event!(client_node, service_node_id);
+
+	// Confirm the LSP splice before testing a client-contributed splice.
+	wait_for_tx(&electrsd.client, lsp_splice.txid).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	service_node.sync_wallets().unwrap();
+	client_node.sync_wallets().unwrap();
+
+	// 2) Client-contributed splice waits for LSP's inbound_splice_min_depth (2 confirmations).
+	client_node.splice_in(&cli_chan.user_channel_id, service_node_id, 50_000, None).unwrap();
+	let client_splice = expect_splice_negotiated_event!(client_node, service_node_id);
+	wait_for_tx(&electrsd.client, client_splice.txid).await;
+
+	// Still not locked at 0-conf or 1-conf.
+	tokio::time::sleep(Duration::from_millis(500)).await;
+	assert!(service_node.next_event().is_none());
+	assert!(client_node.next_event().is_none());
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	service_node.sync_wallets().unwrap();
+	client_node.sync_wallets().unwrap();
+	tokio::time::sleep(Duration::from_millis(500)).await;
+	assert!(service_node.next_event().is_none());
+	assert!(client_node.next_event().is_none());
+
+	// 2nd confirmation satisfies LSP's inbound_splice_min_depth = 2 and locks the splice.
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	service_node.sync_wallets().unwrap();
+	client_node.sync_wallets().unwrap();
+	expect_channel_ready_event!(service_node, client_node_id);
+	expect_channel_ready_event!(client_node, service_node_id);
+
+	// 3) Newly opened LSPS2 channel gets (2, 0) immediately and locks an LSP splice at 0-conf.
+	payer_node.connect(service_node_id, service_addr.clone(), true).unwrap();
+	while !payer_node.list_channels().iter().all(|c| c.is_usable) {
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+	let mut client2_config = random_config();
+	client2_config.node_config.inbound_splice_min_depth = Some(0);
+	client2_config.node_config.outbound_splice_min_depth = Some(0);
+	setup_builder!(client2_builder, client2_config.node_config);
+	client2_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
+	client2_builder.add_liquidity_source(service_node_id, service_addr.clone(), None, true);
+	let client2_node = client2_builder.build(client2_config.node_entropy.into()).unwrap();
+	client2_node.start().unwrap();
+	let client2_node_id = client2_node.node_id();
+
+	let desc2 = Bolt11InvoiceDescription::Direct(Description::new("new-lsps2".into()).unwrap());
+	let invoice2 = client2_node
+		.bolt11_payment()
+		.receive_via_jit_channel(100_000_000, &desc2.into(), 1024)
+		.unwrap();
+	let payment_id2 = payer_node.bolt11_payment().send(&invoice2, None).unwrap();
+	expect_channel_pending_event!(service_node, client2_node_id);
+	expect_channel_ready_event!(service_node, client2_node_id);
+	expect_channel_pending_event!(client2_node, service_node_id);
+	expect_channel_ready_event!(client2_node, service_node_id);
+	expect_payment_received_event!(client2_node, 99_000_000);
+	expect_event!(service_node, PaymentForwarded);
+	expect_payment_successful_event!(payer_node, payment_id2, None);
+
+	let svc_c2_chan = service_node
+		.list_channels()
+		.into_iter()
+		.find(|c| c.counterparty.node_id == client2_node_id)
+		.unwrap();
+	assert_eq!(svc_c2_chan.config.inbound_splice_min_depth, 2);
+	assert_eq!(svc_c2_chan.config.outbound_splice_min_depth, 0);
+
+	service_node.splice_in(&svc_c2_chan.user_channel_id, client2_node_id, 50_000, None).unwrap();
+	expect_splice_negotiated_event!(service_node, client2_node_id);
+	expect_channel_ready_event!(service_node, client2_node_id);
+	expect_channel_ready_event!(client2_node, service_node_id);
+
+	client2_node.stop().unwrap();
 	service_node.stop().unwrap();
 	client_node.stop().unwrap();
 	payer_node.stop().unwrap();

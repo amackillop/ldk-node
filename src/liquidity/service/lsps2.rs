@@ -23,6 +23,7 @@ use lightning_liquidity::lsps2::msgs::LSPS2RawOpeningFeeParams;
 use lightning_liquidity::lsps2::service::LSPS2ServiceConfig as LdkLSPS2ServiceConfig;
 use lightning_types::payment::PaymentHash;
 
+use crate::config::splice_min_depth_config_update;
 use crate::fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator};
 use crate::logger::{log_error, log_trace, LdkLogger};
 use crate::types::{ChannelManager, KeysManager, LiquidityManager, PeerManager, Wallet};
@@ -109,6 +110,13 @@ pub struct LSPS2ServiceConfig {
 	///
 	/// [`Node::open_0reserve_channel`]: crate::Node::open_0reserve_channel
 	pub disable_client_reserve: bool,
+	/// Minimum confirmations required before sending `splice_locked` for a splice the client
+	/// contributes inputs or outputs to on an LSPS2 client channel.
+	pub inbound_splice_min_depth: u32,
+	/// Minimum confirmations required before sending `splice_locked` for a splice the service
+	/// contributes inputs or outputs to on an LSPS2 client channel. Set to `0` for zero-conf
+	/// LSPS2 splice-ins while keeping non-client routing channels at their defaults.
+	pub outbound_splice_min_depth: u32,
 }
 
 impl<L: Deref> LSPS2ServiceLiquiditySource<L>
@@ -121,6 +129,47 @@ where
 
 	pub(crate) fn liquidity_manager(&self) -> Arc<LiquidityManager> {
 		Arc::clone(&self.liquidity_manager)
+	}
+
+	/// Applies the configured LSPS2 splice minimum depths strictly to existing LSPS2 client
+	/// channels so non-client routing channels keep their defaults and stay RBF-compatible.
+	pub(crate) fn apply_channel_splice_min_depths(&self) {
+		let Some(lsps2_service) = self.lsps2_service.as_ref() else { return };
+		let Some(handler) = self.liquidity_manager.lsps2_service_handler() else { return };
+		let inbound = lsps2_service.service_config.inbound_splice_min_depth;
+		let outbound = lsps2_service.service_config.outbound_splice_min_depth;
+		for channel in self.channel_manager.list_channels() {
+			// `channel_needs_manual_broadcast` returns `Ok(_)` iff `user_channel_id` belongs to a
+			// persisted LSPS2 JIT channel for this counterparty.
+			if handler
+				.channel_needs_manual_broadcast(
+					channel.user_channel_id,
+					&channel.counterparty.node_id,
+				)
+				.is_err()
+			{
+				continue;
+			}
+			let Some(update) = splice_min_depth_config_update(
+				channel.config.as_ref(),
+				Some(inbound),
+				Some(outbound),
+			) else {
+				continue;
+			};
+			if let Err(e) = self.channel_manager.update_partial_channel_config(
+				&channel.counterparty.node_id,
+				&[channel.channel_id],
+				&update,
+			) {
+				log_error!(
+					self.logger,
+					"Failed to apply LSPS2 splice min depths to channel {}: {:?}",
+					channel.channel_id,
+					e,
+				);
+			}
+		}
 	}
 
 	pub(crate) fn lsps2_channel_needs_manual_broadcast(
@@ -583,6 +632,10 @@ where
 				// TODO: revisit this decision eventually.
 				config.channel_config.forwarding_fee_base_msat = 0;
 				config.channel_config.forwarding_fee_proportional_millionths = 0;
+				config.channel_config.inbound_splice_min_depth =
+					service_config.inbound_splice_min_depth;
+				config.channel_config.outbound_splice_min_depth =
+					service_config.outbound_splice_min_depth;
 
 				// Ensure the client's `to_self_delay` doesn't exceed the limit agreed upon in the
 				// selected opening fee parameters. Events persisted before the limit was carried
