@@ -447,6 +447,7 @@ where
 				buy_max_client_to_self_delay: Mutex::new(HashMap::new()),
 				disconnected_peers_to_cancel: Mutex::new(HashSet::new()),
 				deferred_peers: Mutex::new(HashSet::new()),
+				expiry_retry_at: Mutex::new(None),
 				expiry_canceled_splices: Mutex::new(HashSet::new()),
 			}),
 			pending_lsps0_discovery: Mutex::new(HashMap::new()),

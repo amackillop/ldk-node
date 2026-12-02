@@ -10573,6 +10573,281 @@ async fn lsps2_service_fails_deferred_buy_past_valid_until_with_unknown_next_pee
 
 #[cfg(feature = "chain-bitcoind")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps2_service_expires_channel_less_deferred_buy_after_restart() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let service_store = NamespaceWriteFailingStore::new("unused");
+	let service_config = random_config();
+	let service_logs = Arc::new(CollectingLogWriter::new());
+	let service_node = build_lsps2_service_node(
+		&bitcoind,
+		&electrsd,
+		&service_config,
+		service_store.clone(),
+		Lsps2Channels::Spliceable,
+		LSPS2SpliceFallback::OpenChannel,
+		Some(Arc::clone(&service_logs)),
+	);
+	let client_node =
+		build_lsps2_client(&bitcoind, &electrsd, &service_node, false, Lsps2Channels::Spliceable);
+	let payer_config = random_config();
+	setup_builder!(payer_builder, payer_config.node_config);
+	configure_chain_source(&TestChainSource::Esplora(&electrsd), &mut payer_builder, &payer_config);
+	let payer_node = payer_builder.build(payer_config.node_entropy.into()).unwrap();
+	payer_node.start().unwrap();
+
+	premine_blocks(&bitcoind.client, &electrsd.client).await;
+	for node in [&service_node, &client_node, &payer_node] {
+		let addr = node.onchain_payment().new_address().unwrap();
+		distribute_funds_unconfirmed(
+			&bitcoind.client,
+			&electrsd.client,
+			vec![addr],
+			Amount::from_sat(10_000_000),
+		)
+		.await;
+	}
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	service_node.sync_wallets().unwrap();
+	client_node.sync_wallets().unwrap();
+	payer_node.sync_wallets().unwrap();
+
+	open_channel(&payer_node, &service_node, 5_000_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	service_node.sync_wallets().unwrap();
+	payer_node.sync_wallets().unwrap();
+	expect_channel_ready_event!(payer_node, service_node.node_id());
+	expect_channel_ready_event!(service_node, payer_node.node_id());
+
+	open_first_confirmed_jit_channel(
+		&bitcoind,
+		&electrsd,
+		&service_node,
+		&client_node,
+		&payer_node,
+		100_000_000,
+	)
+	.await;
+
+	// Defer a second buy behind an operator splice.
+	let client_node_id = client_node.node_id();
+	let user_channel_id = service_node
+		.list_channels()
+		.into_iter()
+		.find(|channel| channel.counterparty.node_id == client_node_id)
+		.unwrap()
+		.user_channel_id;
+	service_node.splice_in(&user_channel_id, client_node_id, 200_000, None).unwrap();
+	let operator_splice_txo = expect_splice_negotiated_event!(service_node, client_node_id);
+	wait_for_tx(&electrsd.client, operator_splice_txo.txid).await;
+
+	let _payer_payment_id = pay_jit_invoice(&client_node, &payer_node, 30_000_000);
+	assert_logged(&service_logs, "already has a negotiated splice or local splice contribution")
+		.await;
+
+	// Take the client offline and close its only channel so the deferred buy remains queued
+	// with zero channels for this counterparty in `list_channels()`.
+	client_node.stop().unwrap();
+	for _ in 0..50 {
+		if !service_node.list_peers().iter().any(|p| p.node_id == client_node_id && p.is_connected)
+		{
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+	service_node.force_close_channel(&user_channel_id, client_node_id, None).unwrap();
+	expect_event!(service_node, ChannelClosed);
+	assert!(
+		service_node.list_channels().iter().all(|c| c.counterparty.node_id != client_node_id),
+		"expected zero channels for client after force close"
+	);
+	assert_logged(&service_logs, "Deferring LSPS2 buy").await;
+
+	service_node.stop().unwrap();
+	drop(service_node);
+
+	let keys =
+		KVStore::list(&service_store, "lightning_liquidity_state", "lsps2_service").await.unwrap();
+	assert_eq!(keys.len(), 1);
+	let mut peer_bytes =
+		KVStore::read(&service_store, "lightning_liquidity_state", "lsps2_service", &keys[0])
+			.await
+			.unwrap();
+	let soon = chrono::Utc::now() + chrono::Duration::seconds(2);
+	let count = rewrite_rfc3339_timestamps_in_place(&mut peer_bytes, soon);
+	assert!(count >= 1, "expected valid_until timestamp for deferred buy, found {}", count);
+	KVStore::write(
+		&service_store,
+		"lightning_liquidity_state",
+		"lsps2_service",
+		&keys[0],
+		peer_bytes,
+	)
+	.await
+	.unwrap();
+
+	// Restart with zero channels for the offline client: startup must still track the peer
+	// via `counterparties_awaiting_channel` and expire its buy with `UnknownNextPeer`.
+	let service_logs_after = Arc::new(CollectingLogWriter::new());
+	let service_node = build_lsps2_service_node(
+		&bitcoind,
+		&electrsd,
+		&service_config,
+		service_store,
+		Lsps2Channels::Spliceable,
+		LSPS2SpliceFallback::OpenChannel,
+		Some(Arc::clone(&service_logs_after)),
+	);
+	assert!(
+		service_node.list_channels().iter().all(|c| c.counterparty.node_id != client_node_id),
+		"expected zero channels for client after restart"
+	);
+	let service_addr = service_node.listening_addresses().unwrap().first().unwrap().clone();
+	payer_node.connect(service_node.node_id(), service_addr, false).unwrap();
+
+	assert_logged(&service_logs_after, "Failing expired LSPS2 buy").await;
+	expect_event!(payer_node, PaymentFailed);
+}
+
+#[cfg(feature = "chain-bitcoind")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps2_service_retries_expired_buy_after_persistence_failure() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let service_store = NamespaceWriteFailingStore::new("lightning_liquidity_state");
+	let service_config = random_config();
+	let service_logs = Arc::new(CollectingLogWriter::new());
+	let service_node = build_lsps2_service_node(
+		&bitcoind,
+		&electrsd,
+		&service_config,
+		service_store.clone(),
+		Lsps2Channels::Spliceable,
+		LSPS2SpliceFallback::OpenChannel,
+		Some(Arc::clone(&service_logs)),
+	);
+	let client_node =
+		build_lsps2_client(&bitcoind, &electrsd, &service_node, false, Lsps2Channels::Spliceable);
+	let payer_config = random_config();
+	setup_builder!(payer_builder, payer_config.node_config);
+	configure_chain_source(&TestChainSource::Esplora(&electrsd), &mut payer_builder, &payer_config);
+	let payer_node = payer_builder.build(payer_config.node_entropy.into()).unwrap();
+	payer_node.start().unwrap();
+
+	premine_blocks(&bitcoind.client, &electrsd.client).await;
+	for node in [&service_node, &client_node, &payer_node] {
+		let addr = node.onchain_payment().new_address().unwrap();
+		distribute_funds_unconfirmed(
+			&bitcoind.client,
+			&electrsd.client,
+			vec![addr],
+			Amount::from_sat(10_000_000),
+		)
+		.await;
+	}
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	service_node.sync_wallets().unwrap();
+	client_node.sync_wallets().unwrap();
+	payer_node.sync_wallets().unwrap();
+
+	open_channel(&payer_node, &service_node, 5_000_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	service_node.sync_wallets().unwrap();
+	payer_node.sync_wallets().unwrap();
+	expect_channel_ready_event!(payer_node, service_node.node_id());
+	expect_channel_ready_event!(service_node, payer_node.node_id());
+
+	open_first_confirmed_jit_channel(
+		&bitcoind,
+		&electrsd,
+		&service_node,
+		&client_node,
+		&payer_node,
+		100_000_000,
+	)
+	.await;
+
+	let user_channel_id = service_node
+		.list_channels()
+		.into_iter()
+		.find(|channel| channel.counterparty.node_id == client_node.node_id())
+		.unwrap()
+		.user_channel_id;
+	service_node.splice_in(&user_channel_id, client_node.node_id(), 200_000, None).unwrap();
+	let operator_splice_txo = expect_splice_negotiated_event!(service_node, client_node.node_id());
+	wait_for_tx(&electrsd.client, operator_splice_txo.txid).await;
+
+	let _payer_payment_id = pay_jit_invoice(&client_node, &payer_node, 30_000_000);
+	assert_logged(&service_logs, "already has a negotiated splice or local splice contribution")
+		.await;
+
+	client_node.stop().unwrap();
+	service_node.stop().unwrap();
+	drop(service_node);
+
+	let keys =
+		KVStore::list(&service_store, "lightning_liquidity_state", "lsps2_service").await.unwrap();
+	assert_eq!(keys.len(), 1);
+	let mut peer_bytes =
+		KVStore::read(&service_store, "lightning_liquidity_state", "lsps2_service", &keys[0])
+			.await
+			.unwrap();
+	let soon = chrono::Utc::now() + chrono::Duration::seconds(4);
+	let count = rewrite_rfc3339_timestamps_in_place(&mut peer_bytes, soon);
+	assert!(count >= 2, "expected timestamps for open and deferred buys, found {}", count);
+	KVStore::write(
+		&service_store,
+		"lightning_liquidity_state",
+		"lsps2_service",
+		&keys[0],
+		peer_bytes,
+	)
+	.await
+	.unwrap();
+
+	// Restart, let startup and held-HTLC replay finish, then inject persistence failure so the
+	// first `fail_expired_buys()` attempt fails. The peer must stay tracked in `deferred_peers`,
+	// back off without spinning, and succeed on retry once writes recover.
+	let service_logs_after = Arc::new(CollectingLogWriter::new());
+	let service_node = build_lsps2_service_node(
+		&bitcoind,
+		&electrsd,
+		&service_config,
+		service_store.clone(),
+		Lsps2Channels::Spliceable,
+		LSPS2SpliceFallback::OpenChannel,
+		Some(Arc::clone(&service_logs_after)),
+	);
+	let service_addr = service_node.listening_addresses().unwrap().first().unwrap().clone();
+	payer_node.connect(service_node.node_id(), service_addr, false).unwrap();
+
+	assert_logged(&service_logs_after, "Deferring LSPS2 buy").await;
+	tokio::time::sleep(Duration::from_millis(500)).await;
+	service_store.fail_writes(true);
+
+	assert_logged(
+		&service_logs_after,
+		"LSPS2 service failed to handle failed channel open: PersistenceFailed",
+	)
+	.await;
+	// Backoff prevents tight-loop spinning while writes keep failing.
+	tokio::time::sleep(Duration::from_millis(500)).await;
+	assert_eq!(
+		service_logs_after
+			.count("LSPS2 service failed to handle failed channel open: PersistenceFailed"),
+		1,
+		"expected persistence retry backoff to avoid busy-spinning"
+	);
+	service_store.fail_writes(false);
+
+	expect_event!(payer_node, PaymentFailed);
+	assert!(
+		service_logs_after.count("Failing expired LSPS2 buy") >= 2,
+		"expected initial failed expiry attempt plus retry, got {}",
+		service_logs_after.count("Failing expired LSPS2 buy")
+	);
+}
+
+#[cfg(feature = "chain-bitcoind")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn lsps2_service_refuses_to_splice_channel_requiring_outbound_confirmations() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());

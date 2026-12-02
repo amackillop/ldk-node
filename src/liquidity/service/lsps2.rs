@@ -47,6 +47,7 @@ use crate::{total_anchor_channels_reserve_sats, Config, Error};
 
 const LSPS2_GETINFO_REQUEST_EXPIRY: Duration = Duration::from_secs(60 * 60 * 48);
 const LSPS2_CHANNEL_CLTV_EXPIRY_DELTA: u32 = 72;
+const LSPS2_EXPIRY_PERSIST_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 
 pub(crate) struct LSPS2Service {
 	pub(crate) service_config: LSPS2ServiceConfig,
@@ -77,6 +78,8 @@ where
 	pub(crate) disconnected_peers_to_cancel: Mutex<HashSet<PublicKey>>,
 	/// Counterparties with buys awaiting a channel, checked for `valid_until` expiry.
 	pub(crate) deferred_peers: Mutex<HashSet<PublicKey>>,
+	/// Earliest retry time for `fail_expired_buys` after a `PersistenceFailed` error.
+	pub(crate) expiry_retry_at: Mutex<Option<DateTime<Utc>>>,
 	/// `user_splice_id`s already canceled on `valid_until` expiry, preventing spin on Stage 3b.
 	pub(crate) expiry_canceled_splices: Mutex<HashSet<u128>>,
 }
@@ -275,21 +278,13 @@ where
 		Ok(())
 	}
 
-	/// Wakes buy-serving for every counterparty with a live channel and buys awaiting liquidity.
+	/// Wakes buy-serving for every counterparty with buys awaiting liquidity.
 	pub(crate) fn request_all_pending_buys_served(&self) {
 		let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() else {
 			return;
 		};
-		let counterparties: HashSet<PublicKey> = self
-			.channel_manager
-			.list_channels()
-			.into_iter()
-			.map(|channel| channel.counterparty.node_id)
-			.collect();
-		for counterparty_node_id in counterparties {
-			if !lsps2_service_handler.buys_awaiting_channel(&counterparty_node_id).is_empty() {
-				self.request_buys_served(counterparty_node_id);
-			}
+		for counterparty_node_id in lsps2_service_handler.counterparties_awaiting_channel() {
+			self.request_buys_served(counterparty_node_id);
 		}
 	}
 
@@ -621,24 +616,25 @@ where
 			}
 		}
 		self.buy_max_client_to_self_delay.lock().expect("lock").remove(&user_channel_id);
+		self.prune_expiry_canceled_splices();
 		Ok(())
 	}
 
 	/// Fails the HTLCs held for the given JIT channel back, allowing the payer to retry.
 	async fn fail_channel_open(&self, counterparty_node_id: &PublicKey, user_channel_id: u128) {
-		self.fail_channel_open_with_reason(
-			counterparty_node_id,
-			user_channel_id,
-			InterceptedHTLCFailureReason::TemporaryChannelFailure,
-		)
-		.await;
+		let _ = self
+			.fail_channel_open_with_reason(
+				counterparty_node_id,
+				user_channel_id,
+				InterceptedHTLCFailureReason::TemporaryChannelFailure,
+			)
+			.await;
 	}
 
 	async fn fail_channel_open_with_reason(
 		&self, counterparty_node_id: &PublicKey, user_channel_id: u128,
 		failure_reason: InterceptedHTLCFailureReason,
-	) {
-		self.buy_max_client_to_self_delay.lock().expect("lock").remove(&user_channel_id);
+	) -> Result<(), LSPS2ServiceError> {
 		if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
 			if let Err(e) = lsps2_service_handler
 				.channel_open_failed_with_reason(
@@ -653,8 +649,17 @@ where
 					"LSPS2 service failed to handle failed channel open: {:?}",
 					e
 				);
+				if !matches!(e, LSPS2ServiceError::PersistenceFailed(_)) {
+					self.buy_max_client_to_self_delay
+						.lock()
+						.expect("lock")
+						.remove(&user_channel_id);
+				}
+				return Err(e);
 			}
 		}
+		self.buy_max_client_to_self_delay.lock().expect("lock").remove(&user_channel_id);
+		Ok(())
 	}
 
 	pub(crate) async fn handle_event(&self, event: LSPS2ServiceEvent) {
@@ -987,7 +992,30 @@ where
 				expiries.push(ps.valid_until.0);
 			}
 		}
-		earliest_expiry_delay(Utc::now(), expiries)
+		let retry_at = *self.expiry_retry_at.lock().expect("lock");
+		earliest_expiry_delay(Utc::now(), expiries, retry_at)
+	}
+
+	fn schedule_expiry_persist_retry(&self) {
+		let backoff = chrono::Duration::from_std(LSPS2_EXPIRY_PERSIST_RETRY_BACKOFF)
+			.expect("valid backoff duration");
+		*self.expiry_retry_at.lock().expect("lock") = Some(Utc::now() + backoff);
+	}
+
+	fn prune_expiry_canceled_splices(&self) {
+		let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() else {
+			return;
+		};
+		let active_unnegotiated: HashSet<u128> = lsps2_service_handler
+			.pending_splices(None)
+			.into_iter()
+			.filter(|ps| !ps.negotiated)
+			.map(|ps| ps.user_splice_id)
+			.collect();
+		self.expiry_canceled_splices
+			.lock()
+			.expect("lock")
+			.retain(|id| active_unnegotiated.contains(id));
 	}
 
 	/// Fails deferred buys whose `valid_until` has passed with `UnknownNextPeer` and cancels
@@ -999,6 +1027,7 @@ where
 		let now = Utc::now();
 		let peers: Vec<PublicKey> =
 			self.deferred_peers.lock().expect("lock").iter().copied().collect();
+		let mut persist_failed = false;
 		for peer in peers {
 			let open_user_channel_ids: HashSet<u128> = self
 				.channel_manager
@@ -1019,12 +1048,20 @@ where
 						buy.user_channel_id,
 						peer,
 					);
-					self.fail_channel_open_with_reason(
-						&peer,
-						buy.user_channel_id,
-						InterceptedHTLCFailureReason::UnknownNextPeer,
-					)
-					.await;
+					match self
+						.fail_channel_open_with_reason(
+							&peer,
+							buy.user_channel_id,
+							InterceptedHTLCFailureReason::UnknownNextPeer,
+						)
+						.await
+					{
+						Ok(()) | Err(LSPS2ServiceError::InvalidState(_)) => {},
+						Err(LSPS2ServiceError::PersistenceFailed(_)) => {
+							still_deferred = true;
+							persist_failed = true;
+						},
+					}
 				} else {
 					still_deferred = true;
 				}
@@ -1033,7 +1070,22 @@ where
 				self.deferred_peers.lock().expect("lock").remove(&peer);
 			}
 		}
-		for ps in lsps2_service_handler.pending_splices(None) {
+		if persist_failed {
+			self.schedule_expiry_persist_retry();
+		} else {
+			*self.expiry_retry_at.lock().expect("lock") = None;
+		}
+		let pending_splices = lsps2_service_handler.pending_splices(None);
+		let active_unnegotiated: HashSet<u128> = pending_splices
+			.iter()
+			.filter(|ps| !ps.negotiated)
+			.map(|ps| ps.user_splice_id)
+			.collect();
+		self.expiry_canceled_splices
+			.lock()
+			.expect("lock")
+			.retain(|id| active_unnegotiated.contains(id));
+		for ps in pending_splices {
 			if !ps.negotiated && now >= ps.valid_until.0 {
 				let first_cancel =
 					self.expiry_canceled_splices.lock().expect("lock").insert(ps.user_splice_id);
@@ -1105,12 +1157,17 @@ where
 				buy.user_channel_id,
 				their_network_key,
 			);
-			self.fail_channel_open_with_reason(
-				their_network_key,
-				buy.user_channel_id,
-				InterceptedHTLCFailureReason::UnknownNextPeer,
-			)
-			.await;
+			if matches!(
+				self.fail_channel_open_with_reason(
+					their_network_key,
+					buy.user_channel_id,
+					InterceptedHTLCFailureReason::UnknownNextPeer,
+				)
+				.await,
+				Err(LSPS2ServiceError::PersistenceFailed(_))
+			) {
+				self.schedule_expiry_persist_retry();
+			}
 			return;
 		}
 
@@ -1828,9 +1885,14 @@ fn splice_failure_action(reason: &NegotiationFailureReason, expired: bool) -> Sp
 
 fn earliest_expiry_delay(
 	now: DateTime<Utc>, expiries: impl IntoIterator<Item = DateTime<Utc>>,
+	retry_at: Option<DateTime<Utc>>,
 ) -> Option<Duration> {
 	let earliest = expiries.into_iter().min()?;
-	Some((earliest - now).to_std().unwrap_or(Duration::ZERO))
+	let target = match retry_at {
+		Some(retry) if earliest < retry => retry,
+		_ => earliest,
+	};
+	Some((target - now).to_std().unwrap_or(Duration::ZERO))
 }
 
 fn lsps2_error_to_replay(err: &LSPS2ServiceError) -> Result<(), ReplayEvent> {
@@ -2268,14 +2330,38 @@ mod tests {
 	#[test]
 	fn earliest_expiry_delay_tracks_minimum_and_clamps_expired_to_zero() {
 		let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-		assert_eq!(earliest_expiry_delay(now, []), None);
+		assert_eq!(earliest_expiry_delay(now, [], None), None);
 
 		let in_10s = now + chrono::Duration::seconds(10);
 		let in_3s = now + chrono::Duration::seconds(3);
-		assert_eq!(earliest_expiry_delay(now, [in_10s, in_3s]), Some(Duration::from_secs(3)));
+		assert_eq!(earliest_expiry_delay(now, [in_10s, in_3s], None), Some(Duration::from_secs(3)));
 
 		let ago_5s = now - chrono::Duration::seconds(5);
-		assert_eq!(earliest_expiry_delay(now, [in_10s, ago_5s]), Some(Duration::ZERO));
+		assert_eq!(earliest_expiry_delay(now, [in_10s, ago_5s], None), Some(Duration::ZERO));
+	}
+
+	#[test]
+	fn earliest_expiry_delay_respects_persistence_retry_backoff() {
+		let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+		let retry_in_2s = now + chrono::Duration::seconds(2);
+		let ago_5s = now - chrono::Duration::seconds(5);
+		let in_10s = now + chrono::Duration::seconds(10);
+		let retry_past = now - chrono::Duration::seconds(1);
+
+		// Empty expiries stays `None` even if a backoff timestamp is set.
+		assert_eq!(earliest_expiry_delay(now, [], Some(retry_in_2s)), None);
+		// Expired buy backs off until `retry_at` rather than busy-spinning at `Duration::ZERO`.
+		assert_eq!(
+			earliest_expiry_delay(now, [ago_5s], Some(retry_in_2s)),
+			Some(Duration::from_secs(2))
+		);
+		// Future expiry past `retry_at` waits for the buy's own expiry.
+		assert_eq!(
+			earliest_expiry_delay(now, [in_10s], Some(retry_in_2s)),
+			Some(Duration::from_secs(10))
+		);
+		// Once `retry_at` has elapsed, the delay clamps back to zero.
+		assert_eq!(earliest_expiry_delay(now, [ago_5s], Some(retry_past)), Some(Duration::ZERO));
 	}
 
 	#[test]

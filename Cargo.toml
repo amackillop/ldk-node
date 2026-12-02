@@ -249,9 +249,27 @@ harness = false
 #lightning = { path = "../rust-lightning/lightning" }
 #lightning-invoice = { path = "../rust-lightning/lightning-invoice" }
 
+# Temporary local path patch while `rust-lightning` rev `1040fee89` is unpushed.
+# Remove this section and point `[patch."https://github.com/lightningdevkit/rust-lightning"]`
+# back to `git = "https://github.com/amackillop/rust-lightning", rev = "1040fee890315d7765eafde9abf542c9e6c9268f"`
+# once `rust-lightning` `wallet-0.3` is pushed.
+[patch."https://github.com/amackillop/rust-lightning"]
+lightning = { path = "../../../rust-lightning/.worktrees/wallet-0.3/lightning" }
+lightning-types = { path = "../../../rust-lightning/.worktrees/wallet-0.3/lightning-types" }
+lightning-invoice = { path = "../../../rust-lightning/.worktrees/wallet-0.3/lightning-invoice" }
+lightning-net-tokio = { path = "../../../rust-lightning/.worktrees/wallet-0.3/lightning-net-tokio" }
+lightning-persister = { path = "../../../rust-lightning/.worktrees/wallet-0.3/lightning-persister" }
+lightning-background-processor = { path = "../../../rust-lightning/.worktrees/wallet-0.3/lightning-background-processor" }
+lightning-rapid-gossip-sync = { path = "../../../rust-lightning/.worktrees/wallet-0.3/lightning-rapid-gossip-sync" }
+lightning-block-sync = { path = "../../../rust-lightning/.worktrees/wallet-0.3/lightning-block-sync" }
+lightning-transaction-sync = { path = "../../../rust-lightning/.worktrees/wallet-0.3/lightning-transaction-sync" }
+lightning-liquidity = { path = "../../../rust-lightning/.worktrees/wallet-0.3/lightning-liquidity" }
+lightning-macros = { path = "../../../rust-lightning/.worktrees/wallet-0.3/lightning-macros" }
+lightning-dns-resolver = { path = "../../../rust-lightning/.worktrees/wallet-0.3/lightning-dns-resolver" }
+
 # bitcoin-payment-instructions depends on upstream rust-lightning itself. A crate that builds LDK
 # Node with unified-payments needs this patch too.
 [patch."https://github.com/lightningdevkit/rust-lightning"]
-lightning = { git = "https://github.com/amackillop/rust-lightning", rev = "5f7a9be12ce559aa53be0ab33e8cc843cd4aa342" }
-lightning-invoice = { git = "https://github.com/amackillop/rust-lightning", rev = "5f7a9be12ce559aa53be0ab33e8cc843cd4aa342" }
-lightning-types = { git = "https://github.com/amackillop/rust-lightning", rev = "5f7a9be12ce559aa53be0ab33e8cc843cd4aa342" }
+lightning = { path = "../../../rust-lightning/.worktrees/wallet-0.3/lightning" }
+lightning-invoice = { path = "../../../rust-lightning/.worktrees/wallet-0.3/lightning-invoice" }
+lightning-types = { path = "../../../rust-lightning/.worktrees/wallet-0.3/lightning-types" }
