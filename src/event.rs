@@ -3049,87 +3049,97 @@ where
 				counterparty_node_id,
 				unsigned_transaction,
 				..
-			} => match self.wallet.sign_owned_inputs(unsigned_transaction) {
-				Ok(partially_signed_tx) => {
-					// Record the splice round before handing our signatures to LDK:
-					// `funding_transaction_signed` releases them to the counterparty, after which
-					// either party may broadcast — and wallet sync could observe the transaction
-					// before this node has recorded what it is. The round's place in the channel's
-					// splice history is written from that history, and the round's broadcast adds
-					// nothing to it. On a failed write, replay rather than proceed unrecorded: LDK
-					// re-offers the event in-session and regenerates it across restarts while the
-					// transaction is unsigned.
-					let candidates = self.pending_splice_rounds(counterparty_node_id, channel_id);
-					let record = match self
-						.wallet
-						.record_signed_funding(&partially_signed_tx, &candidates)
-						.await
-					{
-						Ok(record) => record,
-						Err(e) => {
+			} => {
+				if self
+					.liquidity_source
+					.lsps2_service()
+					.cancel_unnegotiated_splices_if_offline(&counterparty_node_id, &channel_id)
+				{
+					return Ok(());
+				}
+				match self.wallet.sign_owned_inputs(unsigned_transaction) {
+					Ok(partially_signed_tx) => {
+						// Record the splice round before handing our signatures to LDK:
+						// `funding_transaction_signed` releases them to the counterparty, after which
+						// either party may broadcast — and wallet sync could observe the transaction
+						// before this node has recorded what it is. The round's place in the channel's
+						// splice history is written from that history, and the round's broadcast adds
+						// nothing to it. On a failed write, replay rather than proceed unrecorded: LDK
+						// re-offers the event in-session and regenerates it across restarts while the
+						// transaction is unsigned.
+						let candidates =
+							self.pending_splice_rounds(counterparty_node_id, channel_id);
+						let record = match self
+							.wallet
+							.record_signed_funding(&partially_signed_tx, &candidates)
+							.await
+						{
+							Ok(record) => record,
+							Err(e) => {
+								log_error!(
+									self.logger,
+									"Failed to record the signed splice round of channel {}: {}",
+									channel_id,
+									e,
+								);
+								return Err(ReplayEvent());
+							},
+						};
+						if record == SignedFundingRecord::Unmeasurable {
+							// The round was not recorded and our signatures have not left the node, so
+							// the splice is cancelled rather than replayed. A replay would meet the
+							// same refusal, and an event that fails every time it is offered holds back
+							// every event queued behind it — including the ones that claim inbound
+							// HTLCs before they expire. Bounding the loss to this splice is the cheaper
+							// failure.
 							log_error!(
 								self.logger,
-								"Failed to record the signed splice round of channel {}: {}",
-								channel_id,
-								e,
-							);
-							return Err(ReplayEvent());
-						},
-					};
-					if record == SignedFundingRecord::Unmeasurable {
-						// The round was not recorded and our signatures have not left the node, so
-						// the splice is cancelled rather than replayed. A replay would meet the
-						// same refusal, and an event that fails every time it is offered holds back
-						// every event queued behind it — including the ones that claim inbound
-						// HTLCs before they expire. Bounding the loss to this splice is the cheaper
-						// failure.
-						log_error!(
-							self.logger,
-							"Not signing the funding transaction for channel {}, aborting the \
+								"Not signing the funding transaction for channel {}, aborting the \
 							splice: this node's share of the round is not on record",
-							channel_id,
-						);
-						self.cancel_splice(counterparty_node_id, channel_id);
-						return Ok(());
-					}
-					match self.channel_manager.funding_transaction_signed(
-						&channel_id,
-						&counterparty_node_id,
-						partially_signed_tx,
-					) {
-						Ok(()) => {
-							log_info!(
+								channel_id,
+							);
+							self.cancel_splice(counterparty_node_id, channel_id);
+							return Ok(());
+						}
+						match self.channel_manager.funding_transaction_signed(
+							&channel_id,
+							&counterparty_node_id,
+							partially_signed_tx,
+						) {
+							Ok(()) => {
+								log_info!(
 								self.logger,
 								"Signed funding transaction for channel {} with counterparty {}",
 								channel_id,
 								counterparty_node_id
 							);
-						},
-						Err(e) => {
-							// The signed transaction never reached LDK, so it can never be
-							// broadcast: cancel the splice, which also takes back the record
-							// written above.
-							log_error!(
-								self.logger,
-								"LDK refused the signed funding transaction for channel {}, \
+							},
+							Err(e) => {
+								// The signed transaction never reached LDK, so it can never be
+								// broadcast: cancel the splice, which also takes back the record
+								// written above.
+								log_error!(
+									self.logger,
+									"LDK refused the signed funding transaction for channel {}, \
 								aborting the splice: {:?}",
-								channel_id,
-								e,
-							);
-							self.cancel_splice(counterparty_node_id, channel_id);
-						},
-					}
-				},
-				Err(()) => {
-					// No record has been written for this transaction yet, so there is nothing to
-					// unwind: cancel the splice.
-					log_error!(
+									channel_id,
+									e,
+								);
+								self.cancel_splice(counterparty_node_id, channel_id);
+							},
+						}
+					},
+					Err(()) => {
+						// No record has been written for this transaction yet, so there is nothing to
+						// unwind: cancel the splice.
+						log_error!(
 						self.logger,
 						"Failed signing the funding transaction for channel {}, aborting the splice",
 						channel_id,
 					);
-					self.cancel_splice(counterparty_node_id, channel_id);
-				},
+						self.cancel_splice(counterparty_node_id, channel_id);
+					},
+				}
 			},
 			LdkEvent::SpliceNegotiated {
 				channel_id,

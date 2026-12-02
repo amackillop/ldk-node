@@ -961,10 +961,19 @@ impl Node {
 		let lsps2_service = self.liquidity_source.lsps2_service();
 		self.runtime.spawn_cancellable_background_task(async move {
 			loop {
+				let expiry_sleep = async {
+					match lsps2_service.next_valid_until_deadline() {
+						Some(delay) => tokio::time::sleep(delay).await,
+						None => std::future::pending::<()>().await,
+					}
+				};
 				tokio::select! {
 					_ = stop_buy_serving.changed() => return,
 					_ = lsps2_service.buys_to_serve_requested() => {
 						lsps2_service.serve_requested_buys().await;
+					}
+					_ = expiry_sleep => {
+						lsps2_service.fail_expired_buys().await;
 					}
 				}
 			}

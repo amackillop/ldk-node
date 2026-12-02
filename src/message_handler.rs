@@ -79,6 +79,8 @@ where
 	}
 
 	fn peer_disconnected(&self, their_node_id: PublicKey) {
-		self.liquidity_source.liquidity_manager().peer_disconnected(their_node_id)
+		self.liquidity_source.liquidity_manager().peer_disconnected(their_node_id);
+		// Defer cancel off the peer handler callback to avoid taking channel locks synchronously.
+		self.liquidity_source.lsps2_service().request_cancel_disconnected_splices(their_node_id);
 	}
 }

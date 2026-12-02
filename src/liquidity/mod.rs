@@ -10,7 +10,7 @@
 pub(crate) mod client;
 pub(crate) mod service;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -445,6 +445,9 @@ where
 				buys_to_serve: Mutex::new(HashMap::new()),
 				buys_to_serve_notify: Notify::new(),
 				buy_max_client_to_self_delay: Mutex::new(HashMap::new()),
+				disconnected_peers_to_cancel: Mutex::new(HashSet::new()),
+				deferred_peers: Mutex::new(HashSet::new()),
+				expiry_canceled_splices: Mutex::new(HashSet::new()),
 			}),
 			pending_lsps0_discovery: Mutex::new(HashMap::new()),
 			discovery_done_tx,
