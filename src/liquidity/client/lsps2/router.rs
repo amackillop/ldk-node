@@ -339,6 +339,7 @@ mod tests {
 				}),
 				outbound_htlc_minimum_msat: None,
 				outbound_htlc_maximum_msat: None,
+				outbound_max_htlc_value_in_flight_msat: None,
 			},
 			funding_txo: None,
 			channel_type: None,
