@@ -7466,12 +7466,19 @@ async fn do_lsps2_client_service_integration(client_trusts_lsp: bool) {
 		)
 		.unwrap();
 
-	// Have the payer_node pay the invoice, therby triggering channel open service_node -> client_node.
+	// Have the payer_node pay the invoice. It is over the client's channel, so the service splices
+	// into it, unless the client trusts the LSP, whose funding a splice can't withhold.
 	println!("Paying JIT invoice!");
 	let payer_payment_id = payer_node.bolt11_payment().send(&jit_invoice, None).unwrap();
-	expect_channel_pending_event!(service_node, client_node.node_id());
+	if client_trusts_lsp {
+		expect_channel_pending_event!(service_node, client_node.node_id());
+	} else {
+		expect_splice_negotiated_event!(service_node, client_node.node_id());
+	}
 	expect_channel_ready_event!(service_node, client_node.node_id());
-	expect_channel_pending_event!(client_node, service_node.node_id());
+	if client_trusts_lsp {
+		expect_channel_pending_event!(client_node, service_node.node_id());
+	}
 	expect_channel_ready_event!(client_node, service_node.node_id());
 
 	let service_fee_msat = (jit_amount_msat * channel_opening_fee_ppm as u64) / 1_000_000;
@@ -7520,12 +7527,19 @@ async fn do_lsps2_client_service_integration(client_trusts_lsp: bool) {
 		)
 		.unwrap();
 
-	// Have the payer_node pay the invoice, therby triggering channel open service_node -> client_node.
+	// Have the payer_node pay the invoice. It is over the client's channel, so the service splices
+	// into it, unless the client trusts the LSP, whose funding a splice can't withhold.
 	println!("Paying JIT invoice!");
 	let _payer_payment_id = payer_node.bolt11_payment().send(&jit_invoice, None).unwrap();
-	expect_channel_pending_event!(service_node, client_node.node_id());
+	if client_trusts_lsp {
+		expect_channel_pending_event!(service_node, client_node.node_id());
+	} else {
+		expect_splice_negotiated_event!(service_node, client_node.node_id());
+	}
 	expect_channel_ready_event!(service_node, client_node.node_id());
-	expect_channel_pending_event!(client_node, service_node.node_id());
+	if client_trusts_lsp {
+		expect_channel_pending_event!(client_node, service_node.node_id());
+	}
 	expect_channel_ready_event!(client_node, service_node.node_id());
 
 	let service_fee_msat = (jit_amount_msat * channel_opening_fee_ppm as u64) / 1_000_000;
@@ -7558,7 +7572,7 @@ async fn do_lsps2_client_service_integration(client_trusts_lsp: bool) {
 		.bolt11_payment()
 		.send_using_amount(&variable_invoice, variable_amount_msat, None)
 		.unwrap();
-	// It fits one of the client's channels, so it is spliced into it rather than opening another,
+	// The client's channels can carry it, so it is spliced into one rather than opening another,
 	// unless the client trusts the LSP, whose funding a splice can't withhold.
 	if client_trusts_lsp {
 		expect_channel_pending_event!(service_node, client_node.node_id());
@@ -8921,10 +8935,9 @@ async fn lsps2_service_fails_payment_if_it_cannot_fund_a_splice() {
 
 #[cfg(feature = "chain-bitcoind")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn lsps2_service_fails_back_a_buy_it_cannot_splice_when_so_configured() {
+async fn lsps2_service_splices_a_buy_above_the_channels_opening_value() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
-	let service_logs = Arc::new(CollectingLogWriter::new());
 	let (service_node, client_node, payer_node) = setup_lsps2_nodes_with(
 		&bitcoind,
 		&electrsd,
@@ -8933,20 +8946,28 @@ async fn lsps2_service_fails_back_a_buy_it_cannot_splice_when_so_configured() {
 		true,
 		Lsps2Channels::Spliceable,
 		LSPS2SpliceFallback::FailPayment,
-		Some(Arc::clone(&service_logs)),
+		None,
 	)
 	.await;
-	// The first buy still opens the client's channel.
 	open_first_jit_channel(&service_node, &client_node, &payer_node, 100_000_000).await;
 
-	// A splice does not raise the HTLC maximum, which the channel's value bounds at its open.
+	// The client's in-flight limit follows the channel's value, so the splice carries a payment
+	// larger than the channel opened with.
 	let amount_msat = 300_000_000;
-	assert!(client_node.list_channels()[0].channel_value_sats < amount_msat / 1000);
-	pay_jit_invoice(&client_node, &payer_node, amount_msat);
-	expect_event!(payer_node, PaymentFailed);
-	assert_logged(&service_logs, "beside its channel: AboveHtlcMaximum").await;
+	let opened = client_node.list_channels().remove(0);
+	assert!(opened.channel_value_sats < amount_msat / 1000);
+	assert!(opened.inbound_htlc_maximum_msat.unwrap() < amount_msat);
+	// A splice spends confirmed coins only, and the open left the service's unconfirmed.
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	service_node.sync_wallets().unwrap();
+	let payer_payment_id = pay_jit_invoice(&client_node, &payer_node, amount_msat);
+	expect_splice_negotiated_event!(service_node, client_node.node_id());
+	expect_channel_ready_event!(service_node, client_node.node_id());
+	expect_event!(service_node, PaymentForwarded);
+	expect_channel_ready_event!(client_node, service_node.node_id());
+	expect_payment_successful_event!(payer_node, payer_payment_id, None);
+	expect_payment_received_event!(client_node, amount_msat * 99 / 100);
 	assert_eq!(client_node.list_channels().len(), 1);
-	assert_eq!(service_node.next_event(), None);
 }
 
 #[cfg(feature = "chain-bitcoind")]
@@ -9883,7 +9904,7 @@ async fn lsps2_service_replayed_channel_closed_does_not_fail_retried_payment() {
 
 #[cfg(feature = "chain-bitcoind")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn lsps2_service_wakes_deferred_buy_after_direct_payment_resolves() {
+async fn lsps2_service_splices_a_buy_while_a_direct_payment_is_in_flight() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
 	let service_config = random_config();
@@ -9958,8 +9979,8 @@ async fn lsps2_service_wakes_deferred_buy_after_direct_payment_resolves() {
 	expect_payment_successful_event!(client_node, rebalance_id, None);
 	expect_payment_received_event!(service_node, 85_000_000);
 
-	// Hold an 80k sat direct payment from service to client in flight so a 40k sat JIT buy
-	// exceeds the channel's in-flight HTLC maximum and waits.
+	// Hold an 80k sat direct payment from service to client in flight. The client's in-flight
+	// limit follows the channel's value, so it does not defer a 40k sat JIT buy.
 	let hold_preimage = PaymentPreimage([77u8; 32]);
 	let hold_hash: PaymentHash = hold_preimage.into();
 	let hold_desc =
@@ -9973,13 +9994,8 @@ async fn lsps2_service_wakes_deferred_buy_after_direct_payment_resolves() {
 
 	let jit_amount_msat = 40_000_000;
 	let jit_payment_id = pay_jit_invoice(&client_node, &payer_node, jit_amount_msat);
-	assert_logged(&service_logs, ": WaitFor(").await;
-
-	// Resolving the direct payment (`PaymentFailed` on the service) immediately wakes buy-serving.
-	client_node.bolt11_payment().fail_for_id(client_hold_id).unwrap();
-	expect_event!(client_node, PaymentReceiveFailed);
+	assert_logged(&service_logs, ": Splice(").await;
 	let events = events_until(&service_node, |e| matches!(e, Event::SpliceNegotiated { .. })).await;
-	assert!(events.iter().any(|e| matches!(e, Event::PaymentFailed { .. })), "{:?}", events);
 	wait_for_tx(&electrsd.client, negotiated_splice_txid(&events)).await;
 
 	confirm_and_sync(&bitcoind, &electrsd, &[&service_node, &client_node]).await;
@@ -9988,6 +10004,10 @@ async fn lsps2_service_wakes_deferred_buy_after_direct_payment_resolves() {
 	expect_channel_ready_event!(client_node, service_node.node_id());
 	expect_payment_successful_event!(payer_node, jit_payment_id, None);
 	expect_payment_received_event!(client_node, jit_amount_msat * 99 / 100);
+
+	client_node.bolt11_payment().fail_for_id(client_hold_id).unwrap();
+	expect_event!(client_node, PaymentReceiveFailed);
+	expect_event!(service_node, PaymentFailed);
 	assert_eq!(client_node.list_channels().len(), 1);
 }
 

@@ -88,9 +88,9 @@ where
 ///
 /// A buy from a client that already has a channel with us is served by splicing the liquidity into
 /// that channel rather than opening another, if the client supports splicing, the trust model is
-/// LSP-trusts-client, and the channel can carry the payment: LDK fixes the most a channel carries
-/// in flight when it opens, and a splice does not raise it. A buy whose only channel is not yet
-/// usable, or whose HTLCs in flight leave no room for the payment, waits for it. Otherwise a new
+/// LSP-trusts-client, and the client's advertised `max_htlc_value_in_flight_msat` carries the
+/// payment, which no splice changes. A buy whose only channel is not yet usable, or whose HTLCs in
+/// flight leave no room for the payment within that limit, waits for it. Otherwise a new
 /// channel is opened beside it, as for a client without one, or the payment is failed back, as
 /// [`LSPS2ServiceConfig::splice_fallback`] says.
 ///
@@ -1675,7 +1675,7 @@ fn client_channel(details: &ChannelDetails) -> ClientChannel {
 	let outbound_htlcs_msat = details
 		.pending_outbound_htlcs
 		.iter()
-		.filter(|htlc| counts_against_htlc_maximum(htlc.state.as_ref()))
+		.filter(|htlc| counts_against_max_htlc_value_in_flight(htlc.state.as_ref()))
 		.map(|htlc| htlc.amount_msat)
 		.sum();
 	let outbound_splice_min_depth_is_zero =
@@ -1694,7 +1694,7 @@ fn client_channel(details: &ChannelDetails) -> ClientChannel {
 		state: client_channel_state(
 			details.is_channel_ready,
 			shutting_down,
-			details.counterparty.outbound_htlc_maximum_msat,
+			details.counterparty.outbound_max_htlc_value_in_flight_msat,
 			outbound_htlcs_msat,
 		),
 	}
@@ -1703,7 +1703,7 @@ fn client_channel(details: &ChannelDetails) -> ClientChannel {
 /// Whether an HTLC to the client counts against its `max_htlc_value_in_flight_msat`. It counts from
 /// when LDK queues it for the channel and, as in LDK's own check, stops once the client has
 /// resolved it.
-fn counts_against_htlc_maximum(state: Option<&OutboundHTLCStateDetails>) -> bool {
+fn counts_against_max_htlc_value_in_flight(state: Option<&OutboundHTLCStateDetails>) -> bool {
 	match state {
 		None
 		| Some(OutboundHTLCStateDetails::AwaitingForward)
@@ -1720,17 +1720,17 @@ fn counts_against_htlc_maximum(state: Option<&OutboundHTLCStateDetails>) -> bool
 /// A ready channel is usable whether or not its peer is connected: LDK splices a channel that is
 /// ready and not shutting down, and holds the splice until the peer reestablishes it.
 fn client_channel_state(
-	is_channel_ready: bool, shutting_down: bool, outbound_htlc_maximum_msat: Option<u64>,
+	is_channel_ready: bool, shutting_down: bool, max_htlc_value_in_flight_msat: Option<u64>,
 	outbound_htlcs_msat: u64,
 ) -> ClientChannelState {
 	match (shutting_down, is_channel_ready) {
 		(true, _) => ClientChannelState::ShuttingDown,
 		(false, true) => ClientChannelState::Usable {
-			// LDK learns the maximum when the client accepts the channel, before it is ready.
-			outbound_htlc_maximum_msat: outbound_htlc_maximum_msat.unwrap_or(0),
+			// LDK learns the client's limit when it accepts the channel, before it is ready.
+			max_htlc_value_in_flight_msat: max_htlc_value_in_flight_msat.unwrap_or(0),
 			outbound_htlcs_msat,
 		},
-		(false, false) => ClientChannelState::Pending { outbound_htlc_maximum_msat },
+		(false, false) => ClientChannelState::Pending { max_htlc_value_in_flight_msat },
 	}
 }
 
@@ -1753,9 +1753,9 @@ pub(crate) enum JitLiquidityPlan {
 /// Why a buy from a client with a channel is not spliced into it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoSpliceReason {
-	/// No channel can carry the amount to forward, now or once it is usable. A splice does not
-	/// raise the client's `max_htlc_value_in_flight_msat`, which LDK fixes at the channel's open.
-	AboveHtlcMaximum,
+	/// No channel can carry the amount to forward, now or once it is usable: the client's
+	/// advertised `max_htlc_value_in_flight_msat`, which no splice changes, is below it.
+	AboveMaxHtlcValueInFlight,
 	/// The client did not signal `option_splice` in its `init` message.
 	ClientLacksSplicing,
 	/// The client-trusts-LSP model withholds the funding transaction until the client claims,
@@ -1778,22 +1778,22 @@ pub(crate) struct ClientChannel {
 
 /// Where a channel with the client stands for splicing.
 ///
-/// The HTLC maximum is [`ChannelCounterparty::outbound_htlc_maximum_msat`]: the smaller of the
-/// client's `max_htlc_value_in_flight_msat` and the channel's value less both reserves. A splice
-/// raises only the latter, and LDK does not expose the former, so the maximum is a lower bound on
-/// what the channel carries after a splice.
+/// The limit is the client's `max_htlc_value_in_flight_msat` as it advertised it,
+/// [`ChannelCounterparty::outbound_max_htlc_value_in_flight_msat`]. LDK caps it at the channel's
+/// value, which the splice raises by the amount plus the over-provisioning, so it is the advertised
+/// limit, not the channel's value, that can keep a splice from carrying the payment.
 ///
-/// [`ChannelCounterparty::outbound_htlc_maximum_msat`]: lightning::ln::channel_state::ChannelCounterparty::outbound_htlc_maximum_msat
+/// [`ChannelCounterparty::outbound_max_htlc_value_in_flight_msat`]: lightning::ln::channel_state::ChannelCounterparty::outbound_max_htlc_value_in_flight_msat
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClientChannelState {
-	/// The channel's funding awaits `channel_ready`. The HTLC maximum is known once the client
-	/// accepted the channel.
-	Pending { outbound_htlc_maximum_msat: Option<u64> },
+	/// The channel's funding awaits `channel_ready`. The limit is known once the client accepted
+	/// the channel.
+	Pending { max_htlc_value_in_flight_msat: Option<u64> },
 	/// A `shutdown` was sent or received for the channel.
 	ShuttingDown,
 	/// The channel is ready, with `outbound_htlcs_msat` of HTLCs to the client in flight, which
-	/// count against the same maximum until they settle. Its peer may be reestablishing it.
-	Usable { outbound_htlc_maximum_msat: u64, outbound_htlcs_msat: u64 },
+	/// count against the same limit until they settle. Its peer may be reestablishing it.
+	Usable { max_htlc_value_in_flight_msat: u64, outbound_htlcs_msat: u64 },
 }
 
 /// Chooses how to serve a buy forwarding `amt_to_forward_msat` to a client we have `channels`
@@ -1837,22 +1837,22 @@ pub(crate) fn plan_jit_liquidity(
 	let wait_preference =
 		|channel: &&ClientChannel| (channel.channel_value_sats, Reverse(channel.channel_id));
 	let has_room = |channel: &&ClientChannel| match channel.state {
-		ClientChannelState::Usable { outbound_htlc_maximum_msat, outbound_htlcs_msat } => {
+		ClientChannelState::Usable { max_htlc_value_in_flight_msat, outbound_htlcs_msat } => {
 			channel.outbound_splice_min_depth_is_zero
-				&& outbound_htlc_maximum_msat.saturating_sub(outbound_htlcs_msat)
+				&& max_htlc_value_in_flight_msat.saturating_sub(outbound_htlcs_msat)
 					>= amt_to_forward_msat
 		},
 		ClientChannelState::Pending { .. } | ClientChannelState::ShuttingDown => false,
 	};
 	let may_have_room = |channel: &&ClientChannel| match channel.state {
-		ClientChannelState::Pending { outbound_htlc_maximum_msat } => {
+		ClientChannelState::Pending { max_htlc_value_in_flight_msat } => {
 			channel.outbound_splice_min_depth_is_zero
-				&& outbound_htlc_maximum_msat.map_or(true, |maximum| maximum >= amt_to_forward_msat)
+				&& max_htlc_value_in_flight_msat.map_or(true, |limit| limit >= amt_to_forward_msat)
 		},
 		ClientChannelState::ShuttingDown => false,
-		ClientChannelState::Usable { outbound_htlc_maximum_msat, .. } => {
+		ClientChannelState::Usable { max_htlc_value_in_flight_msat, .. } => {
 			channel.outbound_splice_min_depth_is_zero
-				&& outbound_htlc_maximum_msat >= amt_to_forward_msat
+				&& max_htlc_value_in_flight_msat >= amt_to_forward_msat
 		},
 	};
 
@@ -1862,7 +1862,7 @@ pub(crate) fn plan_jit_liquidity(
 	if let Some(channel) = channels.iter().filter(may_have_room).max_by_key(wait_preference) {
 		return JitLiquidityPlan::WaitFor(channel.channel_id);
 	}
-	fall_back(NoSpliceReason::AboveHtlcMaximum)
+	fall_back(NoSpliceReason::AboveMaxHtlcValueInFlight)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1915,18 +1915,18 @@ mod tests {
 			id,
 			channel_value_sats,
 			ClientChannelState::Usable {
-				outbound_htlc_maximum_msat: channel_value_sats * 1000,
+				max_htlc_value_in_flight_msat: channel_value_sats * 1000,
 				outbound_htlcs_msat: 0,
 			},
 		)
 	}
 
 	fn pending(id: u8, channel_value_sats: u64) -> ClientChannel {
-		let outbound_htlc_maximum_msat = Some(channel_value_sats * 1000);
+		let max_htlc_value_in_flight_msat = Some(channel_value_sats * 1000);
 		with_state(
 			id,
 			channel_value_sats,
-			ClientChannelState::Pending { outbound_htlc_maximum_msat },
+			ClientChannelState::Pending { max_htlc_value_in_flight_msat },
 		)
 	}
 
@@ -1962,17 +1962,17 @@ mod tests {
 		assert_eq!(
 			state,
 			ClientChannelState::Usable {
-				outbound_htlc_maximum_msat: AMOUNT_MSAT,
+				max_htlc_value_in_flight_msat: AMOUNT_MSAT,
 				outbound_htlcs_msat: 1_000
 			}
 		);
 	}
 
 	#[test]
-	fn a_channel_not_yet_ready_is_pending_with_its_maximum_if_known() {
-		for maximum in [None, Some(AMOUNT_MSAT)] {
-			let state = client_channel_state(false, false, maximum, 0);
-			assert_eq!(state, ClientChannelState::Pending { outbound_htlc_maximum_msat: maximum });
+	fn a_channel_not_yet_ready_is_pending_with_its_limit_if_known() {
+		for limit in [None, Some(AMOUNT_MSAT)] {
+			let state = client_channel_state(false, false, limit, 0);
+			assert_eq!(state, ClientChannelState::Pending { max_htlc_value_in_flight_msat: limit });
 		}
 	}
 
@@ -2027,18 +2027,18 @@ mod tests {
 	}
 
 	#[test]
-	fn a_payment_above_the_htlc_maximum_opens_a_channel() {
+	fn a_payment_above_the_in_flight_limit_opens_a_channel() {
 		let channel = with_state(
 			1,
 			1_000_000,
 			ClientChannelState::Usable {
-				outbound_htlc_maximum_msat: AMOUNT_MSAT - 1,
+				max_htlc_value_in_flight_msat: AMOUNT_MSAT - 1,
 				outbound_htlcs_msat: 0,
 			},
 		);
 		assert_eq!(
 			plan(&[channel]),
-			JitLiquidityPlan::OpenBeside(NoSpliceReason::AboveHtlcMaximum)
+			JitLiquidityPlan::OpenBeside(NoSpliceReason::AboveMaxHtlcValueInFlight)
 		);
 	}
 
@@ -2058,13 +2058,13 @@ mod tests {
 			1,
 			1_000_000,
 			ClientChannelState::Usable {
-				outbound_htlc_maximum_msat: AMOUNT_MSAT - 1,
+				max_htlc_value_in_flight_msat: AMOUNT_MSAT - 1,
 				outbound_htlcs_msat: 0,
 			},
 		);
 		assert_eq!(
 			plan_failing_back(&[full]),
-			JitLiquidityPlan::FailBack(NoSpliceReason::AboveHtlcMaximum)
+			JitLiquidityPlan::FailBack(NoSpliceReason::AboveMaxHtlcValueInFlight)
 		);
 	}
 
@@ -2089,12 +2089,12 @@ mod tests {
 	}
 
 	#[test]
-	fn a_payment_at_the_htlc_maximum_is_spliced() {
+	fn a_payment_at_the_in_flight_limit_is_spliced() {
 		let channel = with_state(
 			1,
 			1_000_000,
 			ClientChannelState::Usable {
-				outbound_htlc_maximum_msat: AMOUNT_MSAT,
+				max_htlc_value_in_flight_msat: AMOUNT_MSAT,
 				outbound_htlcs_msat: 0,
 			},
 		);
@@ -2107,7 +2107,7 @@ mod tests {
 			1,
 			1_000_000,
 			ClientChannelState::Usable {
-				outbound_htlc_maximum_msat: AMOUNT_MSAT,
+				max_htlc_value_in_flight_msat: AMOUNT_MSAT,
 				outbound_htlcs_msat: 1,
 			},
 		);
@@ -2120,7 +2120,7 @@ mod tests {
 			1,
 			1_000_000,
 			ClientChannelState::Usable {
-				outbound_htlc_maximum_msat: AMOUNT_MSAT,
+				max_htlc_value_in_flight_msat: AMOUNT_MSAT,
 				outbound_htlcs_msat: 1,
 			},
 		);
@@ -2129,21 +2129,21 @@ mod tests {
 	}
 
 	#[test]
-	fn htlcs_count_against_the_htlc_maximum_from_queued_until_the_client_removes_them() {
+	fn htlcs_count_against_the_in_flight_limit_from_queued_until_the_client_removes_them() {
 		for state in [
 			None,
 			Some(OutboundHTLCStateDetails::AwaitingForward),
 			Some(OutboundHTLCStateDetails::AwaitingRemoteRevokeToAdd),
 			Some(OutboundHTLCStateDetails::Committed),
 		] {
-			assert!(counts_against_htlc_maximum(state.as_ref()), "{:?}", state);
+			assert!(counts_against_max_htlc_value_in_flight(state.as_ref()), "{:?}", state);
 		}
 		for state in [
 			Some(OutboundHTLCStateDetails::AwaitingCommitmentToRemoveSuccess),
 			Some(OutboundHTLCStateDetails::AwaitingRemoteRevokeToRemoveFailure),
 			Some(OutboundHTLCStateDetails::AwaitingRemoteRevokeToRemoveSuccess),
 		] {
-			assert!(!counts_against_htlc_maximum(state.as_ref()), "{:?}", state);
+			assert!(!counts_against_max_htlc_value_in_flight(state.as_ref()), "{:?}", state);
 		}
 	}
 
@@ -2158,7 +2158,7 @@ mod tests {
 		let channel = with_state(
 			1,
 			100_000,
-			ClientChannelState::Pending { outbound_htlc_maximum_msat: None },
+			ClientChannelState::Pending { max_htlc_value_in_flight_msat: None },
 		);
 		assert_eq!(plan(&[channel]), JitLiquidityPlan::WaitFor(channel.channel_id));
 	}
@@ -2168,11 +2168,11 @@ mod tests {
 		let channel = with_state(
 			1,
 			100_000,
-			ClientChannelState::Pending { outbound_htlc_maximum_msat: Some(AMOUNT_MSAT - 1) },
+			ClientChannelState::Pending { max_htlc_value_in_flight_msat: Some(AMOUNT_MSAT - 1) },
 		);
 		assert_eq!(
 			plan(&[channel]),
-			JitLiquidityPlan::OpenBeside(NoSpliceReason::AboveHtlcMaximum)
+			JitLiquidityPlan::OpenBeside(NoSpliceReason::AboveMaxHtlcValueInFlight)
 		);
 	}
 
@@ -2191,7 +2191,7 @@ mod tests {
 			1,
 			1_000_000,
 			ClientChannelState::Usable {
-				outbound_htlc_maximum_msat: AMOUNT_MSAT - 1,
+				max_htlc_value_in_flight_msat: AMOUNT_MSAT - 1,
 				outbound_htlcs_msat: 0,
 			},
 		);
@@ -2309,20 +2309,24 @@ mod tests {
 	}
 
 	#[test]
-	fn counts_against_htlc_maximum_ignores_resolved_states_including_awaiting_commitment() {
-		assert!(counts_against_htlc_maximum(None));
-		assert!(counts_against_htlc_maximum(Some(&OutboundHTLCStateDetails::AwaitingForward)));
-		assert!(counts_against_htlc_maximum(Some(
+	fn resolved_htlcs_do_not_count_against_the_limit_including_awaiting_commitment() {
+		assert!(counts_against_max_htlc_value_in_flight(None));
+		assert!(counts_against_max_htlc_value_in_flight(Some(
+			&OutboundHTLCStateDetails::AwaitingForward
+		)));
+		assert!(counts_against_max_htlc_value_in_flight(Some(
 			&OutboundHTLCStateDetails::AwaitingRemoteRevokeToAdd
 		)));
-		assert!(counts_against_htlc_maximum(Some(&OutboundHTLCStateDetails::Committed)));
-		assert!(!counts_against_htlc_maximum(Some(
+		assert!(counts_against_max_htlc_value_in_flight(Some(
+			&OutboundHTLCStateDetails::Committed
+		)));
+		assert!(!counts_against_max_htlc_value_in_flight(Some(
 			&OutboundHTLCStateDetails::AwaitingCommitmentToRemoveSuccess
 		)));
-		assert!(!counts_against_htlc_maximum(Some(
+		assert!(!counts_against_max_htlc_value_in_flight(Some(
 			&OutboundHTLCStateDetails::AwaitingRemoteRevokeToRemoveSuccess
 		)));
-		assert!(!counts_against_htlc_maximum(Some(
+		assert!(!counts_against_max_htlc_value_in_flight(Some(
 			&OutboundHTLCStateDetails::AwaitingRemoteRevokeToRemoveFailure
 		)));
 	}
