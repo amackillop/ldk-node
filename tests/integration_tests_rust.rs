@@ -2164,7 +2164,8 @@ async fn failed_start_winds_down_background_tasks() {
 	node.stop().unwrap();
 }
 
-// A background RGS sync only logs a failure; `sync_rgs` hands its outcome to the caller.
+// A background RGS sync only logs a failure; `sync_rgs` hands its outcome to the caller, joining
+// one in flight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn sync_rgs_reports_its_outcome() {
 	let (_bitcoind, electrsd) = setup_bitcoind_and_electrsd();
@@ -2183,14 +2184,18 @@ async fn sync_rgs_reports_its_outcome() {
 	// The defaults for full updates, then SCID delta 1 and the incremental flag.
 	snapshot.extend_from_slice(&[0; 26]);
 	snapshot.extend_from_slice(&[1, 0b1000_0000]);
-	// Answers every request with the snapshot, for the background sync and the manual one.
+	// Answers every request with the snapshot after a second, so a sync started meanwhile waits.
 	let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
 	let server_url = format!("http://{}", server.local_addr().unwrap());
+	let requests = Arc::new(AtomicUsize::new(0));
+	let counted = Arc::clone(&requests);
 	std::thread::spawn(move || {
 		for stream in server.incoming() {
 			let mut stream = stream.unwrap();
 			let mut request = [0u8; 1024];
 			let _ = std::io::Read::read(&mut stream, &mut request);
+			counted.fetch_add(1, Ordering::SeqCst);
+			std::thread::sleep(Duration::from_secs(1));
 			let head = format!(
 				"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
 				snapshot.len()
@@ -2218,8 +2223,11 @@ async fn sync_rgs_reports_its_outcome() {
 	unreachable.stop().unwrap();
 
 	let served = start(server_url);
+	// The background sync is waiting on the server; the manual one takes its outcome.
+	std::thread::sleep(Duration::from_millis(300));
 	served.sync_rgs().unwrap();
 	assert_eq!(served.status().latest_rgs_snapshot_timestamp, Some(seen as u64));
+	assert_eq!(requests.load(Ordering::SeqCst), 1);
 	served.stop().unwrap();
 }
 

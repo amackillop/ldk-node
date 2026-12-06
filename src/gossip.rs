@@ -5,7 +5,7 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[cfg(feature = "chain-bitcoind")]
@@ -29,8 +29,10 @@ pub(crate) enum GossipSource {
 		server_url: String,
 		timeout_secs: u64,
 		latest_sync_timestamp: AtomicU32,
-		// Held for a whole sync, so a manual one waits out the background one in flight.
-		sync_lock: tokio::sync::Mutex<()>,
+		// Held for a whole sync, with the last sync's outcome, so a manual sync waits out one in
+		// flight and takes its outcome.
+		last_sync: tokio::sync::Mutex<Option<Result<u32, Error>>>,
+		syncs_completed: AtomicU64,
 		logger: Arc<Logger>,
 	},
 }
@@ -66,7 +68,8 @@ impl GossipSource {
 			server_url,
 			timeout_secs,
 			latest_sync_timestamp,
-			sync_lock: tokio::sync::Mutex::new(()),
+			last_sync: tokio::sync::Mutex::new(None),
+			syncs_completed: AtomicU64::new(0),
 			logger,
 		}
 	}
@@ -83,17 +86,45 @@ impl GossipSource {
 	}
 
 	pub async fn update_rgs_snapshot(&self) -> Result<u32, Error> {
+		self.sync(false).await
+	}
+
+	/// Like [`Self::update_rgs_snapshot`], but if another sync completes while this one waits for
+	/// it, returns that sync's outcome instead of syncing again.
+	pub async fn sync_or_join_rgs_snapshot(&self) -> Result<u32, Error> {
+		self.sync(true).await
+	}
+
+	async fn sync(&self, join: bool) -> Result<u32, Error> {
 		match self {
-			Self::P2PNetwork { gossip_sync: _, .. } => Ok(0),
+			Self::P2PNetwork { .. } => Ok(0),
+			Self::RapidGossipSync { last_sync, syncs_completed, .. } => {
+				let seen = syncs_completed.load(Ordering::Acquire);
+				let mut last = last_sync.lock().await;
+				if let (true, Some(outcome)) =
+					(join && syncs_completed.load(Ordering::Acquire) != seen, *last)
+				{
+					return outcome;
+				}
+				let outcome = self.download().await;
+				*last = Some(outcome);
+				syncs_completed.fetch_add(1, Ordering::AcqRel);
+				outcome
+			},
+		}
+	}
+
+	async fn download(&self) -> Result<u32, Error> {
+		match self {
+			Self::P2PNetwork { .. } => Ok(0),
 			Self::RapidGossipSync {
 				gossip_sync,
 				server_url,
 				timeout_secs,
 				latest_sync_timestamp,
-				sync_lock,
 				logger,
+				..
 			} => {
-				let _sync = sync_lock.lock().await;
 				let query_timestamp = latest_sync_timestamp.load(Ordering::Acquire);
 				let query_url = format!("{}/{}", server_url, query_timestamp);
 
