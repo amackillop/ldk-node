@@ -2164,6 +2164,65 @@ async fn failed_start_winds_down_background_tasks() {
 	node.stop().unwrap();
 }
 
+// A background RGS sync only logs a failure; `sync_rgs` hands its outcome to the caller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn sync_rgs_reports_its_outcome() {
+	let (_bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
+
+	// No nodes or announcements, and one incremental update to an unknown channel, which is
+	// skipped: an RGS client records a snapshot's timestamp only once it has an update.
+	let seen = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+		as u32;
+	let mut snapshot = b"LDK\x01".to_vec();
+	snapshot.extend_from_slice(
+		bitcoin::constants::ChainHash::using_genesis_block(bitcoin::Network::Regtest).as_bytes(),
+	);
+	snapshot.extend_from_slice(&seen.to_be_bytes());
+	snapshot.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+	// The defaults for full updates, then SCID delta 1 and the incremental flag.
+	snapshot.extend_from_slice(&[0; 26]);
+	snapshot.extend_from_slice(&[1, 0b1000_0000]);
+	// Answers every request with the snapshot, for the background sync and the manual one.
+	let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+	let server_url = format!("http://{}", server.local_addr().unwrap());
+	std::thread::spawn(move || {
+		for stream in server.incoming() {
+			let mut stream = stream.unwrap();
+			let mut request = [0u8; 1024];
+			let _ = std::io::Read::read(&mut stream, &mut request);
+			let head = format!(
+				"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+				snapshot.len()
+			);
+			let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+			let _ = std::io::Write::write_all(&mut stream, &snapshot);
+		}
+	});
+
+	let start = |rgs_url: String| {
+		let config = random_config();
+		setup_builder!(builder, config.node_config);
+		builder.set_chain_source_esplora(esplora_url.clone(), None);
+		builder.set_gossip_source_rgs(rgs_url);
+		let node = builder.build(config.node_entropy).unwrap();
+		assert_eq!(node.sync_rgs(), Err(NodeError::NotRunning));
+		node.start().unwrap();
+		node
+	};
+
+	// Nothing listens on port 1.
+	let unreachable = start("http://127.0.0.1:1".to_string());
+	assert_eq!(unreachable.sync_rgs(), Err(NodeError::GossipUpdateTimeout));
+	assert_eq!(unreachable.status().latest_rgs_snapshot_timestamp, None);
+	unreachable.stop().unwrap();
+
+	let served = start(server_url);
+	served.sync_rgs().unwrap();
+	assert_eq!(served.status().latest_rgs_snapshot_timestamp, Some(seen as u64));
+	served.stop().unwrap();
+}
+
 // The Electrum chain source drops its runtime client - and with it the tx-sync client holding all
 // `Filter` registrations - when stopped. As `ChannelMonitor`s only register their watched
 // transactions and outputs while being loaded in `Builder::build`, nothing would re-register them

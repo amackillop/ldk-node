@@ -2583,6 +2583,23 @@ impl Node {
 		}
 	}
 
+	/// Manually sync the network graph from the Rapid Gossip Sync server, if that is the gossip
+	/// source.
+	///
+	/// The graph is also synced in the background, when the node starts and hourly after that, but
+	/// a failed background sync is only logged. This lets the caller sync now and learn the
+	/// outcome, for example before a payment when no snapshot has been applied yet (see
+	/// [`NodeStatus::latest_rgs_snapshot_timestamp`]). A sync already in flight is waited out
+	/// first. Does nothing if the node takes its gossip from peers.
+	pub fn sync_rgs(&self) -> Result<(), Error> {
+		if !*self.is_running.read().expect("lock") {
+			return Err(Error::NotRunning);
+		}
+
+		let gossip_source = Arc::clone(&self.gossip_source);
+		self.runtime.block_on(async move { gossip_source.update_rgs_snapshot().await.map(drop) })
+	}
+
 	/// Manually sync the LDK and BDK wallets with the current chain state and update the fee rate
 	/// cache.
 	///

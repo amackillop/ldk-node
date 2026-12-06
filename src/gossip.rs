@@ -29,6 +29,8 @@ pub(crate) enum GossipSource {
 		server_url: String,
 		timeout_secs: u64,
 		latest_sync_timestamp: AtomicU32,
+		// Held for a whole sync, so a manual one waits out the background one in flight.
+		sync_lock: tokio::sync::Mutex<()>,
 		logger: Arc<Logger>,
 	},
 }
@@ -64,6 +66,7 @@ impl GossipSource {
 			server_url,
 			timeout_secs,
 			latest_sync_timestamp,
+			sync_lock: tokio::sync::Mutex::new(()),
 			logger,
 		}
 	}
@@ -87,8 +90,10 @@ impl GossipSource {
 				server_url,
 				timeout_secs,
 				latest_sync_timestamp,
+				sync_lock,
 				logger,
 			} => {
+				let _sync = sync_lock.lock().await;
 				let query_timestamp = latest_sync_timestamp.load(Ordering::Acquire);
 				let query_url = format!("{}/{}", server_url, query_timestamp);
 
