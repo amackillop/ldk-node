@@ -219,6 +219,7 @@ enum NodeError {
 	"InvalidLnurl",
 	"ChainSourceNotSupported",
 	"InvalidPayerProof",
+	"RouteNotFound",
 };
 
 typedef dictionary NodeStatus;

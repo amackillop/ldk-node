@@ -3509,7 +3509,7 @@ async fn splice_channel() {
 	);
 	assert_eq!(
 		node_b.spontaneous_payment().send(amount_msat, node_a.node_id(), None),
-		Err(NodeError::PaymentSendingFailed)
+		Err(NodeError::RouteNotFound)
 	);
 
 	// Splice-in funds for Node B so that it has outbound liquidity to make a payment

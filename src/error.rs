@@ -150,6 +150,8 @@ pub enum Error {
 	ChainSourceNotSupported,
 	/// The provided payer proof is invalid.
 	InvalidPayerProof,
+	/// No route to the payee was found for the payment.
+	RouteNotFound,
 }
 
 impl fmt::Display for Error {
@@ -248,6 +250,7 @@ impl fmt::Display for Error {
 				write!(f, "The configured chain source is not supported.")
 			},
 			Self::InvalidPayerProof => write!(f, "The provided payer proof is invalid."),
+			Self::RouteNotFound => write!(f, "No route to the payee was found."),
 		}
 	}
 }

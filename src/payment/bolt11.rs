@@ -246,7 +246,10 @@ impl Bolt11Payment {
 						);
 
 						self.runtime.block_on(self.payment_store.insert(payment))?;
-						Err(Error::PaymentSendingFailed)
+						Err(match e {
+							RetryableSendFailure::RouteNotFound => Error::RouteNotFound,
+							_ => Error::PaymentSendingFailed,
+						})
 					},
 				}
 			},
