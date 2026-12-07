@@ -154,6 +154,31 @@ fn opening_fee_params_valid_for(params: &LSPS2OpeningFeeParams, min_remaining_se
 	valid_until > now && valid_until.saturating_sub(now) >= min_remaining_secs
 }
 
+/// An LSP's offer to open a just-in-time channel, as returned by [`Bolt11Payment::lsps2_offers`].
+///
+/// [`Bolt11Payment::lsps2_offers`]: crate::payment::Bolt11Payment::lsps2_offers
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct LSPS2Offer {
+	/// The node id of the LSP making the offer.
+	pub lsp_node_id: PublicKey,
+	/// The LSP's fees and the payment sizes they apply to.
+	pub opening_fee_params: LSPS2OpeningFeeParams,
+}
+
+impl LSPS2Offer {
+	/// The longest expiry, in seconds from now, of an invoice this offer can back, or `None` if it
+	/// expires too soon to back any.
+	///
+	/// It shrinks as time passes, so an invoice bought at exactly this expiry may be refused.
+	pub fn max_invoice_expiry_secs(&self) -> Option<u64> {
+		let valid_until = u64::try_from(self.opening_fee_params.valid_until.0.timestamp()).ok()?;
+		valid_until
+			.checked_sub(now_secs())?
+			.checked_sub(LEASE_EXPIRY_MARGIN_SECS + LIQUIDITY_REQUEST_TIMEOUT_SECS)
+	}
+}
+
 async fn try_lease_candidates<T, K, R, KF, AF, Fut>(
 	candidates: Vec<T>, candidate_key: KF, mut attempt: AF,
 ) -> Result<R, LeaseNegotiationError>
@@ -401,13 +426,24 @@ where
 		Ok(payment_metadata)
 	}
 
+	/// Buys the given offer, or the cheapest one if `None`.
 	pub(crate) async fn lsps2_receive_to_jit_channel(
 		self: Arc<Self>, amount_msat: u64, description: &Bolt11InvoiceDescription,
-		expiry_secs: u32, payment_hash: Option<PaymentHash>,
+		expiry_secs: u32, payment_hash: Option<PaymentHash>, offer: Option<LSPS2Offer>,
 		connection_manager: Arc<ConnectionManager<L>>,
 	) -> Result<(Bolt11Invoice, LspConfig), Error> {
-		let (lease, total_fee_msat, lsp, was_negotiated) =
-			self.acquire_fixed_lease(amount_msat, expiry_secs.into(), &connection_manager).await?;
+		let (lease, total_fee_msat, lsp, was_negotiated) = match offer {
+			Some(offer) => {
+				let (lease, total_fee_msat, lsp) = self
+					.buy_offer(amount_msat, expiry_secs.into(), offer, &connection_manager)
+					.await?;
+				(lease, total_fee_msat, lsp, true)
+			},
+			None => {
+				self.acquire_fixed_lease(amount_msat, expiry_secs.into(), &connection_manager)
+					.await?
+			},
+		};
 		let lsps2_parameters = LSPS2Parameters {
 			max_total_opening_fee_msat: Some(total_fee_msat),
 			max_proportional_opening_fee_ppm_msat: None,
@@ -426,6 +462,80 @@ where
 			log_info!(self.logger, "JIT-channel invoice created: {}", invoice);
 		}
 		Ok((invoice, lsp))
+	}
+
+	pub(crate) async fn lsps2_offers(
+		self: Arc<Self>, connection_manager: Arc<ConnectionManager<L>>,
+	) -> Result<Vec<LSPS2Offer>, Error> {
+		let all_offers = self.gather_lsps2_offers(&connection_manager).await?;
+		Ok(all_offers
+			.into_iter()
+			.flat_map(|(lsp, resp)| {
+				resp.opening_fee_params_menu.into_iter().map(move |opening_fee_params| LSPS2Offer {
+					lsp_node_id: lsp.node_id,
+					opening_fee_params,
+				})
+			})
+			.collect())
+	}
+
+	async fn buy_offer(
+		&self, amount_msat: u64, invoice_expiry_secs: u64, offer: LSPS2Offer,
+		connection_manager: &ConnectionManager<L>,
+	) -> Result<(PaymentLease, u64, LspConfig), Error> {
+		let LSPS2Offer { lsp_node_id, opening_fee_params } = offer;
+		let (total_fee_msat, _) = state::opening_fees(&opening_fee_params, Some(amount_msat))
+			.ok_or_else(|| {
+				log_error!(
+					self.logger,
+					"LSP {}'s JIT offer doesn't cover a payment of {}msat",
+					lsp_node_id,
+					amount_msat
+				);
+				Error::LiquidityRequestFailed
+			})?;
+		let max_total_lsp_fee_limit_msat = self.max_fixed_amount_fee_msat(amount_msat);
+		if total_fee_msat > max_total_lsp_fee_limit_msat {
+			log_error!(
+				self.logger,
+				"Refusing JIT offer as its total opening fee of {}msat exceeds our fee limit of {}msat",
+				total_fee_msat,
+				max_total_lsp_fee_limit_msat
+			);
+			return Err(Error::LiquidityFeeTooHigh);
+		}
+
+		let lsp = self
+			.get_lsps2_nodes()
+			.await?
+			.into_iter()
+			.find(|lsp| lsp.node_id == lsp_node_id)
+			.ok_or(Error::LiquiditySourceUnavailable)?;
+		// We may have disconnected since the offer was fetched.
+		if let Err(e) =
+			connection_manager.connect_peer_if_necessary(lsp.node_id, lsp.address.clone()).await
+		{
+			log_warn!(self.logger, "Failed to connect to LSP {} to buy: {}", lsp.node_id, e);
+		}
+
+		let lease = self
+			.lsps2_send_buy_request(
+				Some(amount_msat),
+				opening_fee_params,
+				Some(&lsp_node_id),
+				min_lease_validity_secs(invoice_expiry_secs),
+			)
+			.await
+			.map_err(|error| {
+				log_error!(
+					self.logger,
+					"Failed negotiating LSPS2 payment lease with LSP {}: {}",
+					lsp_node_id,
+					error
+				);
+				Error::from(error)
+			})?;
+		Ok((lease, total_fee_msat, lsp))
 	}
 
 	pub(crate) async fn lsps2_receive_variable_amount_to_jit_channel(
@@ -668,8 +778,7 @@ where
 					);
 					return None;
 				}
-				let (selection_fee, fee_for_limit) =
-					state::variable_lease_fees(&params, amount_msat)?;
+				let (selection_fee, fee_for_limit) = state::opening_fees(&params, amount_msat)?;
 				let fee_allowed = self
 					.max_variable_amount_fee_msat(amount_msat)
 					.map_or(true, |limit| fee_for_limit <= limit);
@@ -2095,6 +2204,139 @@ mod tests {
 				}
 			});
 		}
+	}
+
+	#[test]
+	fn offers_report_the_longest_invoice_expiry_they_back() {
+		let (_, lsp_node_id) = rejection_test_node();
+		let margin_secs = min_lease_validity_secs(0) + LIQUIDITY_REQUEST_TIMEOUT_SECS;
+		let offer = |remaining_secs: u64| {
+			let valid_until = (now_secs() + remaining_secs) as i64;
+			let mut opening_fee_params = fee_cap_test_params();
+			opening_fee_params.valid_until = chrono::DateTime::from_timestamp(valid_until, 0)
+				.unwrap()
+				.to_rfc3339()
+				.parse()
+				.unwrap();
+			LSPS2Offer { lsp_node_id, opening_fee_params }
+		};
+
+		assert_eq!(offer(0).max_invoice_expiry_secs(), None);
+		assert_eq!(offer(margin_secs - 1).max_invoice_expiry_secs(), None);
+
+		// The clock may tick between the calls below, so leave it some slack.
+		let offer = offer(margin_secs + 3_600);
+		let expiry_secs = offer.max_invoice_expiry_secs().unwrap();
+		assert!((3_590..=3_600).contains(&expiry_secs), "{expiry_secs}");
+		let covers = |expiry_secs| {
+			opening_fee_params_valid_for(
+				&offer.opening_fee_params,
+				min_lease_validity_secs(expiry_secs),
+			)
+		};
+		assert!(covers(expiry_secs - 10), "a shorter expiry must be one the buy accepts");
+		assert!(!covers(expiry_secs + 1), "a longer expiry must be one the buy refuses");
+	}
+
+	#[test]
+	fn receiving_with_an_offer_buys_that_offer() {
+		let (node, lsp_node_id) = test_node_with_fee_limit(Some(2_000));
+		let mut cheap = fee_cap_test_params();
+		cheap.min_fee_msat = 1;
+		let chosen = fee_cap_test_params();
+		let mut over_limit = fee_cap_test_params();
+		over_limit.min_fee_msat = 2_001;
+		let menu = vec![cheap.clone(), chosen.clone(), over_limit.clone()];
+
+		let client = node.liquidity_source.lsps2_client();
+		let description = Bolt11InvoiceDescription::Direct(
+			lightning_invoice::Description::new("offer".into()).unwrap(),
+		);
+		let receive = |amount_msat, opening_fee_params| {
+			Arc::clone(&client).lsps2_receive_to_jit_channel(
+				amount_msat,
+				&description,
+				3_600,
+				None,
+				Some(LSPS2Offer { lsp_node_id, opening_fee_params }),
+				Arc::clone(&node.connection_manager),
+			)
+		};
+		// Without an offer, this cheaper cached lease would be used.
+		let cached = PaymentLease {
+			id: PaymentLeaseId { lsp_node_id, intercept_scid: 7 },
+			params: cheap.clone(),
+			cltv_expiry_delta: 144,
+			payment_size_msat: Some(5_000),
+			valid_until: now_secs() + 2 * 24 * 60 * 60,
+		};
+		let fee_requests = std::cell::Cell::new(0);
+		node.runtime.block_on(async {
+			client.store_cached_lease(cached).await.unwrap();
+			let responses = async {
+				loop {
+					let fee_request_id =
+						client.pending_lsps2_fee_requests.lock().unwrap().keys().next().cloned();
+					if let Some(request_id) = fee_request_id {
+						fee_requests.set(fee_requests.get() + 1);
+						client
+							.handle_event(LSPS2ClientEvent::OpeningParametersReady {
+								request_id,
+								counterparty_node_id: lsp_node_id,
+								opening_fee_params_menu: menu.clone(),
+							})
+							.await;
+					}
+					let buy_request_id =
+						client.pending_buy_requests.lock().unwrap().keys().next().cloned();
+					if let Some(request_id) = buy_request_id {
+						client
+							.handle_event(LSPS2ClientEvent::InvoiceParametersReady {
+								request_id,
+								counterparty_node_id: lsp_node_id,
+								intercept_scid: 42,
+								cltv_expiry_delta: 144,
+								payment_size_msat: Some(5_000),
+							})
+							.await;
+					}
+					tokio::task::yield_now().await;
+				}
+			};
+			let requests = async {
+				let offers = Arc::clone(&client)
+					.lsps2_offers(Arc::clone(&node.connection_manager))
+					.await
+					.unwrap();
+				let offered =
+					offers.into_iter().map(|offer| offer.opening_fee_params).collect::<Vec<_>>();
+				assert_eq!(offered, menu, "every menu entry must be returned, whatever its fee");
+
+				for (amount_msat, params, expected) in [
+					(5_000, over_limit, Error::LiquidityFeeTooHigh),
+					(1_499, chosen.clone(), Error::LiquidityFeeTooHigh),
+					(10_001, chosen.clone(), Error::LiquidityRequestFailed),
+				] {
+					let refused = receive(amount_msat, params).await.map(|_| ());
+					assert_eq!(refused, Err(expected), "{amount_msat}msat");
+				}
+				receive(5_000, chosen).await.unwrap()
+			};
+			let (invoice, lsp) = tokio::time::timeout(Duration::from_secs(1), async {
+				tokio::select! {
+					result = requests => result,
+					_ = responses => unreachable!(),
+				}
+			})
+			.await
+			.expect("buying must finish without waiting for request timeouts");
+			assert_eq!(lsp.node_id, lsp_node_id);
+			assert_eq!(invoice.amount_milli_satoshis(), Some(5_000));
+			assert_eq!(invoice.route_hints()[0].0[0].short_channel_id, 42, "a lease just bought");
+			assert_eq!(fee_requests.get(), 1, "buying an offer must not fetch others");
+			let left = client.take_cached_fixed_lease(5_000, 3_600).await.unwrap();
+			assert_eq!(left.map(|(lease, _, _)| lease.id.intercept_scid), Some(7));
+		});
 	}
 
 	#[test]

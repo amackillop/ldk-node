@@ -7411,9 +7411,17 @@ async fn do_lsps2_client_service_integration(client_trusts_lsp: bool) {
 	let jit_amount_msat = 100_000_000;
 
 	println!("Generating JIT invoice!");
+	let offer = client_node.bolt11_payment().lsps2_offers().unwrap().pop().unwrap();
+	assert_eq!(offer.lsp_node_id, service_node_id);
+	assert_eq!(offer.opening_fee_params.proportional, channel_opening_fee_ppm);
 	let jit_invoice = client_node
 		.bolt11_payment()
-		.receive_via_jit_channel(jit_amount_msat, &invoice_description.into(), 1024)
+		.receive_via_jit_channel_with_offer(
+			jit_amount_msat,
+			&invoice_description.into(),
+			1024,
+			offer,
+		)
 		.unwrap();
 
 	// Have the payer_node pay the invoice, therby triggering channel open service_node -> client_node.

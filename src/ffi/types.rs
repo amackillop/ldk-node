@@ -52,6 +52,7 @@ pub use lightning_liquidity::lsps0::ser::LSPSDateTime;
 pub use lightning_liquidity::lsps1::msgs::{
 	LSPS1ChannelInfo, LSPS1OrderId, LSPS1OrderParams, LSPS1PaymentState,
 };
+pub use lightning_liquidity::lsps2::msgs::LSPS2OpeningFeeParams;
 use lightning_types::features::{
 	ChannelTypeFeatures as LdkChannelTypeFeatures, InitFeatures as LdkInitFeatures,
 	NodeFeatures as LdkNodeFeatures,
@@ -1714,6 +1715,28 @@ uniffi::custom_type!(LSPSDateTime, String, {
 		obj.to_rfc3339()
 	},
 });
+
+/// Fees and parameters for a JIT Channel including the promise.
+#[uniffi::remote(Record)]
+pub struct LSPS2OpeningFeeParams {
+	/// The minimum fee required for the channel open.
+	pub min_fee_msat: u64,
+	/// A fee proportional to the size of the initial payment.
+	pub proportional: u32,
+	/// The datetime until which these params are valid.
+	pub valid_until: LSPSDateTime,
+	/// The number of blocks after confirmation that the LSP promises it will keep the channel alive
+	/// without closing.
+	pub min_lifetime: u32,
+	/// The maximum number of blocks that the client is allowed to set its `to_self_delay` parameter.
+	pub max_client_to_self_delay: u32,
+	/// The minimum payment size that the LSP will accept when opening a channel.
+	pub min_payment_size_msat: u64,
+	/// The maximum payment size that the LSP will accept when opening a channel.
+	pub max_payment_size_msat: u64,
+	/// The HMAC used to verify the authenticity of these parameters.
+	pub promise: String,
+}
 
 /// The shutdown state of a channel as returned in [`ChannelDetails::channel_shutdown_state`].
 ///

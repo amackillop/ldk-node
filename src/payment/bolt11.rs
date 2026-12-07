@@ -28,7 +28,7 @@ use crate::connection::ConnectionManager;
 use crate::data_store::DataStoreUpdateResult;
 use crate::error::Error;
 use crate::ffi::{maybe_deref, maybe_try_convert_enum, maybe_wrap};
-use crate::liquidity::LiquiditySource;
+use crate::liquidity::{LSPS2Offer, LiquiditySource};
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
 use crate::payment::store::{
 	PaymentDetails, PaymentDetailsUpdate, PaymentDirection, PaymentKind, PaymentStatus,
@@ -115,7 +115,7 @@ impl Bolt11Payment {
 
 	fn receive_via_jit_channel_inner(
 		&self, amount_msat: Option<u64>, description: &LdkBolt11InvoiceDescription,
-		expiry_secs: u32, payment_hash: Option<PaymentHash>,
+		expiry_secs: u32, payment_hash: Option<PaymentHash>, offer: Option<LSPS2Offer>,
 	) -> Result<LdkBolt11Invoice, Error> {
 		let connection_manager = Arc::clone(&self.connection_manager);
 		let res = self.runtime.block_on(async move {
@@ -127,6 +127,7 @@ impl Bolt11Payment {
 						description,
 						expiry_secs,
 						payment_hash,
+						offer,
 						connection_manager,
 					)
 					.await
@@ -624,8 +625,13 @@ impl Bolt11Payment {
 			return Err(Error::NotRunning);
 		}
 		let description = maybe_try_convert_enum(description)?;
-		let invoice =
-			self.receive_via_jit_channel_inner(Some(amount_msat), &description, expiry_secs, None)?;
+		let invoice = self.receive_via_jit_channel_inner(
+			Some(amount_msat),
+			&description,
+			expiry_secs,
+			None,
+			None,
+		)?;
 		Ok(maybe_wrap(invoice))
 	}
 
@@ -675,6 +681,57 @@ impl Bolt11Payment {
 			&description,
 			expiry_secs,
 			Some(payment_hash),
+			None,
+		)?;
+		Ok(maybe_wrap(invoice))
+	}
+
+	/// Fetches the offers of the configured [LSPS2]-compliant LSPs to open a just-in-time (JIT)
+	/// channel. An LSP that doesn't answer is left out, unless none does.
+	///
+	/// All offers are returned, whatever their fees and the payment sizes they cover, so that the
+	/// caller can apply a policy of its own and buy one via [`receive_via_jit_channel_with_offer`].
+	///
+	/// [LSPS2]: https://github.com/BitcoinAndLightningLayerSpecs/lsp/blob/main/LSPS2/README.md
+	/// [`receive_via_jit_channel_with_offer`]: Self::receive_via_jit_channel_with_offer
+	pub fn lsps2_offers(&self) -> Result<Vec<LSPS2Offer>, Error> {
+		if !*self.is_running.read().expect("lock") {
+			return Err(Error::NotRunning);
+		}
+		let connection_manager = Arc::clone(&self.connection_manager);
+		let lsps2_client = self.liquidity_source.lsps2_client();
+		self.runtime.block_on(async move { lsps2_client.lsps2_offers(connection_manager).await })
+	}
+
+	/// Returns a payable invoice as [`receive_via_jit_channel`] does, buying the given offer instead
+	/// of choosing the cheapest.
+	///
+	/// The inbound payment is only accepted if the LSP withholds at most the offer's opening fee for
+	/// `amount_msat`.
+	///
+	/// Returns [`Error::LiquidityFeeTooHigh`] if that fee exceeds `amount_msat` or the configured
+	/// [`Config::lsps2_max_total_lsp_fee_limit_msat`], and [`Error::LiquidityRequestFailed`] if the
+	/// offer doesn't cover `amount_msat` or `expiry_secs`, or if the LSP refuses or doesn't answer.
+	/// Returns [`Error::LiquiditySourceUnavailable`] if the offer's LSP isn't configured or wasn't
+	/// reached yet.
+	/// The request is not retried, as an offer the LSP no longer honors needs to be fetched and
+	/// chosen anew.
+	///
+	/// [`receive_via_jit_channel`]: Self::receive_via_jit_channel
+	pub fn receive_via_jit_channel_with_offer(
+		&self, amount_msat: u64, description: &Bolt11InvoiceDescription, expiry_secs: u32,
+		offer: LSPS2Offer,
+	) -> Result<Bolt11Invoice, Error> {
+		if !*self.is_running.read().expect("lock") {
+			return Err(Error::NotRunning);
+		}
+		let description = maybe_try_convert_enum(description)?;
+		let invoice = self.receive_via_jit_channel_inner(
+			Some(amount_msat),
+			&description,
+			expiry_secs,
+			None,
+			Some(offer),
 		)?;
 		Ok(maybe_wrap(invoice))
 	}
@@ -700,7 +757,8 @@ impl Bolt11Payment {
 			return Err(Error::NotRunning);
 		}
 		let description = maybe_try_convert_enum(description)?;
-		let invoice = self.receive_via_jit_channel_inner(None, &description, expiry_secs, None)?;
+		let invoice =
+			self.receive_via_jit_channel_inner(None, &description, expiry_secs, None, None)?;
 		Ok(maybe_wrap(invoice))
 	}
 
@@ -749,6 +807,7 @@ impl Bolt11Payment {
 			&description,
 			expiry_secs,
 			Some(payment_hash),
+			None,
 		)?;
 		Ok(maybe_wrap(invoice))
 	}

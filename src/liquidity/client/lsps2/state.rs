@@ -484,8 +484,7 @@ impl LSPS2LeaseState {
 			.filter(|(_, lease)| lease.payment_size_msat.is_none())
 			.filter(|(_, lease)| is_lease_valid_for(lease, min_remaining_secs))
 			.filter_map(|(id, lease)| {
-				let (selection_fee, fee_for_limit) =
-					variable_lease_fees(&lease.params, amount_msat)?;
+				let (selection_fee, fee_for_limit) = opening_fees(&lease.params, amount_msat)?;
 				max_total_fee_msat
 					.map_or(true, |max| fee_for_limit <= max)
 					.then_some((*id, selection_fee))
@@ -510,10 +509,10 @@ impl LSPS2LeaseState {
 	}
 }
 
-/// Returns the variable lease's (selection fee, fee for the configured limit).
-/// Resolved BOLT12 amounts must fit the advertised range and use the exact total fee for both.
+/// Returns the parameters' (selection fee, fee for the configured limit).
+/// Known amounts must fit the advertised range and use the exact total fee for both.
 /// Unknown BOLT11 amounts rank by proportional fee and check the minimum fee against the limit.
-pub(crate) fn variable_lease_fees(
+pub(crate) fn opening_fees(
 	params: &LSPS2OpeningFeeParams, amount_msat: Option<u64>,
 ) -> Option<(u64, u64)> {
 	if let Some(amount_msat) = amount_msat {
