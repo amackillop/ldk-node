@@ -2248,7 +2248,7 @@ async fn sync_rgs_reports_its_outcome() {
 		setup_builder!(builder, config.node_config);
 		builder.set_chain_source_esplora(esplora_url.clone(), None);
 		builder.set_gossip_source_rgs(rgs_url);
-		let node = builder.build(config.node_entropy).unwrap();
+		let node = builder.build(config.node_entropy.into()).unwrap();
 		assert_eq!(node.sync_rgs(), Err(NodeError::NotRunning));
 		node.start().unwrap();
 		node
