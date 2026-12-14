@@ -5,7 +5,7 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 #[cfg(feature = "chain-bitcoind")]
@@ -32,7 +32,8 @@ pub(crate) enum GossipSource {
 		// Held for a whole sync, with the last sync's outcome, so a manual sync waits out one in
 		// flight and takes its outcome.
 		last_sync: tokio::sync::Mutex<Option<Result<u32, Error>>>,
-		syncs_completed: AtomicU64,
+		// 32 bits, as some targets lack 64-bit atomics; only compared for a change, so it may wrap.
+		syncs_completed: AtomicU32,
 		logger: Arc<Logger>,
 	},
 }
@@ -69,7 +70,7 @@ impl GossipSource {
 			timeout_secs,
 			latest_sync_timestamp,
 			last_sync: tokio::sync::Mutex::new(None),
-			syncs_completed: AtomicU64::new(0),
+			syncs_completed: AtomicU32::new(0),
 			logger,
 		}
 	}
