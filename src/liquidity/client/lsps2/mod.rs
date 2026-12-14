@@ -479,11 +479,27 @@ where
 			.collect())
 	}
 
+	fn our_to_self_delay(&self) -> u16 {
+		self.channel_manager.get_current_config().channel_handshake_config.our_to_self_delay
+	}
+
+	fn allows_our_to_self_delay(&self, params: &LSPS2OpeningFeeParams) -> bool {
+		state::allows_to_self_delay(params, self.our_to_self_delay())
+	}
+
 	async fn buy_offer(
 		&self, amount_msat: u64, invoice_expiry_secs: u64, offer: LSPS2Offer,
 		connection_manager: &ConnectionManager<L>,
 	) -> Result<(PaymentLease, u64, LspConfig), Error> {
 		let LSPS2Offer { lsp_node_id, opening_fee_params } = offer;
+		if !self.allows_our_to_self_delay(&opening_fee_params) {
+			log_error!(
+				self.logger,
+				"Refusing JIT offer as it allows a to_self_delay of at most {} blocks",
+				opening_fee_params.max_client_to_self_delay
+			);
+			return Err(Error::LiquidityToSelfDelayTooHigh);
+		}
 		let (total_fee_msat, _) = state::opening_fees(&opening_fee_params, Some(amount_msat))
 			.ok_or_else(|| {
 				log_error!(
@@ -619,6 +635,7 @@ where
 		connection_manager: &Arc<ConnectionManager<L>>,
 	) -> Result<(PaymentLease, u64, LspConfig), LeaseNegotiationError> {
 		let all_offers = self.gather_lsps2_offers(connection_manager).await?;
+		let mut rejected_for_delay = false;
 		let mut candidates = all_offers
 			.into_iter()
 			.flat_map(|(lsp, resp)| {
@@ -647,13 +664,36 @@ where
 					);
 					None
 				} else {
-					compute_opening_fee(amount_msat, params.min_fee_msat, params.proportional as u64)
-						.map(|fee| (lsp, fee, params))
+					let fee = compute_opening_fee(
+						amount_msat,
+						params.min_fee_msat,
+						params.proportional as u64,
+					)?;
+					// An offer over the fee limit is refused for its fee below.
+					let within_fee_limit = fee <= self.max_fixed_amount_fee_msat(amount_msat);
+					if within_fee_limit && !self.allows_our_to_self_delay(&params) {
+						log_debug!(
+							self.logger,
+							"Skipping LSP {}'s JIT offer as it allows a to_self_delay of at most {} blocks",
+							lsp.node_id,
+							params.max_client_to_self_delay
+						);
+						rejected_for_delay = true;
+						return None;
+					}
+					Some((lsp, fee, params))
 				}
 			})
 			.collect::<Vec<_>>();
 		candidates.sort_unstable_by_key(|(_, fee, _)| *fee);
 		let min_total_fee_msat = candidates.first().map(|(_, fee, _)| *fee).ok_or_else(|| {
+			if rejected_for_delay {
+				log_error!(
+					self.logger,
+					"Failed to request inbound JIT channel as no LSP offer allows our to_self_delay"
+				);
+				return Error::LiquidityToSelfDelayTooHigh;
+			}
 			log_error!(self.logger, "Failed to handle response from liquidity service",);
 			Error::LiquidityRequestFailed
 		})?;
@@ -764,6 +804,7 @@ where
 	) -> Result<(PaymentLease, u64, LspConfig), LeaseNegotiationError> {
 		let all_offers = self.gather_lsps2_offers(connection_manager).await?;
 		let mut rejected_for_fee = false;
+		let mut rejected_for_delay = false;
 		let mut candidates = all_offers
 			.into_iter()
 			.flat_map(|(lsp, resp)| {
@@ -783,6 +824,16 @@ where
 					.max_variable_amount_fee_msat(amount_msat)
 					.map_or(true, |limit| fee_for_limit <= limit);
 				rejected_for_fee |= !fee_allowed;
+				if fee_allowed && !self.allows_our_to_self_delay(&params) {
+					log_debug!(
+						self.logger,
+						"Skipping LSP {}'s JIT offer as it allows a to_self_delay of at most {} blocks",
+						lsp.node_id,
+						params.max_client_to_self_delay
+					);
+					rejected_for_delay = true;
+					return None;
+				}
 				fee_allowed.then_some((lsp, selection_fee, params))
 			})
 			.collect::<Vec<_>>();
@@ -794,6 +845,12 @@ where
 					"Failed to request inbound JIT channel as all LSP offers exceed our fee limit"
 				);
 				Error::LiquidityFeeTooHigh.into()
+			} else if rejected_for_delay {
+				log_error!(
+					self.logger,
+					"Failed to request inbound JIT channel as no LSP offer allows our to_self_delay"
+				);
+				Error::LiquidityToSelfDelayTooHigh.into()
 			} else {
 				log_error!(self.logger, "Failed to handle response from liquidity service",);
 				Error::LiquidityRequestFailed.into()
@@ -1156,6 +1213,7 @@ where
 			Some(self.max_fixed_amount_fee_msat(amount_msat)),
 			min_remaining_secs,
 			&available_lsps,
+			self.channel_manager.get_current_config().channel_handshake_config.our_to_self_delay,
 		) else {
 			return Ok(None);
 		};
@@ -1177,6 +1235,7 @@ where
 			self.max_variable_amount_fee_msat(amount_msat),
 			min_remaining_secs,
 			&available_lsps,
+			self.channel_manager.get_current_config().channel_handshake_config.our_to_self_delay,
 		) else {
 			return Ok(None);
 		};
@@ -1447,6 +1506,7 @@ pub(crate) struct LSPS2BuyResponse {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use lightning::ln::channelmanager::BREAKDOWN_TIMEOUT;
 	use std::future::poll_fn;
 	use std::task::Poll;
 
@@ -1495,7 +1555,7 @@ mod tests {
 					.parse()
 					.unwrap(),
 				min_lifetime: 1,
-				max_client_to_self_delay: 1,
+				max_client_to_self_delay: 2016,
 				min_payment_size_msat: 1,
 				max_payment_size_msat: 2_000,
 				promise: String::new(),
@@ -1565,7 +1625,7 @@ mod tests {
 				.parse()
 				.unwrap(),
 			min_lifetime: 1,
-			max_client_to_self_delay: 1,
+			max_client_to_self_delay: 2016,
 			min_payment_size_msat: 1,
 			max_payment_size_msat: 2_000,
 			promise: String::new(),
@@ -1703,7 +1763,7 @@ mod tests {
 					.parse()
 					.unwrap(),
 				min_lifetime: 1,
-				max_client_to_self_delay: 1,
+				max_client_to_self_delay: 2016,
 				min_payment_size_msat: 1,
 				max_payment_size_msat: 2_000,
 				promise: String::new(),
@@ -1883,7 +1943,7 @@ mod tests {
 					.parse()
 					.unwrap(),
 				min_lifetime: 1,
-				max_client_to_self_delay: 1,
+				max_client_to_self_delay: 2016,
 				min_payment_size_msat: 1,
 				max_payment_size_msat: 1_000_000,
 				promise: String::new(),
@@ -2013,7 +2073,7 @@ mod tests {
 			proportional: 1,
 			valid_until: valid_until.to_rfc3339().parse().unwrap(),
 			min_lifetime: 1,
-			max_client_to_self_delay: 1,
+			max_client_to_self_delay: 2016,
 			min_payment_size_msat: 1,
 			max_payment_size_msat: 2_000,
 			promise: String::new(),
@@ -2067,7 +2127,7 @@ mod tests {
 				.parse()
 				.unwrap(),
 			min_lifetime: 1,
-			max_client_to_self_delay: 1,
+			max_client_to_self_delay: 2016,
 			min_payment_size_msat: 1,
 			max_payment_size_msat: 10_000,
 			promise: String::new(),
@@ -2207,6 +2267,96 @@ mod tests {
 	}
 
 	#[test]
+	fn negotiation_skips_offers_that_forbid_our_to_self_delay() {
+		let (node, node_id) = test_node_with_fee_limit(Some(2_000));
+		let client = node.liquidity_source.lsps2_client();
+		let mut cheap_short_delay = fee_cap_test_params();
+		cheap_short_delay.min_fee_msat = 1;
+		cheap_short_delay.max_client_to_self_delay = u32::from(BREAKDOWN_TIMEOUT) - 1;
+		let allowed = fee_cap_test_params();
+		node.runtime.block_on(async {
+			for fixed_amount in [true, false] {
+				let menus = [
+					vec![cheap_short_delay.clone(), allowed.clone()],
+					vec![cheap_short_delay.clone()],
+				];
+				for menu in menus {
+					let negotiation = async {
+						if fixed_amount {
+							client
+								.negotiate_fixed_lease(
+									5_000,
+									DEFAULT_BOLT12_INVOICE_EXPIRY_SECS as u64,
+									&node.connection_manager,
+								)
+								.await
+						} else {
+							client
+								.negotiate_variable_lease(
+									Some(5_000),
+									DEFAULT_BOLT12_INVOICE_EXPIRY_SECS as u64,
+									&node.connection_manager,
+								)
+								.await
+						}
+					};
+					let responses = async {
+						loop {
+							let fee_request_id = client
+								.pending_lsps2_fee_requests
+								.lock()
+								.unwrap()
+								.keys()
+								.next()
+								.cloned();
+							if let Some(request_id) = fee_request_id {
+								client
+									.handle_event(LSPS2ClientEvent::OpeningParametersReady {
+										request_id,
+										counterparty_node_id: node_id,
+										opening_fee_params_menu: menu.clone(),
+									})
+									.await;
+							}
+							let buy_request_id =
+								client.pending_buy_requests.lock().unwrap().keys().next().cloned();
+							if let Some(request_id) = buy_request_id {
+								client
+									.handle_event(LSPS2ClientEvent::InvoiceParametersReady {
+										request_id,
+										counterparty_node_id: node_id,
+										intercept_scid: 42,
+										cltv_expiry_delta: 144,
+										payment_size_msat: fixed_amount.then_some(5_000),
+									})
+									.await;
+							}
+							tokio::task::yield_now().await;
+						}
+					};
+					let result = tokio::time::timeout(Duration::from_secs(1), async {
+						tokio::select! {
+							result = negotiation => result,
+							_ = responses => unreachable!(),
+						}
+					})
+					.await
+					.expect("lease negotiation must finish without waiting for request timeouts");
+					if menu.len() == 2 {
+						let (lease, _, _) = result.unwrap();
+						assert_eq!(lease.params, allowed, "the cheaper offer forbids our delay");
+					} else {
+						assert!(
+							matches!(result, Err(Error::LiquidityToSelfDelayTooHigh)),
+							"{result:?}"
+						);
+					}
+				}
+			}
+		});
+	}
+
+	#[test]
 	fn offers_report_the_longest_invoice_expiry_they_back() {
 		let (_, lsp_node_id) = rejection_test_node();
 		let margin_secs = min_lease_validity_secs(0) + LIQUIDITY_REQUEST_TIMEOUT_SECS;
@@ -2246,7 +2396,9 @@ mod tests {
 		let chosen = fee_cap_test_params();
 		let mut over_limit = fee_cap_test_params();
 		over_limit.min_fee_msat = 2_001;
-		let menu = vec![cheap.clone(), chosen.clone(), over_limit.clone()];
+		let mut short_delay = fee_cap_test_params();
+		short_delay.max_client_to_self_delay = u32::from(BREAKDOWN_TIMEOUT) - 1;
+		let menu = vec![cheap.clone(), chosen.clone(), over_limit.clone(), short_delay.clone()];
 
 		let client = node.liquidity_source.lsps2_client();
 		let description = Bolt11InvoiceDescription::Direct(
@@ -2314,6 +2466,7 @@ mod tests {
 
 				for (amount_msat, params, expected) in [
 					(5_000, over_limit, Error::LiquidityFeeTooHigh),
+					(5_000, short_delay, Error::LiquidityToSelfDelayTooHigh),
 					(1_499, chosen.clone(), Error::LiquidityFeeTooHigh),
 					(10_001, chosen.clone(), Error::LiquidityRequestFailed),
 				] {

@@ -242,6 +242,10 @@ pub enum BuildError {
 	ChainTipFetchFailed,
 	/// The configured wallet rescan height is above the current chain tip.
 	WalletRescanHeightTooHigh,
+	/// The configured [`Config::our_to_self_delay`] is below the least LDK accepts.
+	///
+	/// [`Config::our_to_self_delay`]: crate::config::Config::our_to_self_delay
+	InvalidToSelfDelay,
 }
 
 impl fmt::Display for BuildError {
@@ -288,6 +292,9 @@ impl fmt::Display for BuildError {
 			},
 			Self::WalletRescanHeightTooHigh => {
 				write!(f, "Wallet rescan height is above the current chain tip.")
+			},
+			Self::InvalidToSelfDelay => {
+				write!(f, "The configured to_self_delay is below the least LDK accepts.")
 			},
 		}
 	}
@@ -1582,6 +1589,15 @@ fn build_with_store_internal(
 	seed_bytes: [u8; 64], runtime: Arc<Runtime>, logger: Arc<Logger>, kv_store: Arc<DynStore>,
 ) -> Result<Node, BuildError> {
 	optionally_install_rustls_cryptoprovider();
+
+	if config.our_to_self_delay.is_some_and(|delay| delay < channelmanager::BREAKDOWN_TIMEOUT) {
+		log_error!(
+			logger,
+			"Configured our_to_self_delay is below LDK's minimum of {} blocks.",
+			channelmanager::BREAKDOWN_TIMEOUT
+		);
+		return Err(BuildError::InvalidToSelfDelay);
+	}
 
 	if config.disable_lightning_connections
 		&& config.listening_addresses.as_ref().is_some_and(|addresses| !addresses.is_empty())

@@ -278,6 +278,7 @@ impl Default for ForwardedPaymentTrackingMode {
 /// | `forwarded_payment_tracking_mode`      | Stats                               |
 /// | `inbound_splice_min_depth`             | None                                |
 /// | `outbound_splice_min_depth`            | None                                |
+/// | `our_to_self_delay`                    | None                                |
 ///
 /// See [`AnchorChannelsConfig`], [`RouteParametersConfig`], and
 /// [`ForwardedPaymentTrackingMode`] for more information regarding their respective default values.
@@ -393,6 +394,13 @@ pub struct Config {
 	///
 	/// [`Node::start`]: crate::Node::start
 	pub outbound_splice_min_depth: Option<u32>,
+	/// The number of blocks a channel peer must wait to claim its own funds after it force-closes,
+	/// which is how long this node has to punish a revoked commitment of the peer's. Applied to
+	/// channels this node opens or accepts. `None` keeps LDK's default of 144 blocks, the least
+	/// LDK accepts: building fails below it. A peer refuses a channel that asks it to wait longer
+	/// than it allows (an LDK peer, anything above 2016 blocks), and an LSPS2 offer or cached
+	/// lease is used only if its `max_client_to_self_delay` allows this delay.
+	pub our_to_self_delay: Option<u16>,
 }
 
 impl Default for Config {
@@ -419,6 +427,7 @@ impl Default for Config {
 			forwarded_payment_tracking_mode: ForwardedPaymentTrackingMode::default(),
 			inbound_splice_min_depth: None,
 			outbound_splice_min_depth: None,
+			our_to_self_delay: None,
 		}
 	}
 }
@@ -625,6 +634,9 @@ pub(crate) fn default_user_config(config: &Config) -> UserConfig {
 	}
 	if let Some(outbound_splice_min_depth) = config.outbound_splice_min_depth {
 		user_config.channel_config.outbound_splice_min_depth = outbound_splice_min_depth;
+	}
+	if let Some(our_to_self_delay) = config.our_to_self_delay {
+		user_config.channel_handshake_config.our_to_self_delay = our_to_self_delay;
 	}
 
 	let may_announce = may_announce_channel(config).is_ok();
@@ -1139,6 +1151,17 @@ mod tests {
 		assert_eq!(clamp_full_scan_stop_gap(MAX_FULL_SCAN_STOP_GAP), MAX_FULL_SCAN_STOP_GAP);
 		assert_eq!(clamp_full_scan_stop_gap(0), MIN_FULL_SCAN_STOP_GAP);
 		assert_eq!(clamp_full_scan_stop_gap(MAX_FULL_SCAN_STOP_GAP + 1), MAX_FULL_SCAN_STOP_GAP);
+	}
+
+	#[test]
+	fn our_to_self_delay_reaches_the_handshake_config() {
+		let default = default_user_config(&Config::default());
+		assert_eq!(
+			default.channel_handshake_config.our_to_self_delay,
+			lightning::ln::channelmanager::BREAKDOWN_TIMEOUT
+		);
+		let config = Config { our_to_self_delay: Some(2016), ..Config::default() };
+		assert_eq!(default_user_config(&config).channel_handshake_config.our_to_self_delay, 2016);
 	}
 
 	#[test]

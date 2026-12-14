@@ -134,6 +134,9 @@ pub enum Error {
 	LiquiditySourceUnavailable,
 	/// The given operation failed due to the LSP's required opening fee being too high.
 	LiquidityFeeTooHigh,
+	/// The given operation failed because the LSP's offer allows the client a shorter
+	/// `to_self_delay` than the node asks of its channel peers.
+	LiquidityToSelfDelayTooHigh,
 	/// The given blinded paths are invalid.
 	InvalidBlindedPaths,
 	/// Asynchronous payment services are disabled.
@@ -235,6 +238,9 @@ impl fmt::Display for Error {
 			},
 			Self::LiquidityFeeTooHigh => {
 				write!(f, "The given operation failed due to the LSP's required opening fee being too high.")
+			},
+			Self::LiquidityToSelfDelayTooHigh => {
+				write!(f, "The given operation failed because the LSP's offer allows a shorter to_self_delay than the node asks.")
 			},
 			Self::InvalidBlindedPaths => write!(f, "The given blinded paths are invalid."),
 			Self::AsyncPaymentServicesDisabled => {

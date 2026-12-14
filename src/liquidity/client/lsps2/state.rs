@@ -433,12 +433,13 @@ impl LSPS2LeaseState {
 	/// Selects and removes a fixed-amount lease in one operation.
 	pub(crate) fn fixed_amount(
 		&mut self, amount_msat: u64, max_fee_msat: Option<u64>, min_remaining_secs: u64,
-		available_lsps: &[PublicKey],
+		available_lsps: &[PublicKey], our_to_self_delay: u16,
 	) -> Option<(PaymentLease, u64)> {
 		let (id, fee_msat) = self
 			.leases
 			.iter()
 			.filter(|(id, _)| available_lsps.contains(&id.lsp_node_id))
+			.filter(|(_, lease)| allows_to_self_delay(&lease.params, our_to_self_delay))
 			.filter(|(_, lease)| lease.payment_size_msat == Some(amount_msat))
 			.filter(|(_, lease)| is_lease_valid_for(lease, min_remaining_secs))
 			.filter_map(|(id, lease)| {
@@ -475,12 +476,13 @@ impl LSPS2LeaseState {
 	/// Selects and removes a variable-amount lease in one operation.
 	pub(crate) fn variable_amount(
 		&mut self, amount_msat: Option<u64>, max_total_fee_msat: Option<u64>,
-		min_remaining_secs: u64, available_lsps: &[PublicKey],
+		min_remaining_secs: u64, available_lsps: &[PublicKey], our_to_self_delay: u16,
 	) -> Option<(PaymentLease, u64)> {
 		let (id, selection_fee) = self
 			.leases
 			.iter()
 			.filter(|(id, _)| available_lsps.contains(&id.lsp_node_id))
+			.filter(|(_, lease)| allows_to_self_delay(&lease.params, our_to_self_delay))
 			.filter(|(_, lease)| lease.payment_size_msat.is_none())
 			.filter(|(_, lease)| is_lease_valid_for(lease, min_remaining_secs))
 			.filter_map(|(id, lease)| {
@@ -526,6 +528,12 @@ pub(crate) fn opening_fees(
 	} else {
 		Some((params.proportional as u64, params.min_fee_msat))
 	}
+}
+
+/// Whether an offer lets the client ask the LSP for `our_to_self_delay` (bLIP-52,
+/// `max_client_to_self_delay`); the LSP refuses the channel it opens for a buy otherwise.
+pub(crate) fn allows_to_self_delay(params: &LSPS2OpeningFeeParams, our_to_self_delay: u16) -> bool {
+	u32::from(our_to_self_delay) <= params.max_client_to_self_delay
 }
 
 pub(crate) fn is_lease_usable(lease: &PaymentLease) -> bool {
@@ -624,7 +632,7 @@ mod tests {
 				proportional: 1,
 				valid_until: "2030-01-01T00:00:00Z".parse().unwrap(),
 				min_lifetime: 1,
-				max_client_to_self_delay: 1,
+				max_client_to_self_delay: 2016,
 				min_payment_size_msat: 1,
 				max_payment_size_msat: 2_000,
 				promise: String::new(),
@@ -636,13 +644,30 @@ mod tests {
 	}
 
 	#[test]
+	fn leases_that_forbid_our_to_self_delay_are_not_selected() {
+		let mut fixed =
+			lease(2, 42, 1, Some(1_000), now_secs() + MIN_CACHED_LEASE_REMAINING_SECS + 60);
+		fixed.params.max_client_to_self_delay = 143;
+		let mut variable = lease(2, 43, 1, None, now_secs() + MIN_CACHED_LEASE_REMAINING_SECS + 60);
+		variable.params.max_client_to_self_delay = 143;
+		let available_lsps = [fixed.id.lsp_node_id];
+		let mut state = LSPS2LeaseState::default();
+		state.insert(fixed);
+		state.insert(variable);
+		assert!(state.fixed_amount(1_000, None, 1, &available_lsps, 144).is_none());
+		assert!(state.variable_amount(None, None, 1, &available_lsps, 144).is_none());
+		assert!(state.fixed_amount(1_000, None, 1, &available_lsps, 143).is_some());
+		assert!(state.variable_amount(None, None, 1, &available_lsps, 143).is_some());
+	}
+
+	#[test]
 	fn leases_are_consumed_once() {
 		let lease = lease(2, 42, 1, Some(1_000), now_secs() + MIN_CACHED_LEASE_REMAINING_SECS + 60);
 		let available_lsps = [lease.id.lsp_node_id];
 		let mut state = LSPS2LeaseState::default();
 		state.insert(lease);
-		assert!(state.fixed_amount(1_000, None, 1, &available_lsps).is_some());
-		assert!(state.fixed_amount(1_000, None, 1, &available_lsps).is_none());
+		assert!(state.fixed_amount(1_000, None, 1, &available_lsps, 144).is_some());
+		assert!(state.fixed_amount(1_000, None, 1, &available_lsps, 144).is_none());
 	}
 
 	#[test]
@@ -681,11 +706,19 @@ mod tests {
 		]);
 
 		assert_eq!(
-			state.fixed_amount(1_000, None, invoice_lifetime_secs, &available_lsps).unwrap().0.id,
+			state
+				.fixed_amount(1_000, None, invoice_lifetime_secs, &available_lsps, 144)
+				.unwrap()
+				.0
+				.id,
 			fixed.id
 		);
 		assert_eq!(
-			state.variable_amount(None, None, invoice_lifetime_secs, &available_lsps).unwrap().0.id,
+			state
+				.variable_amount(None, None, invoice_lifetime_secs, &available_lsps, 144)
+				.unwrap()
+				.0
+				.id,
 			variable.id
 		);
 	}
@@ -696,9 +729,9 @@ mod tests {
 		let available_lsps = [lease.id.lsp_node_id];
 		let mut state = LSPS2LeaseState::from_leases(vec![lease]);
 
-		assert!(state.fixed_amount(1_000, None, 1, &available_lsps).is_some());
+		assert!(state.fixed_amount(1_000, None, 1, &available_lsps, 144).is_some());
 		assert!(
-			state.fixed_amount(1_000, None, 1, &available_lsps).is_none(),
+			state.fixed_amount(1_000, None, 1, &available_lsps, 144).is_none(),
 			"single-use lease was handed out twice"
 		);
 	}
@@ -722,11 +755,12 @@ mod tests {
 		let available_lsps = [fixed.id.lsp_node_id, variable.id.lsp_node_id];
 		let mut state = LSPS2LeaseState::from_leases(vec![fixed.clone(), variable.clone()]);
 
-		let (selected_fixed, _) = state.fixed_amount(1_000, None, 1, &available_lsps).unwrap();
+		let (selected_fixed, _) = state.fixed_amount(1_000, None, 1, &available_lsps, 144).unwrap();
 		assert_eq!(selected_fixed.id, fixed.id);
-		assert!(state.fixed_amount(1_000, None, 1, &available_lsps).is_none());
+		assert!(state.fixed_amount(1_000, None, 1, &available_lsps, 144).is_none());
 
-		let (selected_variable, _) = state.variable_amount(None, None, 1, &available_lsps).unwrap();
+		let (selected_variable, _) =
+			state.variable_amount(None, None, 1, &available_lsps, 144).unwrap();
 		assert_eq!(selected_variable.id, variable.id);
 	}
 
@@ -743,7 +777,7 @@ mod tests {
 		state.prune();
 		assert_eq!(state.leases.len(), 1, "only the expired lease must be pruned");
 		assert_eq!(
-			state.fixed_amount(2_000, None, 1, &available_lsps).map(|(lease, _)| lease),
+			state.fixed_amount(2_000, None, 1, &available_lsps, 144).map(|(lease, _)| lease),
 			Some(expiring)
 		);
 	}
@@ -757,7 +791,7 @@ mod tests {
 		let mut state = LSPS2LeaseState::from_leases(vec![lease]);
 
 		assert!(
-			state.fixed_amount(1_000, None, 1, &available_lsps).is_none(),
+			state.fixed_amount(1_000, None, 1, &available_lsps, 144).is_none(),
 			"lease with an unsupported CLTV delta remained usable"
 		);
 	}
@@ -781,9 +815,9 @@ mod tests {
 		let cheap = lease(3, 45, 50, Some(1_000), valid_until);
 		let mut state = LSPS2LeaseState::from_leases(vec![expensive.clone(), cheap.clone()]);
 		let available_lsps = [expensive.id.lsp_node_id, cheap.id.lsp_node_id];
-		let (selected, _) = state.fixed_amount(1_000, None, 1, &available_lsps).unwrap();
+		let (selected, _) = state.fixed_amount(1_000, None, 1, &available_lsps, 144).unwrap();
 		assert_eq!(selected.id, cheap.id);
-		let (remaining, _) = state.fixed_amount(1_000, None, 1, &available_lsps).unwrap();
+		let (remaining, _) = state.fixed_amount(1_000, None, 1, &available_lsps, 144).unwrap();
 		assert_eq!(remaining.id, expensive.id);
 	}
 
@@ -795,7 +829,7 @@ mod tests {
 		let mut state = LSPS2LeaseState::from_leases(vec![unavailable, available.clone()]);
 
 		let (selected, _) =
-			state.fixed_amount(1_000, None, 1, &[available.id.lsp_node_id]).unwrap();
+			state.fixed_amount(1_000, None, 1, &[available.id.lsp_node_id], 144).unwrap();
 		assert_eq!(selected.id, available.id, "lease selection ignored the set of available LSPs");
 	}
 
@@ -805,9 +839,9 @@ mod tests {
 		let variable = lease(2, 46, 50, None, valid_until);
 		let mut state = LSPS2LeaseState::from_leases(vec![variable.clone()]);
 		let available_lsps = [variable.id.lsp_node_id];
-		assert!(state.variable_amount(None, Some(49), 1, &available_lsps).is_none());
+		assert!(state.variable_amount(None, Some(49), 1, &available_lsps, 144).is_none());
 		assert_eq!(
-			state.variable_amount(None, Some(50), 1, &available_lsps).unwrap().0.id,
+			state.variable_amount(None, Some(50), 1, &available_lsps, 144).unwrap().0.id,
 			variable.id
 		);
 	}
@@ -822,9 +856,9 @@ mod tests {
 		compatible.params.max_payment_size_msat = 3_000;
 		let available_lsps = [incompatible.id.lsp_node_id, compatible.id.lsp_node_id];
 		let mut state = LSPS2LeaseState::from_leases(vec![incompatible, compatible.clone()]);
-		assert!(state.variable_amount(Some(2_000), Some(999), 1, &available_lsps).is_none());
+		assert!(state.variable_amount(Some(2_000), Some(999), 1, &available_lsps, 144).is_none());
 		let (selected, total_fee_msat) =
-			state.variable_amount(Some(2_000), None, 1, &available_lsps).unwrap();
+			state.variable_amount(Some(2_000), None, 1, &available_lsps, 144).unwrap();
 		assert_eq!(
 			selected.id, compatible.id,
 			"selected variable lease must accept the resolved payment amount"

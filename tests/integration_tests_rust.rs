@@ -806,6 +806,51 @@ async fn channel_details_pending_htlcs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn our_to_self_delay_below_ldks_minimum_is_refused() {
+	let mut config = random_config();
+	config.node_config.our_to_self_delay = Some(143);
+	let builder = Builder::from_config(config.node_config);
+	#[cfg(not(feature = "uniffi"))]
+	let mut builder = builder;
+	builder.set_chain_source_esplora("http://127.0.0.1:0".to_string(), None);
+	assert!(matches!(
+		builder.build_with_store(config.node_entropy.into(), InMemoryStore::new()),
+		Err(BuildError::InvalidToSelfDelay)
+	));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn our_to_self_delay_is_asked_of_the_peer() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let mut config_a = random_config();
+	config_a.node_config.our_to_self_delay = Some(2016);
+	let mut config_b = random_config();
+	config_b.node_config.our_to_self_delay = Some(1008);
+	let node_a = setup_node(&chain_source, config_a);
+	let node_b = setup_node(&chain_source, config_b);
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![
+			node_a.onchain_payment().new_address().unwrap(),
+			node_b.onchain_payment().new_address().unwrap(),
+		],
+		Amount::from_sat(1_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	open_channel(&node_a, &node_b, 500_000, false, &electrsd).await;
+
+	assert_eq!(node_a.list_channels()[0].force_close_spend_delay, Some(1008));
+	assert_eq!(node_b.list_channels()[0].force_close_spend_delay, Some(2016));
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn channel_full_cycle_force_close() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
