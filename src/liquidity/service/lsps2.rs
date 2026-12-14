@@ -37,7 +37,7 @@ use lightning_types::features::InitFeatures;
 use lightning_types::payment::PaymentHash;
 use tokio::sync::Notify;
 
-use crate::config::splice_min_depth_config_update;
+use crate::config::{splice_config_update, SpliceSettings};
 use crate::fee_estimator::{
 	max_funding_feerate, ConfirmationTarget, FeeEstimator, OnchainFeeEstimator,
 };
@@ -158,8 +158,15 @@ pub struct LSPS2ServiceConfig {
 	pub inbound_splice_min_depth: u32,
 	/// Minimum confirmations required before sending `splice_locked` for a splice the service
 	/// contributes inputs or outputs to on an LSPS2 client channel. Set to `0` for zero-conf
-	/// LSPS2 splice-ins while keeping non-client routing channels at their defaults.
+	/// LSPS2 splice-ins while keeping non-client routing channels at their defaults; an RBF of a
+	/// client's splice still locks at one confirmation at least.
 	pub outbound_splice_min_depth: u32,
+	/// Whether, on an LSPS2 client channel, a splice contribution of ours joins only a splice we
+	/// initiate, as LDK's `ChannelConfig::contribute_only_to_own_splices` describes. Set, a buy
+	/// waits for the client's pending splice to lock. Unset, a buy is made an RBF of that splice
+	/// where LDK allows one, which a client whose splice locks at zero confirmations refuses,
+	/// failing the buy's payment, and which locks at one confirmation at least.
+	pub contribute_only_to_own_splices: bool,
 	/// What to do with a buy from a client that has a channel with us, when the buy can't be
 	/// spliced into it: the client lacks `option_splice`, [`Self::client_trusts_lsp`] is set, or
 	/// no channel can carry the payment. A client with no channel, or only ones shutting down,
@@ -194,9 +201,9 @@ where
 		Arc::clone(&self.liquidity_manager)
 	}
 
-	/// Whether `channel` takes the configured LSPS2 splice minimum depths, i.e., whether it is one
-	/// of the service's client channels.
-	pub(crate) fn sets_splice_min_depths(&self, channel: &ChannelDetails) -> bool {
+	/// Whether `channel` takes the configured LSPS2 splice settings, i.e., whether it is one of the
+	/// service's client channels.
+	pub(crate) fn sets_splice_settings(&self, channel: &ChannelDetails) -> bool {
 		let Some(handler) = self.liquidity_manager.lsps2_service_handler() else { return false };
 		// `channel_needs_manual_broadcast` returns `Ok(_)` iff `user_channel_id` belongs to a
 		// persisted LSPS2 JIT channel for this counterparty.
@@ -209,21 +216,22 @@ where
 				.is_ok()
 	}
 
-	/// Applies the configured LSPS2 splice minimum depths strictly to existing LSPS2 client
-	/// channels, so other channels keep the depths `Config` or the zero-conf defaults give them.
-	pub(crate) fn apply_channel_splice_min_depths(&self) {
+	/// Applies the configured LSPS2 splice settings strictly to existing LSPS2 client channels, so
+	/// other channels keep the settings `Config` or the zero-conf defaults give them.
+	pub(crate) fn apply_channel_splice_settings(&self) {
 		let Some(lsps2_service) = self.lsps2_service.as_ref() else { return };
-		let inbound = lsps2_service.service_config.inbound_splice_min_depth;
-		let outbound = lsps2_service.service_config.outbound_splice_min_depth;
+		let settings = SpliceSettings {
+			inbound_splice_min_depth: Some(lsps2_service.service_config.inbound_splice_min_depth),
+			outbound_splice_min_depth: Some(lsps2_service.service_config.outbound_splice_min_depth),
+			contribute_only_to_own_splices: Some(
+				lsps2_service.service_config.contribute_only_to_own_splices,
+			),
+		};
 		for channel in self.channel_manager.list_channels() {
-			if !self.sets_splice_min_depths(&channel) {
+			if !self.sets_splice_settings(&channel) {
 				continue;
 			}
-			let Some(update) = splice_min_depth_config_update(
-				channel.config.as_ref(),
-				Some(inbound),
-				Some(outbound),
-			) else {
+			let Some(update) = splice_config_update(channel.config.as_ref(), &settings) else {
 				continue;
 			};
 			if let Err(e) = self.channel_manager.update_partial_channel_config(
@@ -233,7 +241,7 @@ where
 			) {
 				log_error!(
 					self.logger,
-					"Failed to apply LSPS2 splice min depths to channel {}: {:?}",
+					"Failed to apply LSPS2 splice settings to channel {}: {:?}",
 					channel.channel_id,
 					e,
 				);
@@ -1337,6 +1345,8 @@ where
 		config.channel_config.forwarding_fee_proportional_millionths = 0;
 		config.channel_config.inbound_splice_min_depth = service_config.inbound_splice_min_depth;
 		config.channel_config.outbound_splice_min_depth = service_config.outbound_splice_min_depth;
+		config.channel_config.contribute_only_to_own_splices =
+			service_config.contribute_only_to_own_splices;
 
 		// Ensure the client's `to_self_delay` doesn't exceed the limit agreed upon in the
 		// selected opening fee parameters. Events persisted before the limit was carried

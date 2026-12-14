@@ -278,6 +278,7 @@ impl Default for ForwardedPaymentTrackingMode {
 /// | `forwarded_payment_tracking_mode`      | Stats                               |
 /// | `inbound_splice_min_depth`             | None                                |
 /// | `outbound_splice_min_depth`            | None                                |
+/// | `contribute_only_to_own_splices`       | None                                |
 /// | `our_to_self_delay`                    | None                                |
 ///
 /// See [`AnchorChannelsConfig`], [`RouteParametersConfig`], and
@@ -394,6 +395,13 @@ pub struct Config {
 	///
 	/// [`Node::start`]: crate::Node::start
 	pub outbound_splice_min_depth: Option<u32>,
+	/// Whether a splice contribution of ours joins only a splice we initiate, as LDK's
+	/// `ChannelConfig::contribute_only_to_own_splices` describes. When set, applied to new
+	/// channels and to existing channels at [`Node::start`]; `None` keeps LDK's default, off, for
+	/// new channels.
+	///
+	/// [`Node::start`]: crate::Node::start
+	pub contribute_only_to_own_splices: Option<bool>,
 	/// The number of blocks a channel peer must wait to claim its own funds after it force-closes,
 	/// which is how long this node has to punish a revoked commitment of the peer's. Applied to
 	/// channels this node opens or accepts. `None` keeps LDK's default of 144 blocks, the least
@@ -427,6 +435,7 @@ impl Default for Config {
 			forwarded_payment_tracking_mode: ForwardedPaymentTrackingMode::default(),
 			inbound_splice_min_depth: None,
 			outbound_splice_min_depth: None,
+			contribute_only_to_own_splices: None,
 			our_to_self_delay: None,
 		}
 	}
@@ -634,6 +643,9 @@ pub(crate) fn default_user_config(config: &Config) -> UserConfig {
 	}
 	if let Some(outbound_splice_min_depth) = config.outbound_splice_min_depth {
 		user_config.channel_config.outbound_splice_min_depth = outbound_splice_min_depth;
+	}
+	if let Some(contribute_only_to_own_splices) = config.contribute_only_to_own_splices {
+		user_config.channel_config.contribute_only_to_own_splices = contribute_only_to_own_splices;
 	}
 	if let Some(our_to_self_delay) = config.our_to_self_delay {
 		user_config.channel_handshake_config.our_to_self_delay = our_to_self_delay;
@@ -854,8 +866,8 @@ pub struct ChannelConfig {
 	/// Minimum confirmations required before sending `splice_locked` for a splice to which this
 	/// node does not contribute inputs or outputs.
 	///
-	/// Setting this to `0` allows zero-confirmation locking of counterparty-funded splices and
-	/// disables RBF on this channel.
+	/// Setting this to `0` allows zero-confirmation locking of counterparty-funded splices, which
+	/// then cannot be fee-bumped.
 	///
 	/// On a zero-conf channel, it is replaced once the channel is pending and at each
 	/// [`Node::start`]: by the LSPS2 service's depth on its client channels, else by
@@ -868,8 +880,8 @@ pub struct ChannelConfig {
 	/// Minimum confirmations required before sending `splice_locked` for a splice to which this
 	/// node contributes inputs or outputs.
 	///
-	/// Setting this to `0` allows zero-confirmation locking of locally funded splices and
-	/// disables RBF on this channel.
+	/// Setting this to `0` allows zero-confirmation locking of locally funded splices, which then
+	/// cannot be fee-bumped.
 	///
 	/// On a zero-conf channel, it is replaced once the channel is pending and at each
 	/// [`Node::start`]: by the LSPS2 service's depth on its client channels, else by
@@ -912,6 +924,8 @@ impl From<ChannelConfig> for ChannelConfigUpdate {
 			accept_underpaying_htlcs: Some(value.accept_underpaying_htlcs),
 			inbound_splice_min_depth: Some(value.inbound_splice_min_depth),
 			outbound_splice_min_depth: Some(value.outbound_splice_min_depth),
+			// `Some` would overwrite the value `Config` or the LSPS2 service gave the channel.
+			contribute_only_to_own_splices: None,
 		}
 	}
 }
@@ -923,7 +937,7 @@ impl From<ChannelConfig> for ChannelConfigUpdate {
 /// `inbound_splice_min_depth` confirmations of one the counterparty contributes to, before sending
 /// `splice_locked`. Both default to six, independent of the channel's own minimum depth. On a
 /// zero-conf channel, we lower the former to zero, and the latter too if we trust the counterparty
-/// for zero-conf channels. Splices on zero-conf channels cannot be fee-bumped either way.
+/// for zero-conf channels. LDK refuses to fee-bump a splice whose depth is zero.
 ///
 /// Returns `None` for a channel requiring confirmations. A depth set in `config` is left out, as
 /// [`default_user_config`] and `Node::start` apply it.
@@ -951,24 +965,47 @@ pub(crate) fn zero_conf_splice_min_depth_update(
 	})
 }
 
-/// Builds a partial [`ChannelConfigUpdate`] containing only configured splice minimum depths that
-/// differ from `current`.
-pub(crate) fn splice_min_depth_config_update(
-	current: Option<&LdkChannelConfig>, inbound_splice_min_depth: Option<u32>,
-	outbound_splice_min_depth: Option<u32>,
+/// Builds a partial [`ChannelConfigUpdate`] containing only the `settings` that differ from
+/// `current`.
+pub(crate) fn splice_config_update(
+	current: Option<&LdkChannelConfig>, settings: &SpliceSettings,
 ) -> Option<ChannelConfigUpdate> {
-	let inbound = inbound_splice_min_depth
+	let inbound = settings
+		.inbound_splice_min_depth
 		.filter(|&depth| current.map_or(true, |c| c.inbound_splice_min_depth != depth));
-	let outbound = outbound_splice_min_depth
+	let outbound = settings
+		.outbound_splice_min_depth
 		.filter(|&depth| current.map_or(true, |c| c.outbound_splice_min_depth != depth));
-	if inbound.is_none() && outbound.is_none() {
+	let contribute_only = settings
+		.contribute_only_to_own_splices
+		.filter(|&only| current.map_or(true, |c| c.contribute_only_to_own_splices != only));
+	if inbound.is_none() && outbound.is_none() && contribute_only.is_none() {
 		return None;
 	}
 	Some(ChannelConfigUpdate {
 		inbound_splice_min_depth: inbound,
 		outbound_splice_min_depth: outbound,
+		contribute_only_to_own_splices: contribute_only,
 		..Default::default()
 	})
+}
+
+/// The splice settings a node applies to channels, each left alone where `None`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SpliceSettings {
+	pub(crate) inbound_splice_min_depth: Option<u32>,
+	pub(crate) outbound_splice_min_depth: Option<u32>,
+	pub(crate) contribute_only_to_own_splices: Option<bool>,
+}
+
+impl From<&Config> for SpliceSettings {
+	fn from(config: &Config) -> Self {
+		Self {
+			inbound_splice_min_depth: config.inbound_splice_min_depth,
+			outbound_splice_min_depth: config.outbound_splice_min_depth,
+			contribute_only_to_own_splices: config.contribute_only_to_own_splices,
+		}
+	}
 }
 
 impl From<ChannelConfig> for LdkChannelConfig {
@@ -1048,10 +1085,10 @@ mod tests {
 	use std::str::FromStr;
 
 	use super::{
-		clamp_full_scan_stop_gap, default_user_config, may_announce_channel,
-		splice_min_depth_config_update, zero_conf_splice_min_depth_update, AnnounceError,
-		ChannelConfig, ChannelConfigUpdate, Config, EsploraSyncConfig, LdkChannelConfig, NodeAlias,
-		SocketAddress, DEFAULT_FULL_SCAN_STOP_GAP, MAX_FULL_SCAN_STOP_GAP, MIN_FULL_SCAN_STOP_GAP,
+		clamp_full_scan_stop_gap, default_user_config, may_announce_channel, splice_config_update,
+		zero_conf_splice_min_depth_update, AnnounceError, ChannelConfig, ChannelConfigUpdate,
+		Config, EsploraSyncConfig, LdkChannelConfig, NodeAlias, SocketAddress, SpliceSettings,
+		DEFAULT_FULL_SCAN_STOP_GAP, MAX_FULL_SCAN_STOP_GAP, MIN_FULL_SCAN_STOP_GAP,
 	};
 
 	#[test]
@@ -1196,11 +1233,16 @@ mod tests {
 			outbound_splice_min_depth: 6,
 			..LdkChannelConfig::default()
 		};
-		assert!(splice_min_depth_config_update(Some(&existing), None, None).is_none());
-		assert!(splice_min_depth_config_update(Some(&existing), Some(6), Some(6)).is_none());
+		let depths = |inbound, outbound| SpliceSettings {
+			inbound_splice_min_depth: inbound,
+			outbound_splice_min_depth: outbound,
+			contribute_only_to_own_splices: None,
+		};
+		assert!(splice_config_update(Some(&existing), &depths(None, None)).is_none());
+		assert!(splice_config_update(Some(&existing), &depths(Some(6), Some(6))).is_none());
 
 		let partial =
-			splice_min_depth_config_update(Some(&existing), Some(6), Some(0)).expect("differs");
+			splice_config_update(Some(&existing), &depths(Some(6), Some(0))).expect("differs");
 		assert_eq!(partial.inbound_splice_min_depth, None);
 		assert_eq!(partial.outbound_splice_min_depth, Some(0));
 		assert_eq!(partial.accept_underpaying_htlcs, None);
@@ -1210,6 +1252,36 @@ mod tests {
 		assert!(applied.accept_underpaying_htlcs);
 		assert_eq!(applied.inbound_splice_min_depth, 6);
 		assert_eq!(applied.outbound_splice_min_depth, 0);
+	}
+
+	#[test]
+	fn contribute_only_to_own_splices_is_applied_where_set_and_differing() {
+		assert!(
+			!default_user_config(&Config::default()).channel_config.contribute_only_to_own_splices
+		);
+		let on = Config { contribute_only_to_own_splices: Some(true), ..Config::default() };
+		assert!(default_user_config(&on).channel_config.contribute_only_to_own_splices);
+
+		let existing = LdkChannelConfig::default();
+		let update =
+			splice_config_update(Some(&existing), &SpliceSettings::from(&on)).expect("differs");
+		assert_eq!(update.contribute_only_to_own_splices, Some(true));
+		assert_eq!(update.inbound_splice_min_depth, None);
+		assert_eq!(update.outbound_splice_min_depth, None);
+
+		let already_on = LdkChannelConfig {
+			contribute_only_to_own_splices: true,
+			..LdkChannelConfig::default()
+		};
+		assert!(splice_config_update(Some(&already_on), &SpliceSettings::from(&on)).is_none());
+		let off = Config { contribute_only_to_own_splices: Some(false), ..Config::default() };
+		assert_eq!(
+			splice_config_update(Some(&already_on), &SpliceSettings::from(&off))
+				.map(|u| u.contribute_only_to_own_splices),
+			Some(Some(false))
+		);
+		assert!(splice_config_update(Some(&already_on), &SpliceSettings::from(&Config::default()))
+			.is_none());
 	}
 
 	#[test]

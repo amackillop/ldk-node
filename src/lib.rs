@@ -129,8 +129,8 @@ use bitcoin::{Address, Amount, BlockHash, Network};
 pub use builder::{BuildError, Builder};
 use chain::ChainSource;
 use config::{
-	default_user_config, may_announce_channel, splice_min_depth_config_update,
-	zero_conf_splice_min_depth_update, AsyncPaymentsRole, ChannelConfig, Config,
+	default_user_config, may_announce_channel, splice_config_update,
+	zero_conf_splice_min_depth_update, AsyncPaymentsRole, ChannelConfig, Config, SpliceSettings,
 	LNURL_AUTH_TIMEOUT_SECS, NODE_ANN_BCAST_INTERVAL, PEER_RECONNECTION_INTERVAL,
 	RGS_SYNC_INTERVAL,
 };
@@ -433,17 +433,13 @@ impl Node {
 			has_untracked_funding || referenced.contains(outpoint)
 		}))?;
 
-		// Apply configured splice minimum depths to existing channels before peers connect, and
-		// before the LSPS2 service's, which win on its client channels.
-		if self.config.inbound_splice_min_depth.is_some()
-			|| self.config.outbound_splice_min_depth.is_some()
-		{
+		// Apply configured splice settings to existing channels before peers connect, and before
+		// the LSPS2 service's, which win on its client channels.
+		let splice_settings = SpliceSettings::from(&*self.config);
+		if splice_settings != SpliceSettings::default() {
 			for channel in &channels {
-				let Some(update) = splice_min_depth_config_update(
-					channel.config.as_ref(),
-					self.config.inbound_splice_min_depth,
-					self.config.outbound_splice_min_depth,
-				) else {
+				let Some(update) = splice_config_update(channel.config.as_ref(), &splice_settings)
+				else {
 					continue;
 				};
 				if let Err(e) = self.channel_manager.update_partial_channel_config(
@@ -453,14 +449,14 @@ impl Node {
 				) {
 					log_error!(
 						self.logger,
-						"Failed to apply configured splice min depths to channel {}: {:?}",
+						"Failed to apply configured splice settings to channel {}: {:?}",
 						channel.channel_id,
 						e,
 					);
 				}
 			}
 		}
-		self.liquidity_source.lsps2_service().apply_channel_splice_min_depths();
+		self.liquidity_source.lsps2_service().apply_channel_splice_settings();
 		self.runtime.block_on(self.liquidity_source.lsps2_service().reconcile_on_startup())?;
 
 		// Synchronize Lightning chain state before peers or event processing can act on stale
@@ -2607,7 +2603,7 @@ impl Node {
 				})?;
 
 			let Some(min_rbf_feerate) = funding_template.min_rbf_feerate() else {
-				log_error!(self.logger, "Failed to RBF channel: no pending splice to replace");
+				log_error!(self.logger, "Failed to RBF channel: no pending splice it may replace");
 				return Err(Error::ChannelSplicingFailed);
 			};
 
@@ -3327,7 +3323,7 @@ pub(crate) fn apply_zero_conf_splice_min_depths(
 	channel_manager: &ChannelManager, channel: &LdkChannelDetails, trusts_peer_0conf: bool,
 	config: &Config, liquidity_source: &LiquiditySource<Arc<Logger>>,
 ) -> Result<(), lightning::util::errors::APIError> {
-	if liquidity_source.lsps2_service().sets_splice_min_depths(channel) {
+	if liquidity_source.lsps2_service().sets_splice_settings(channel) {
 		return Ok(());
 	}
 	let Some(update) = zero_conf_splice_min_depth_update(

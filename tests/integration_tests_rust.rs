@@ -7265,8 +7265,7 @@ async fn async_payment() {
 			.filter(|n| {
 				node.network_graph().node(n).map_or(false, |info| info.announcement_info.is_some())
 			})
-			.count()
-			>= 2
+			.count() >= 2
 	};
 
 	// Wait for everyone to see all channels and node announcements.
@@ -7757,6 +7756,7 @@ async fn do_lsps2_client_service_integration(client_trusts_lsp: bool) {
 		disable_client_reserve: false,
 		inbound_splice_min_depth: 6,
 		outbound_splice_min_depth: 0,
+		contribute_only_to_own_splices: false,
 		splice_fallback: LSPS2SpliceFallback::OpenChannel,
 	};
 
@@ -8144,6 +8144,7 @@ async fn bolt12_lsps2_client_service_integration() {
 		disable_client_reserve: false,
 		inbound_splice_min_depth: 6,
 		outbound_splice_min_depth: 0,
+		contribute_only_to_own_splices: false,
 		splice_fallback: LSPS2SpliceFallback::OpenChannel,
 	};
 
@@ -8627,6 +8628,7 @@ async fn do_lsps2_service_enforces_max_client_to_self_delay(
 		disable_client_reserve: false,
 		inbound_splice_min_depth: 6,
 		outbound_splice_min_depth: 0,
+		contribute_only_to_own_splices: false,
 		splice_fallback: LSPS2SpliceFallback::OpenChannel,
 	};
 
@@ -8724,6 +8726,7 @@ async fn lsps2_client_trusts_lsp() {
 		disable_client_reserve: false,
 		inbound_splice_min_depth: 6,
 		outbound_splice_min_depth: 0,
+		contribute_only_to_own_splices: false,
 		splice_fallback: LSPS2SpliceFallback::OpenChannel,
 	};
 
@@ -8902,6 +8905,7 @@ async fn lsps2_lsp_trusts_client_but_client_does_not_claim() {
 		disable_client_reserve: false,
 		inbound_splice_min_depth: 6,
 		outbound_splice_min_depth: 0,
+		contribute_only_to_own_splices: false,
 		splice_fallback: LSPS2SpliceFallback::OpenChannel,
 	};
 
@@ -9102,6 +9106,7 @@ async fn setup_lsps2_nodes_with_client_config<S: PaginatedKVStore + Send + Sync 
 		disable_client_reserve: spliceable,
 		inbound_splice_min_depth: 6,
 		outbound_splice_min_depth: 0,
+		contribute_only_to_own_splices: false,
 		splice_fallback,
 	};
 
@@ -10206,6 +10211,7 @@ fn build_lsps2_service_node<S: PaginatedKVStore + Send + Sync + 'static>(
 		disable_client_reserve: spliceable,
 		inbound_splice_min_depth: 6,
 		outbound_splice_min_depth: 0,
+		contribute_only_to_own_splices: true,
 		splice_fallback,
 	};
 
@@ -10962,6 +10968,7 @@ async fn lsps2_service_cancels_unnegotiated_splice_on_peer_disconnect_mid_negoti
 		disable_client_reserve: true,
 		inbound_splice_min_depth: 6,
 		outbound_splice_min_depth: 0,
+		contribute_only_to_own_splices: false,
 		splice_fallback: LSPS2SpliceFallback::OpenChannel,
 	};
 	let mut cfg = service_config.clone();
@@ -11529,6 +11536,7 @@ async fn lsps2_service_refuses_to_splice_channel_requiring_outbound_confirmation
 		disable_client_reserve: true,
 		inbound_splice_min_depth: 6,
 		outbound_splice_min_depth: 6,
+		contribute_only_to_own_splices: false,
 		splice_fallback: LSPS2SpliceFallback::FailPayment,
 	};
 	let mut service_config = random_config();
@@ -12479,6 +12487,7 @@ async fn do_lsps2_multi_lsp_picks_cheapest(
 		disable_client_reserve: false,
 		inbound_splice_min_depth: 6,
 		outbound_splice_min_depth: 0,
+		contribute_only_to_own_splices: false,
 		splice_fallback: LSPS2SpliceFallback::OpenChannel,
 	};
 	let cheap_node_config = random_config();
@@ -12505,6 +12514,7 @@ async fn do_lsps2_multi_lsp_picks_cheapest(
 		disable_client_reserve: false,
 		inbound_splice_min_depth: 6,
 		outbound_splice_min_depth: 0,
+		contribute_only_to_own_splices: false,
 		splice_fallback: LSPS2SpliceFallback::OpenChannel,
 	};
 	let expensive_node_config = random_config();
@@ -12792,6 +12802,7 @@ async fn lsps2_service_funding_fee_does_not_spend_anchor_reserve() {
 		disable_client_reserve: false,
 		inbound_splice_min_depth: 6,
 		outbound_splice_min_depth: 0,
+		contribute_only_to_own_splices: false,
 		splice_fallback: LSPS2SpliceFallback::OpenChannel,
 	};
 
@@ -12918,6 +12929,7 @@ async fn lsps2_splice_min_depth_policy() {
 		disable_client_reserve: false,
 		inbound_splice_min_depth,
 		outbound_splice_min_depth,
+		contribute_only_to_own_splices: false,
 		splice_fallback: LSPS2SpliceFallback::OpenChannel,
 	};
 
