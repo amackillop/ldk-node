@@ -124,7 +124,7 @@ pub(crate) const CHANNEL_TX_FACTS_MAX_RECORDS: usize = 100_000;
 // count that walk maintains can get.
 pub(crate) const CHANNEL_TX_FACTS_PRUNE_PAGES_PER_TIP: usize = 4;
 
-// The default {Esplora,Electrum} client timeout we're using.
+// The default Esplora client timeout we're using.
 const DEFAULT_PER_REQUEST_TIMEOUT_SECS: u8 = 10;
 
 /// The default log level.
@@ -709,7 +709,7 @@ pub struct SyncTimeoutsConfig {
 	pub fee_rate_cache_update_timeout_secs: u64,
 	/// The timeout after which we abort broadcasting a transaction.
 	pub tx_broadcast_timeout_secs: u64,
-	/// The per-request timeout after which we abort a single Electrum or Esplora API request.
+	/// The per-request timeout after which we abort a single Esplora API request.
 	pub per_request_timeout_secs: u8,
 }
 
@@ -776,57 +776,6 @@ impl Default for EsploraSyncConfig {
 	}
 }
 
-/// Configuration for syncing with an Electrum backend.
-///
-/// Background syncing is enabled by default, using the default values specified in
-/// [`BackgroundSyncConfig`].
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
-pub struct ElectrumSyncConfig {
-	/// Background sync configuration.
-	///
-	/// If set to `None`, background syncing will be disabled. Users will need to manually
-	/// sync via [`Node::sync_wallets`] for the wallets and fee rate updates.
-	///
-	/// [`Node::sync_wallets`]: crate::Node::sync_wallets
-	pub background_sync_config: Option<BackgroundSyncConfig>,
-	/// Sync timeouts configuration.
-	pub timeouts_config: SyncTimeoutsConfig,
-	/// The stop gap used for BDK full scans of the on-chain wallet.
-	///
-	/// A full scan for each keychain stops after this many consecutive script pubkeys
-	/// with no associated transactions. This value is only used for BDK `full_scan`
-	/// calls, which ldk-node performs on the first on-chain wallet sync or when
-	/// [`Self::force_wallet_full_scan`] is set. Incremental BDK `sync` calls do not use it.
-	///
-	/// **Default:** 20 ([`DEFAULT_FULL_SCAN_STOP_GAP`])
-	///
-	/// **Allowed values:** 1 ([`MIN_FULL_SCAN_STOP_GAP`]) to 1000
-	/// ([`MAX_FULL_SCAN_STOP_GAP`]), inclusive. Values outside this range will be clamped to the
-	/// nearest bound and a warning will be logged when the full scan runs.
-	///
-	/// **Note:** Large values can cause many Electrum requests, hit server rate limits,
-	/// take a long time to complete, or cause syncs to fail with
-	/// [`SyncTimeoutsConfig::onchain_wallet_sync_timeout_secs`].
-	pub full_scan_stop_gap: u32,
-	/// Whether to force BDK full scans until one succeeds.
-	///
-	/// This can be useful when restoring a wallet from seed on a node that has already synced
-	/// before, but may be missing funds sent to previously-unknown addresses.
-	pub force_wallet_full_scan: bool,
-}
-
-impl Default for ElectrumSyncConfig {
-	fn default() -> Self {
-		Self {
-			background_sync_config: Some(BackgroundSyncConfig::default()),
-			timeouts_config: SyncTimeoutsConfig::default(),
-			full_scan_stop_gap: DEFAULT_FULL_SCAN_STOP_GAP,
-			force_wallet_full_scan: false,
-		}
-	}
-}
-
 pub(crate) fn clamp_full_scan_stop_gap(full_scan_stop_gap: u32) -> u32 {
 	full_scan_stop_gap.clamp(MIN_FULL_SCAN_STOP_GAP, MAX_FULL_SCAN_STOP_GAP)
 }
@@ -857,7 +806,7 @@ pub struct BitcoindRestClientConfig {
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct TorConfig {
 	/// Tor daemon SOCKS proxy address. Only connections to OnionV3 peers will be made
-	/// via this proxy; other connections (IPv4 peers, Electrum server) will not be
+	/// via this proxy; other connections (IPv4 peers, chain data sources) will not be
 	/// routed over Tor.
 	pub proxy_address: SocketAddress,
 }
@@ -908,7 +857,13 @@ pub struct ChannelConfig {
 	/// Setting this to `0` allows zero-confirmation locking of counterparty-funded splices and
 	/// disables RBF on this channel.
 	///
+	/// On a zero-conf channel, it is replaced once the channel is pending and at each
+	/// [`Node::start`]: by the LSPS2 service's depth on its client channels, else by
+	/// [`Config::inbound_splice_min_depth`] if set, else by the zero-conf depth.
+	///
 	/// Please refer to [`LdkChannelConfig`] for further details.
+	///
+	/// [`Node::start`]: crate::Node::start
 	pub inbound_splice_min_depth: u32,
 	/// Minimum confirmations required before sending `splice_locked` for a splice to which this
 	/// node contributes inputs or outputs.
@@ -916,7 +871,13 @@ pub struct ChannelConfig {
 	/// Setting this to `0` allows zero-confirmation locking of locally funded splices and
 	/// disables RBF on this channel.
 	///
+	/// On a zero-conf channel, it is replaced once the channel is pending and at each
+	/// [`Node::start`]: by the LSPS2 service's depth on its client channels, else by
+	/// [`Config::outbound_splice_min_depth`] if set, else by the zero-conf depth.
+	///
 	/// Please refer to [`LdkChannelConfig`] for further details.
+	///
+	/// [`Node::start`]: crate::Node::start
 	pub outbound_splice_min_depth: u32,
 }
 
@@ -953,6 +914,41 @@ impl From<ChannelConfig> for ChannelConfigUpdate {
 			outbound_splice_min_depth: Some(value.outbound_splice_min_depth),
 		}
 	}
+}
+
+/// The splice minimum depths that keep splices on a zero-conf channel zero-conf where it is safe to
+/// do so, for a channel requiring `confirmations_required` confirmations.
+///
+/// LDK waits for `outbound_splice_min_depth` confirmations of a splice we contribute to, and for
+/// `inbound_splice_min_depth` confirmations of one the counterparty contributes to, before sending
+/// `splice_locked`. Both default to six, independent of the channel's own minimum depth. On a
+/// zero-conf channel, we lower the former to zero, and the latter too if we trust the counterparty
+/// for zero-conf channels. Splices on zero-conf channels cannot be fee-bumped either way.
+///
+/// Returns `None` for a channel requiring confirmations. A depth set in `config` is left out, as
+/// [`default_user_config`] and `Node::start` apply it.
+pub(crate) fn zero_conf_splice_min_depth_update(
+	confirmations_required: Option<u32>, trusts_peer_0conf: bool, config: &Config,
+) -> Option<ChannelConfigUpdate> {
+	if confirmations_required != Some(0) {
+		return None;
+	}
+	let inbound = config.inbound_splice_min_depth.is_none().then(|| {
+		if trusts_peer_0conf {
+			0
+		} else {
+			LdkChannelConfig::default().inbound_splice_min_depth
+		}
+	});
+	let outbound = config.outbound_splice_min_depth.is_none().then_some(0);
+	if inbound.is_none() && outbound.is_none() {
+		return None;
+	}
+	Some(ChannelConfigUpdate {
+		inbound_splice_min_depth: inbound,
+		outbound_splice_min_depth: outbound,
+		..Default::default()
+	})
 }
 
 /// Builds a partial [`ChannelConfigUpdate`] containing only configured splice minimum depths that
@@ -1053,9 +1049,9 @@ mod tests {
 
 	use super::{
 		clamp_full_scan_stop_gap, default_user_config, may_announce_channel,
-		splice_min_depth_config_update, AnnounceError, ChannelConfig, ChannelConfigUpdate, Config,
-		ElectrumSyncConfig, EsploraSyncConfig, LdkChannelConfig, NodeAlias, SocketAddress,
-		DEFAULT_FULL_SCAN_STOP_GAP, MAX_FULL_SCAN_STOP_GAP, MIN_FULL_SCAN_STOP_GAP,
+		splice_min_depth_config_update, zero_conf_splice_min_depth_update, AnnounceError,
+		ChannelConfig, ChannelConfigUpdate, Config, EsploraSyncConfig, LdkChannelConfig, NodeAlias,
+		SocketAddress, DEFAULT_FULL_SCAN_STOP_GAP, MAX_FULL_SCAN_STOP_GAP, MIN_FULL_SCAN_STOP_GAP,
 	};
 
 	#[test]
@@ -1138,7 +1134,6 @@ mod tests {
 	#[test]
 	fn full_scan_stop_gap_defaults() {
 		assert_eq!(EsploraSyncConfig::default().full_scan_stop_gap, DEFAULT_FULL_SCAN_STOP_GAP);
-		assert_eq!(ElectrumSyncConfig::default().full_scan_stop_gap, DEFAULT_FULL_SCAN_STOP_GAP);
 	}
 
 	#[test]
@@ -1215,5 +1210,42 @@ mod tests {
 		assert!(applied.accept_underpaying_htlcs);
 		assert_eq!(applied.inbound_splice_min_depth, 6);
 		assert_eq!(applied.outbound_splice_min_depth, 0);
+	}
+
+	#[test]
+	fn zero_conf_splice_min_depths_leave_configured_ones() {
+		let depths = |update: Option<ChannelConfigUpdate>| {
+			update.map(|u| (u.inbound_splice_min_depth, u.outbound_splice_min_depth))
+		};
+		let unset = Config::default();
+		let ldk_default = LdkChannelConfig::default().inbound_splice_min_depth;
+
+		assert_eq!(depths(zero_conf_splice_min_depth_update(Some(1), true, &unset)), None);
+		assert_eq!(depths(zero_conf_splice_min_depth_update(None, true, &unset)), None);
+		assert_eq!(
+			depths(zero_conf_splice_min_depth_update(Some(0), true, &unset)),
+			Some((Some(0), Some(0)))
+		);
+		assert_eq!(
+			depths(zero_conf_splice_min_depth_update(Some(0), false, &unset)),
+			Some((Some(ldk_default), Some(0)))
+		);
+
+		let outbound_set = Config { outbound_splice_min_depth: Some(1), ..Config::default() };
+		assert_eq!(
+			depths(zero_conf_splice_min_depth_update(Some(0), true, &outbound_set)),
+			Some((Some(0), None))
+		);
+		let inbound_set = Config { inbound_splice_min_depth: Some(1), ..Config::default() };
+		assert_eq!(
+			depths(zero_conf_splice_min_depth_update(Some(0), true, &inbound_set)),
+			Some((None, Some(0)))
+		);
+		let both_set = Config {
+			inbound_splice_min_depth: Some(0),
+			outbound_splice_min_depth: Some(1),
+			..Config::default()
+		};
+		assert_eq!(depths(zero_conf_splice_min_depth_update(Some(0), true, &both_set)), None);
 	}
 }

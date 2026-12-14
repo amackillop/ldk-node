@@ -37,14 +37,14 @@ jobs:
       - name: Check sparse feature sets
         run: |
           cargo check --no-default-features --features uniffi,chain-bitcoind,storage-postgres --verbose --color always
-          cargo test --lib --no-run --no-default-features --features chain-electrum,storage-postgres --verbose --color always
-          cargo check --test integration_tests_postgres --no-default-features --features chain-electrum,storage-postgres --verbose --color always
+          cargo test --lib --no-run --no-default-features --features chain-esplora,storage-postgres --verbose --color always
+          cargo check --test integration_tests_postgres --no-default-features --features chain-esplora,storage-postgres --verbose --color always
       - name: Enable caching for bitcoind
         id: cache-bitcoind
         uses: actions/cache@v4
         with:
           path: bin/bitcoind-${{ runner.os }}-${{ runner.arch }}
-          key: bitcoind-31.1-${{ runner.os }}-${{ runner.arch }}
+          key: bitcoind-32.1-${{ runner.os }}-${{ runner.arch }}
       - name: Enable caching for electrs
         id: cache-electrs
         uses: actions/cache@v4

@@ -405,6 +405,8 @@ struct NamespaceWriteFailingStore {
 	key: Option<&'static str>,
 	failing: Arc<AtomicBool>,
 	remaining_failures: Arc<AtomicUsize>,
+	/// The number of writes the store targets that were attempted, failing or not.
+	write_attempts: Arc<AtomicUsize>,
 }
 
 impl NamespaceWriteFailingStore {
@@ -415,6 +417,7 @@ impl NamespaceWriteFailingStore {
 			key: None,
 			failing: Arc::new(AtomicBool::new(false)),
 			remaining_failures: Arc::new(AtomicUsize::new(0)),
+			write_attempts: Arc::new(AtomicUsize::new(0)),
 		}
 	}
 
@@ -448,6 +451,9 @@ impl KVStore for NamespaceWriteFailingStore {
 		// failing write is never asked for.
 		let targeted =
 			primary_namespace == self.primary_namespace && self.key.map_or(true, |k| k == key);
+		if targeted {
+			self.write_attempts.fetch_add(1, Ordering::AcqRel);
+		}
 		let fail = targeted
 			&& (self.failing.load(Ordering::Acquire)
 				|| self
@@ -2022,19 +2028,7 @@ async fn startup_syncs_lightning_wallet_esplora() {
 	.await;
 }
 
-#[cfg(feature = "chain-electrum")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn startup_syncs_lightning_wallet_electrum() {
-	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
-	do_test_startup_syncs_lightning_wallet(
-		TestChainSource::Electrum(&electrsd),
-		&bitcoind,
-		&electrsd,
-	)
-	.await;
-}
-
-#[cfg(any(feature = "chain-esplora", feature = "chain-electrum"))]
+#[cfg(feature = "chain-esplora")]
 async fn do_test_startup_syncs_lightning_wallet(
 	chain_source: TestChainSource<'_>, bitcoind: &BitcoinD, electrsd: &ElectrsD,
 ) {
@@ -2198,7 +2192,6 @@ async fn failed_start_winds_down_background_tasks() {
 	// already spawned running behind a node that never came up.
 	assert!(log_writer.contains("Stopped all background tasks"));
 	assert!(log_writer.contains("Disconnected all network peers."));
-	assert!(log_writer.contains("Stopped chain sources."));
 	// The wallet-sync task only exits on the shutdown signal, so this shows a task that was
 	// still running got stopped.
 	assert!(log_writer.contains("Stopping background syncing on-chain wallet."));
@@ -2274,61 +2267,6 @@ async fn sync_rgs_reports_its_outcome() {
 	assert_eq!(served.status().latest_rgs_snapshot_timestamp, Some(seen as u64));
 	assert_eq!(requests.load(Ordering::SeqCst), 1);
 	served.stop().unwrap();
-}
-
-// The Electrum chain source drops its runtime client - and with it the tx-sync client holding all
-// `Filter` registrations - when stopped. As `ChannelMonitor`s only register their watched
-// transactions and outputs while being loaded in `Builder::build`, nothing would re-register them
-// on the next `start`, leaving the node blind to confirmations and spends of, e.g., its funding
-// outputs. So here we assert the chain source replays its registrations across a `stop`/`start`
-// cycle.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn electrum_registrations_survive_chain_source_restart() {
-	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
-	let chain_source = TestChainSource::Electrum(&electrsd);
-	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
-
-	let address_a = node_a.onchain_payment().new_address().unwrap();
-
-	let premine_amount_sat = 5_000_000;
-	premine_and_distribute_funds(
-		&bitcoind.client,
-		&electrsd.client,
-		vec![address_a],
-		Amount::from_sat(premine_amount_sat),
-	)
-	.await;
-	node_a.sync_wallets().unwrap();
-
-	// Opening the channel registers the funding transaction and output with the chain source's
-	// `Filter`. We leave it unconfirmed for now, so watching for it is still pending.
-	let funding_txo = open_channel_no_wait(&node_a, &node_b, 4_000_000, None, false).await;
-	wait_for_tx(&electrsd.client, funding_txo.txid).await;
-
-	// Restart node A repeatedly, which tears down and recreates its Electrum chain source every time.
-	// Note that the `ChannelMonitor`s are not reloaded here, so the registrations have to survive in
-	// the chain source itself, and they have to survive more than a single cycle, i.e., replaying
-	// them mustn't consume them.
-	for _ in 0..3 {
-		node_a.stop().unwrap();
-		node_a.start().unwrap();
-	}
-
-	// Reconnect eagerly rather than waiting on the background reconnection interval.
-	let node_addr_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
-	node_a.connect(node_b.node_id(), node_addr_b, false).unwrap();
-
-	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
-	node_a.sync_wallets().unwrap();
-	node_b.sync_wallets().unwrap();
-
-	// Node A can only learn that the funding transaction confirmed if its registrations survived
-	// the restart.
-	expect_channel_ready_event!(node_a, node_b.node_id());
-	expect_channel_ready_event!(node_b, node_a.node_id());
-
-	node_a.stop().unwrap();
-	node_b.stop().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -2840,18 +2778,12 @@ async fn onchain_wallet_force_full_scan_rediscovers_esplora_funds() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn onchain_wallet_full_scan_stop_gap_recovers_far_esplora_and_electrum_funds() {
+async fn onchain_wallet_full_scan_stop_gap_recovers_far_esplora_funds() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	premine_blocks(&bitcoind.client, &electrsd.client).await;
 
 	do_onchain_wallet_full_scan_stop_gap_recovers_far_funds(
 		TestChainSource::Esplora(&electrsd),
-		&bitcoind,
-		&electrsd,
-	)
-	.await;
-	do_onchain_wallet_full_scan_stop_gap_recovers_far_funds(
-		TestChainSource::Electrum(&electrsd),
 		&bitcoind,
 		&electrsd,
 	)
@@ -2917,6 +2849,7 @@ async fn do_onchain_wallet_full_scan_stop_gap_recovers_far_funds(
 #[cfg(feature = "chain-bitcoind")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn onchain_wallet_recovery_includes_rescan_height() {
+	let birthday_margin = (ANTI_REORG_DELAY * 2) as usize;
 	// End-to-end test for `wallet_rescan_from_height` against a bitcoind chain source. The
 	// scenario:
 	//
@@ -2924,15 +2857,15 @@ async fn onchain_wallet_recovery_includes_rescan_height() {
 	// 2. Shut the node down and drop all persisted state except the seed.
 	// 3. Advance the chain past the birthday.
 	// 4. Send funds to both addresses and confirm both transactions in the same block.
-	// 5. Restart a fresh node with just the seed and no rescan height. Its wallet birthday
-	//    is pinned at the funding block, so the node must not see the funds.
-	// 6. Restart with the original birthday as `wallet_rescan_from_height` and confirm both
-	//    transactions are found, preserving the previous test case.
+	// 5. Restart a fresh node with just the seed and no rescan height. Its default scan window
+	//    includes the funding block, so the node must see the funds.
+	// 6. Move the funds outside the default window, restart with the original birthday as
+	//    `wallet_rescan_from_height`, and confirm both transactions are found.
 	// 7. Restart again with the funding block itself as `wallet_rescan_from_height` and confirm
 	//    both transactions are found, proving that the configured height is inclusive.
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	// We specifically exercise the bitcoind RPC backend because that's where
-	// `rescan_from_height` is honored precisely (via `get_block_hash_by_height`).
+	// `rescan_from_height` selects a checkpoint via `get_block_hash_by_height`.
 	let chain_source = TestChainSource::BitcoindRpcSync(&bitcoind);
 
 	// Mine the initial 101 blocks so bitcoind's wallet can fund our later sends.
@@ -2962,8 +2895,7 @@ async fn onchain_wallet_recovery_includes_rescan_height() {
 	// Step 3: advance the chain past the original wallet birthday.
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 10).await;
 
-	// Step 4: queue both transactions before mining so they are confirmed in the same block, as
-	// exercised by the previous version of this test.
+	// Step 4: queue both transactions before mining so they are confirmed in the same block.
 	let txid_1 = bitcoind
 		.client
 		.send_to_address(&addr_1, Amount::from_sat(premine_amount_sat))
@@ -2986,22 +2918,33 @@ async fn onchain_wallet_recovery_includes_rescan_height() {
 			.unwrap();
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
 
-	// Step 5: restart a fresh node with only the seed and no rescan height. It must NOT see the
-	// funds, because its wallet birthday is the block containing both funding transactions.
-	let mut pinned_config = random_config();
-	pinned_config.node_entropy = original_node_entropy;
-	let pinned_node = setup_node(&chain_source, pinned_config);
-	pinned_node.sync_wallets().unwrap();
+	// Step 5: a fresh node without a rescan height scans the birthday margin, including
+	// the block containing both funding transactions.
+	let mut default_config = random_config();
+	default_config.node_entropy = original_node_entropy;
+	let default_node = setup_node(&chain_source, default_config);
+	default_node.sync_wallets().unwrap();
 	assert_eq!(
-		pinned_node.list_balances().spendable_onchain_balance_sats,
-		0,
-		"fresh node without rescan height should not scan its wallet birthday block"
+		default_node.list_balances().spendable_onchain_balance_sats,
+		premine_amount_sat * 2,
+		"the default scan window should include both recent funding transactions"
 	);
-	pinned_node.stop().unwrap();
-	drop(pinned_node);
+	default_node.stop().unwrap();
+	drop(default_node);
 
-	// Step 6: recover from the original wallet birthday, retaining the previous test's case where
-	// both transactions are found 11 blocks after the configured rescan height.
+	// Put the funding block at the default checkpoint, outside the default scan window.
+	// Finding these payments must now depend on the explicit, inclusive rescan height.
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, birthday_margin).await;
+
+	let mut outside_window_config = random_config();
+	outside_window_config.node_entropy = original_node_entropy;
+	let outside_window_node = setup_node(&chain_source, outside_window_config);
+	outside_window_node.sync_wallets().unwrap();
+	assert_eq!(outside_window_node.list_balances().total_onchain_balance_sats, 0);
+	outside_window_node.stop().unwrap();
+	drop(outside_window_node);
+
+	// Step 6: recover from the original birthday and verify that both funding transactions are found.
 	let mut birthday_recovery_config = random_config();
 	birthday_recovery_config.node_entropy = original_node_entropy;
 	birthday_recovery_config.wallet_rescan_from_height = Some(birthday_height);
@@ -3031,6 +2974,32 @@ async fn onchain_wallet_recovery_includes_rescan_height() {
 
 #[cfg(feature = "chain-bitcoind")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn build_reports_birthday_lookup_failure_as_chain_fetch_failure() {
+	let mut core_config = corepc_node::Conf::default();
+	// Allow fetching the current tip hash, but reject getblockhash for the wallet birthday hash.
+	core_config.args.push(
+		"-rpcwhitelist=__cookie__:getblockchaininfo,getblockheader,createwallet,loadwallet,stop",
+	);
+	let bitcoind =
+		BitcoinD::with_conf(std::env::var("BITCOIND_EXE").unwrap(), &core_config).unwrap();
+	let chain_source = TestChainSource::BitcoindRpcSync(&bitcoind);
+	for rescan_height in [None, Some(0)] {
+		let mut config = random_config();
+		config.wallet_rescan_from_height = rescan_height;
+		setup_builder!(builder, config.node_config);
+		configure_chain_source(&chain_source, &mut builder, &config);
+		let logs = Arc::new(CollectingLogWriter::new());
+		builder.set_custom_logger(logs.clone());
+		let store = NamespaceWriteFailingStore::new("bdk_wallet");
+		let result = builder.build_with_store(config.node_entropy.into(), store.clone());
+		assert!(logs.contains("Failed to resolve the wallet birthday hash at height 0"));
+		assert_eq!(result.map(|_| ()), Err(BuildError::ChainTipFetchFailed));
+		assert_eq!(store.write_attempts.load(Ordering::Acquire), 0);
+	}
+}
+
+#[cfg(feature = "chain-bitcoind")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn build_fails_when_wallet_rescan_height_is_above_tip() {
 	let (bitcoind, _electrsd) = setup_bitcoind_and_electrsd();
 	let current_tip_height: u32 = bitcoind
@@ -3054,54 +3023,141 @@ async fn build_fails_when_wallet_rescan_height_is_above_tip() {
 		Some(current_tip_height + 1),
 	);
 
-	match builder.build(entropy.into()) {
+	let store = NamespaceWriteFailingStore::new("bdk_wallet");
+	match builder.build_with_store(entropy.into(), store.clone()) {
 		Err(err) => {
 			assert_eq!(err, BuildError::WalletRescanHeightTooHigh);
 			assert_eq!(err.to_string(), "Wallet rescan height is above the current chain tip.");
 		},
 		Ok(_) => panic!("expected build to fail for future wallet rescan height"),
 	}
+
+	// The rejected build must not leave a wallet behind that a later build would load.
+	assert_eq!(store.write_attempts.load(Ordering::Acquire), 0);
+}
+
+#[cfg(feature = "chain-bitcoind")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn build_requires_bitcoind_tip_for_existing_wallets() {
+	let mut core_config = corepc_node::Conf::default();
+	core_config.args.push("-rest");
+	let bitcoind =
+		BitcoinD::with_conf(std::env::var("BITCOIND_EXE").unwrap(), &core_config).unwrap();
+	let mining_address = bitcoind.client.new_address().unwrap();
+	bitcoind.client.generate_to_address(40, &mining_address).unwrap();
+
+	for chain_source in
+		[TestChainSource::BitcoindRpcSync(&bitcoind), TestChainSource::BitcoindRestSync(&bitcoind)]
+	{
+		let config = random_config();
+		let store = NamespaceWriteFailingStore::new("bdk_wallet");
+		setup_builder!(builder, config.node_config);
+		configure_chain_source(&chain_source, &mut builder, &config);
+
+		// Build persists the wallet, but dropping the node before start leaves no ChannelManager.
+		let node = builder.build_with_store(config.node_entropy.into(), store.clone()).unwrap();
+		assert_eq!(node.status().current_best_block.height, 40);
+		drop(node);
+		assert_eq!(
+			KVStore::read(&store, "", "", "manager").await.unwrap_err().kind(),
+			lightning::io::ErrorKind::NotFound
+		);
+		let chain_state = KVStore::read(&store, "bdk_wallet", "", "local_chain").await.unwrap();
+		let writes = store.write_attempts.load(Ordering::Acquire);
+
+		setup_builder!(offline_builder, config.node_config);
+		// Port zero cannot have a listening server, so the tip fetch fails immediately.
+		if matches!(&chain_source, TestChainSource::BitcoindRestSync(_)) {
+			offline_builder.set_chain_source_bitcoind_rest(
+				"127.0.0.1".into(),
+				0,
+				"127.0.0.1".into(),
+				0,
+				"user".into(),
+				"password".into(),
+				None,
+			);
+		} else {
+			offline_builder.set_chain_source_bitcoind_rpc(
+				"127.0.0.1".into(),
+				0,
+				"user".into(),
+				"password".into(),
+				None,
+			);
+		}
+		assert!(matches!(
+			offline_builder.build_with_store(config.node_entropy.into(), store.clone()),
+			Err(BuildError::ChainTipFetchFailed)
+		));
+		assert_eq!(store.write_attempts.load(Ordering::Acquire), writes);
+		assert_eq!(
+			KVStore::read(&store, "bdk_wallet", "", "local_chain").await.unwrap(),
+			chain_state
+		);
+
+		// Once the backend is reachable, retry with the same store and initialize at the tip.
+		let node = builder.build_with_store(config.node_entropy.into(), store.clone()).unwrap();
+		assert_eq!(node.status().current_best_block.height, 40);
+		node.start().unwrap();
+		node.stop().unwrap();
+		drop(node);
+		assert!(!KVStore::read(&store, "", "", "manager").await.unwrap().is_empty());
+
+		// A saved ChannelManager does not exempt the node from the build-time tip requirement.
+		assert!(matches!(
+			offline_builder.build_with_store(config.node_entropy.into(), store.clone()),
+			Err(BuildError::ChainTipFetchFailed)
+		));
+		let node = builder.build_with_store(config.node_entropy.into(), store.clone()).unwrap();
+		assert_eq!(node.status().current_best_block.height, 40);
+	}
 }
 
 #[cfg(feature = "chain-bitcoind")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn build_aborts_on_first_startup_bitcoind_tip_fetch_failure() {
-	// A fresh node pointed at an unreachable bitcoind RPC endpoint must not silently
-	// fall back to genesis as the wallet birthday. The build must abort cleanly so the
-	// misconfiguration surfaces immediately.
 	let config = random_config();
-	let entropy = config.node_entropy;
-
-	setup_builder!(builder, config.node_config);
-	// Pick a localhost port that is extremely unlikely to be bound. The kernel will
-	// refuse the connection immediately so the test does not have to wait for the
-	// chain-polling timeout.
-	let unreachable_port: u16 = 1;
-	builder.set_chain_source_bitcoind_rpc(
-		"127.0.0.1".to_string(),
-		unreachable_port,
-		"user".to_string(),
-		"password".to_string(),
-		None,
-	);
-
-	let res = builder.build(entropy.into());
-	match res {
-		Err(BuildError::ChainTipFetchFailed) => {},
-		other => panic!(
-			"expected BuildError::ChainTipFetchFailed on fresh node with unreachable bitcoind, got {:?}",
-			other.map(|_| "Ok(_)")
-		),
+	for use_rest in [false, true] {
+		for rescan_height in [None, Some(0), Some(100)] {
+			setup_builder!(builder, config.node_config);
+			// Port zero cannot have a listening server, so the tip fetch fails immediately.
+			if use_rest {
+				builder.set_chain_source_bitcoind_rest(
+					"127.0.0.1".into(),
+					0,
+					"127.0.0.1".into(),
+					0,
+					"user".into(),
+					"password".into(),
+					rescan_height,
+				);
+			} else {
+				builder.set_chain_source_bitcoind_rpc(
+					"127.0.0.1".into(),
+					0,
+					"user".into(),
+					"password".into(),
+					rescan_height,
+				);
+			}
+			let store = NamespaceWriteFailingStore::new("bdk_wallet");
+			assert!(matches!(
+				builder.build_with_store(config.node_entropy.into(), store.clone()),
+				Err(BuildError::ChainTipFetchFailed)
+			));
+			assert_eq!(store.write_attempts.load(Ordering::Acquire), 0);
+		}
 	}
 }
 
-#[cfg(all(feature = "chain-esplora", feature = "chain-electrum", feature = "chain-bitcoind"))]
+#[cfg(all(feature = "chain-esplora", feature = "chain-bitcoind"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_rbf_via_mempool() {
 	run_rbf_test(false).await;
 }
 
-#[cfg(all(feature = "chain-esplora", feature = "chain-electrum", feature = "chain-bitcoind"))]
+#[cfg(all(feature = "chain-esplora", feature = "chain-bitcoind"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_rbf_via_direct_block_insertion() {
 	run_rbf_test(true).await;
@@ -3110,11 +3166,10 @@ async fn test_rbf_via_direct_block_insertion() {
 // `is_insert_block`:
 // - `true`: transaction is mined immediately (no mempool), testing confirmed-Tx handling.
 // - `false`: transaction stays in mempool until confirmation, testing unconfirmed-Tx handling.
-#[cfg(all(feature = "chain-esplora", feature = "chain-electrum", feature = "chain-bitcoind"))]
+#[cfg(all(feature = "chain-esplora", feature = "chain-bitcoind"))]
 async fn run_rbf_test(is_insert_block: bool) {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source_bitcoind = TestChainSource::BitcoindRpcSync(&bitcoind);
-	let chain_source_electrsd = TestChainSource::Electrum(&electrsd);
 	let chain_source_esplora = TestChainSource::Esplora(&electrsd);
 
 	macro_rules! config_node {
@@ -3124,11 +3179,7 @@ async fn run_rbf_test(is_insert_block: bool) {
 			node
 		}};
 	}
-	let nodes = vec![
-		config_node!(chain_source_electrsd),
-		config_node!(chain_source_bitcoind),
-		config_node!(chain_source_esplora),
-	];
+	let nodes = vec![config_node!(chain_source_bitcoind), config_node!(chain_source_esplora)];
 
 	let (bitcoind, electrs) = (&bitcoind.client, &electrsd.client);
 	premine_blocks(bitcoind, electrs).await;
@@ -3242,7 +3293,7 @@ async fn sign_verify_msg() {
 
 	// Tests arbitrary message signing and later verification
 	let msg = "OK computer".as_bytes();
-	let sig = node.sign_message(msg);
+	let sig = node.sign_message(msg).unwrap();
 	let pkey = node.node_id();
 	assert!(node.verify_signature(msg, sig.as_str(), &pkey));
 }
@@ -4320,6 +4371,361 @@ async fn run_rbf_splice_channel_test(confirm_original: bool) {
 		assert!(expected_fee.is_some());
 		assert_eq!(payment.fee_paid_msat, expected_fee);
 	}
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_in_fee_does_not_spend_anchor_reserve() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
+
+	let premine_amount_sat = 1_000_000;
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![
+			node_a.onchain_payment().new_address().unwrap(),
+			node_b.onchain_payment().new_address().unwrap(),
+		],
+		Amount::from_sat(premine_amount_sat),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	// node_a funds the channel, so node_b's premine stays untouched for the splice-in.
+	open_channel(&node_a, &node_b, 500_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	let user_channel_id_b = expect_channel_ready_event!(node_b, node_a.node_id());
+
+	let anchor_reserve_sat = 25_000;
+	let balances = node_b.list_balances();
+	assert_eq!(balances.total_anchor_channels_reserve_sats, anchor_reserve_sat);
+	assert_eq!(balances.total_onchain_balance_sats, premine_amount_sat);
+
+	// The amount fits in what we can spend next to the anchor reserve, but at 50 sat/vB the splice
+	// transaction's fee of about 12,500 sats would have to come out of the reserve.
+	let splice_amount_sat = balances.spendable_onchain_balance_sats - 5_000;
+	let fee_rate = FeeRate::from_sat_per_vb(50).unwrap();
+	assert_eq!(
+		Err(NodeError::ChannelSplicingFailed),
+		node_b.splice_in(
+			&user_channel_id_b,
+			node_a.node_id(),
+			splice_amount_sat,
+			Some(fee_rate.into())
+		)
+	);
+
+	// Coin selection locked the inputs of the rejected contribution, which must be released again.
+	assert_eq!(
+		node_b.list_balances().spendable_onchain_balance_sats,
+		balances.spendable_onchain_balance_sats
+	);
+
+	// Leaving about 3,000 sats next to the fee isn't enough either: we may pay up to 1.5 times the
+	// feerate, about 6,250 sats more, from our change.
+	assert_eq!(
+		Err(NodeError::ChannelSplicingFailed),
+		node_b.splice_in(
+			&user_channel_id_b,
+			node_a.node_id(),
+			balances.spendable_onchain_balance_sats - 15_500,
+			Some(fee_rate.into())
+		)
+	);
+	assert_eq!(
+		node_b.list_balances().spendable_onchain_balance_sats,
+		balances.spendable_onchain_balance_sats
+	);
+
+	// At the ~1 sat/vB the estimator yields on regtest, the fee fits next to the reserve.
+	node_b.splice_in(&user_channel_id_b, node_a.node_id(), splice_amount_sat, None).unwrap();
+	let txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
+	wait_for_classified_funding_payment(&node_b, txo.txid).await;
+	wait_for_tx(&electrsd.client, txo.txid).await;
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	let balances = node_b.list_balances();
+	assert!(
+		balances.total_onchain_balance_sats >= anchor_reserve_sat,
+		"the splice transaction left {}sats on-chain, less than the {}sats anchor reserve",
+		balances.total_onchain_balance_sats,
+		anchor_reserve_sat,
+	);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_in_bump_fee_does_not_spend_anchor_reserve() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd_for_splice_rbf();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
+
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![
+			node_a.onchain_payment().new_address().unwrap(),
+			node_b.onchain_payment().new_address().unwrap(),
+		],
+		Amount::from_sat(1_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	// node_a funds the channel, so node_b's premine stays untouched for the splice-in.
+	open_channel(&node_a, &node_b, 500_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	let user_channel_id_b = expect_channel_ready_event!(node_b, node_a.node_id());
+
+	let anchor_reserve_sat = 25_000;
+	let balances = node_b.list_balances();
+	assert_eq!(balances.total_anchor_channels_reserve_sats, anchor_reserve_sat);
+
+	// At 50 sat/vB the splice transaction's fee is about 12,500 sats, so splicing in all but 22,000
+	// sats of what we can spend next to the anchor reserve leaves about 9,500 sats of change beyond
+	// the reserve. That covers paying up to 1.5 times the feerate, about 6,250 sats more.
+	let fee_rate = FeeRate::from_sat_per_vb(50).unwrap();
+	let splice_amount_sat = balances.spendable_onchain_balance_sats - 22_000;
+	node_b
+		.splice_in(&user_channel_id_b, node_a.node_id(), splice_amount_sat, Some(fee_rate.into()))
+		.unwrap();
+	let original_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
+	wait_for_tx(&electrsd.client, original_txo.txid).await;
+
+	// node_b pays the whole fee of the splice transaction and gets its one other output as change.
+	let original_tx = electrsd.client.transaction_get(&original_txo.txid).unwrap();
+	assert_eq!(original_tx.output.len(), 2);
+	let input_sat: u64 = original_tx
+		.input
+		.iter()
+		.map(|input| {
+			let prevout = input.previous_output;
+			electrsd.client.transaction_get(&prevout.txid).unwrap().output[prevout.vout as usize]
+				.value
+				.to_sat()
+		})
+		.sum();
+	let output_sat: u64 = original_tx.output.iter().map(|output| output.value.to_sat()).sum();
+	let fee_sat = input_sat - output_sat;
+	let change_sat = original_tx.output[1 - original_txo.vout as usize].value.to_sat();
+
+	// A bump to 1.5 times the feerate pays half the fee more from the change, and may in turn pay
+	// up to 1.5 times its own feerate, which the change can't cover beyond the reserve.
+	assert!(
+		change_sat.saturating_sub(fee_sat * 5 / 4) < anchor_reserve_sat,
+		"{change_sat} sats of change after a splice fee of {fee_sat} sats"
+	);
+
+	// We don't sync node_b's wallet before bumping, so depending on the chain source it may not
+	// have seen the splice transaction yet. The check doesn't depend on that, see
+	// `confirmed_unlocked_amount_does_not_depend_on_seeing_a_splice`.
+	let max_fee_rate = FeeRate::from_sat_per_kwu(fee_rate.to_sat_per_kwu() * 3 / 2);
+	assert_eq!(
+		node_b.bump_channel_funding_fee(
+			&user_channel_id_b,
+			node_a.node_id(),
+			Some(max_fee_rate.into())
+		),
+		Err(NodeError::ChannelSplicingFailed)
+	);
+
+	// At the original feerate, the bump is raised to the RBF minimum, which the room held back for
+	// paying up to 1.5 times the original feerate covers.
+	node_b
+		.bump_channel_funding_fee(&user_channel_id_b, node_a.node_id(), Some(fee_rate.into()))
+		.unwrap();
+	let rbf_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
+	assert_ne!(rbf_txo, original_txo, "RBF should produce a different funding txo");
+	wait_for_tx(&electrsd.client, rbf_txo.txid).await;
+
+	// The bump was paid from the splice's change, spending the same inputs.
+	let rbf_tx = electrsd.client.transaction_get(&rbf_txo.txid).unwrap();
+	let sorted_inputs = |tx: &Transaction| {
+		let mut inputs: Vec<_> = tx.input.iter().map(|input| input.previous_output).collect();
+		inputs.sort();
+		inputs
+	};
+	assert_eq!(sorted_inputs(&rbf_tx), sorted_inputs(&original_tx));
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+	assert_eq!(node_b.list_channels()[0].funding_txo, Some(rbf_txo));
+
+	let balances = node_b.list_balances();
+	assert!(
+		balances.total_onchain_balance_sats >= anchor_reserve_sat,
+		"the splice transaction left {}sats on-chain, less than the {}sats anchor reserve",
+		balances.total_onchain_balance_sats,
+		anchor_reserve_sat,
+	);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_out_bump_fee_does_not_spend_anchor_reserve() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd_for_splice_rbf();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
+
+	// node_b needs on-chain funds of its own to accept an anchor channel.
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![
+			node_a.onchain_payment().new_address().unwrap(),
+			node_b.onchain_payment().new_address().unwrap(),
+		],
+		Amount::from_sat(1_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	// Funding the channel with all of its funds leaves node_a with only the anchor reserve
+	// on-chain, less 1 sat of fee rounding, which is all of the reserve `list_balances` reports.
+	open_channel_with_all(&node_a, &node_b, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	let user_channel_id_a = expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	let anchor_reserve_sat = 25_000;
+	let balances = node_a.list_balances();
+	assert_eq!(balances.total_onchain_balance_sats, anchor_reserve_sat - 1);
+	assert_eq!(balances.total_anchor_channels_reserve_sats, anchor_reserve_sat - 1);
+
+	// Give node_a a coin half the anchor reserve short of all the channel lets us withdraw, fee
+	// included. Together with the reserve, it can fund the withdrawal from the wallet, but only by
+	// spending half of the reserve.
+	let withdrawal_budget_sat = node_a.list_channels()[0].next_splice_out_maximum_sat;
+	distribute_funds_unconfirmed(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![node_a.onchain_payment().new_address().unwrap()],
+		Amount::from_sat(withdrawal_budget_sat - anchor_reserve_sat / 2),
+	)
+	.await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	// Withdrawing the maximum leaves no channel balance for a higher fee, so a bump funds the
+	// withdrawal and fees from node_a's wallet instead.
+	let fee_rate = FeeRate::from_sat_per_kwu(1_000);
+	let address = bitcoind.client.new_address().expect("failed to get new address");
+	node_a
+		.splice_out_max(&user_channel_id_a, node_b.node_id(), &address, Some(fee_rate.into()))
+		.unwrap();
+	let original_txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
+	wait_for_tx(&electrsd.client, original_txo.txid).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	let original_tx = electrsd.client.transaction_get(&original_txo.txid).unwrap();
+	assert_eq!(original_tx.input.len(), 1, "the splice-out spent wallet inputs");
+	let withdrawal = original_tx
+		.output
+		.iter()
+		.find(|output| output.script_pubkey == address.script_pubkey())
+		.expect("the splice-out pays the address")
+		.clone();
+	let spendable_sat = node_a.list_balances().spendable_onchain_balance_sats;
+	assert!(
+		spendable_sat < withdrawal.value.to_sat(),
+		"{spendable_sat} sats spendable fund a withdrawal of {} sats",
+		withdrawal.value.to_sat()
+	);
+
+	let bump_fee_rate = FeeRate::from_sat_per_kwu(1_200);
+	assert_eq!(
+		node_a.bump_channel_funding_fee(
+			&user_channel_id_a,
+			node_b.node_id(),
+			Some(bump_fee_rate.into())
+		),
+		Err(NodeError::ChannelSplicingFailed)
+	);
+
+	// Coin selection locked the inputs of the rejected replacement, which must be released again.
+	assert_eq!(node_a.list_balances().spendable_onchain_balance_sats, spendable_sat);
+
+	// Once another coin confirms, while the splice transaction stays in the mempool, the same bump
+	// fits next to the reserve.
+	let coin_txid = distribute_funds_unconfirmed(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![node_a.onchain_payment().new_address().unwrap()],
+		Amount::from_sat(anchor_reserve_sat),
+	)
+	.await;
+	let coin_tx_hex: String = bitcoind
+		.client
+		.call::<serde_json::Value>("getrawtransaction", &[json!(coin_txid.to_string())])
+		.unwrap()
+		.as_str()
+		.unwrap()
+		.to_string();
+	mine_block_with(&bitcoind, &electrsd, &[coin_tx_hex]).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	node_a
+		.bump_channel_funding_fee(&user_channel_id_a, node_b.node_id(), Some(bump_fee_rate.into()))
+		.unwrap();
+	let rbf_txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
+	assert_ne!(rbf_txo, original_txo, "RBF should produce a different funding txo");
+	wait_for_tx(&electrsd.client, rbf_txo.txid).await;
+
+	// The replacement pays the same withdrawal, now from node_a's wallet.
+	let rbf_tx = electrsd.client.transaction_get(&rbf_txo.txid).unwrap();
+	assert!(rbf_tx.input.len() > 1, "the replacement spent no wallet inputs");
+	assert!(rbf_tx.output.contains(&withdrawal));
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+	assert_eq!(node_a.list_channels()[0].funding_txo, Some(rbf_txo));
+
+	let balances = node_a.list_balances();
+	assert!(
+		balances.total_onchain_balance_sats >= anchor_reserve_sat,
+		"the splice transaction left {}sats on-chain, less than the {}sats anchor reserve",
+		balances.total_onchain_balance_sats,
+		anchor_reserve_sat,
+	);
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();
@@ -5620,14 +6026,13 @@ async fn signed_splice_round_the_monitor_does_not_watch_is_dropped_at_close() {
 	node_b.stop().unwrap();
 }
 
-/// Splices on a zero-conf channel are not zero-conf themselves: LDK requires the channel's
-/// `inbound_splice_min_depth` and `outbound_splice_min_depth`, which default to six, independent of
-/// the channel's own minimum depth. Node B accepts node A's channel as zero-conf, yet node A's
-/// splice only locks once it has six confirmations. Pinned to Esplora so the wallet syncs only on
-/// demand.
+/// A splice on a zero-conf channel is only zero-conf for a node that trusts the contributing
+/// peer: node B accepts node A's channel as zero-conf, but node A does not trust node B, so node
+/// B's splice only locks once it reaches LDK's default splice minimum depth of six. Pinned to
+/// Esplora so the wallet syncs only on demand.
 #[cfg(feature = "chain-esplora")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn splice_on_zero_conf_channel_requires_confirmations() {
+async fn zero_conf_splice_from_untrusted_peer_requires_confirmations() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = TestChainSource::Esplora(&electrsd);
 	let node_a = setup_node(&chain_source, random_config());
@@ -5636,26 +6041,27 @@ async fn splice_on_zero_conf_channel_requires_confirmations() {
 	let node_b = setup_node(&chain_source, config_b);
 
 	let address_a = node_a.onchain_payment().new_address().unwrap();
+	let address_b = node_b.onchain_payment().new_address().unwrap();
 	premine_and_distribute_funds(
 		&bitcoind.client,
 		&electrsd.client,
-		vec![address_a],
+		vec![address_a, address_b],
 		Amount::from_sat(5_000_000),
 	)
 	.await;
 	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
 
 	// The channel itself is zero-conf, so it is ready before its funding confirms.
 	open_channel(&node_a, &node_b, 2_000_000, false, &electrsd).await;
-	let user_channel_id_a = expect_channel_ready_event!(node_a, node_b.node_id());
-	expect_channel_ready_event!(node_b, node_a.node_id());
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	let user_channel_id_b = expect_channel_ready_event!(node_b, node_a.node_id());
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
 	node_a.sync_wallets().unwrap();
 	node_b.sync_wallets().unwrap();
 
-	node_a.splice_in(&user_channel_id_a, node_b.node_id(), 1_000_000, None).unwrap();
-	let splice = expect_splice_negotiated_event!(node_a, node_b.node_id());
-	wait_for_classified_funding_payment(&node_a, splice.txid).await;
+	node_b.splice_in(&user_channel_id_b, node_a.node_id(), 1_000_000, None).unwrap();
+	let splice = expect_splice_negotiated_event!(node_b, node_a.node_id());
 	wait_for_tx(&electrsd.client, splice.txid).await;
 
 	// One confirmation short of the default splice minimum depth, the splice does not lock.
@@ -6859,7 +7265,8 @@ async fn async_payment() {
 			.filter(|n| {
 				node.network_graph().node(n).map_or(false, |info| info.announcement_info.is_some())
 			})
-			.count() >= 2
+			.count()
+			>= 2
 	};
 
 	// Wait for everyone to see all channels and node announcements.
@@ -8267,26 +8674,24 @@ async fn do_lsps2_service_enforces_max_client_to_self_delay(
 
 	let invoice_description =
 		Bolt11InvoiceDescription::Direct(Description::new(String::from("asdf")).unwrap());
-	let jit_invoice = client_node
-		.bolt11_payment()
-		.receive_via_jit_channel(100_000_000, &invoice_description.into(), 1024)
-		.unwrap();
-	payer_node.bolt11_payment().send(&jit_invoice, None).unwrap();
-
-	if expect_open {
-		expect_channel_pending_event!(service_node, client_node.node_id());
-		expect_channel_pending_event!(client_node, service_node.node_id());
-	} else {
-		// The client's `accept_channel` exceeds our `to_self_delay` limit, so the channel is
-		// closed before it is ever funded.
-		expect_event!(service_node, ChannelClosed);
-		expect_event!(client_node, ChannelClosed);
-		assert!(service_node
-			.list_channels()
-			.iter()
-			.all(|c| c.counterparty.node_id != client_node.node_id()));
-		assert!(client_node.list_channels().is_empty());
+	let jit_invoice = client_node.bolt11_payment().receive_via_jit_channel(
+		100_000_000,
+		&invoice_description.into(),
+		1024,
+	);
+	if !expect_open {
+		// bLIP-52 requires our `to_self_delay` within the offer's `max_client_to_self_delay`, so
+		// our client refuses the offer.
+		assert_eq!(jit_invoice, Err(NodeError::LiquidityToSelfDelayTooHigh));
+		service_node.stop().unwrap();
+		client_node.stop().unwrap();
+		payer_node.stop().unwrap();
+		return;
 	}
+	payer_node.bolt11_payment().send(&jit_invoice.unwrap(), None).unwrap();
+
+	expect_channel_pending_event!(service_node, client_node.node_id());
+	expect_channel_pending_event!(client_node, service_node.node_id());
 
 	service_node.stop().unwrap();
 	client_node.stop().unwrap();
@@ -8661,6 +9066,26 @@ async fn setup_lsps2_nodes_with<S: PaginatedKVStore + Send + Sync + 'static>(
 	client_trusts_0conf: bool, channels: Lsps2Channels, splice_fallback: LSPS2SpliceFallback,
 	service_logs: Option<Arc<CollectingLogWriter>>,
 ) -> (TestNode, TestNode, TestNode) {
+	let (service_node, client_node, payer_node, _) = setup_lsps2_nodes_with_client_config(
+		bitcoind,
+		electrsd,
+		service_store,
+		service_funds_sat,
+		client_trusts_0conf,
+		channels,
+		splice_fallback,
+		service_logs,
+	)
+	.await;
+	(service_node, client_node, payer_node)
+}
+
+/// Like [`setup_lsps2_nodes_with`], also returning the client's config.
+async fn setup_lsps2_nodes_with_client_config<S: PaginatedKVStore + Send + Sync + 'static>(
+	bitcoind: &BitcoinD, electrsd: &ElectrsD, service_store: S, service_funds_sat: u64,
+	client_trusts_0conf: bool, channels: Lsps2Channels, splice_fallback: LSPS2SpliceFallback,
+	service_logs: Option<Arc<CollectingLogWriter>>,
+) -> (TestNode, TestNode, TestNode, TestConfig) {
 	let spliceable = channels.spliceable();
 
 	let lsps2_service_config = LSPS2ServiceConfig {
@@ -8696,8 +9121,13 @@ async fn setup_lsps2_nodes_with<S: PaginatedKVStore + Send + Sync + 'static>(
 		.build_with_store(service_config.node_entropy.into(), service_store)
 		.unwrap();
 	service_node.start().unwrap();
-	let client_node =
-		build_lsps2_client(bitcoind, electrsd, &service_node, client_trusts_0conf, channels);
+	let (client_node, client_config) = build_lsps2_client_with_config(
+		bitcoind,
+		electrsd,
+		&service_node,
+		client_trusts_0conf,
+		channels,
+	);
 
 	let payer_config = random_config();
 	setup_builder!(payer_builder, payer_config.node_config);
@@ -8730,7 +9160,7 @@ async fn setup_lsps2_nodes_with<S: PaginatedKVStore + Send + Sync + 'static>(
 	expect_channel_ready_event!(payer_node, service_node.node_id());
 	expect_channel_ready_event!(service_node, payer_node.node_id());
 
-	(service_node, client_node, payer_node)
+	(service_node, client_node, payer_node, client_config)
 }
 
 /// Starts a client of the LSPS2 service run by `service_node`, with no on-chain funds, accepting
@@ -8739,6 +9169,15 @@ fn build_lsps2_client(
 	bitcoind: &BitcoinD, electrsd: &ElectrsD, service_node: &TestNode, client_trusts_0conf: bool,
 	channels: Lsps2Channels,
 ) -> TestNode {
+	build_lsps2_client_with_config(bitcoind, electrsd, service_node, client_trusts_0conf, channels)
+		.0
+}
+
+/// Like [`build_lsps2_client`], also returning the client's config.
+fn build_lsps2_client_with_config(
+	bitcoind: &BitcoinD, electrsd: &ElectrsD, service_node: &TestNode, client_trusts_0conf: bool,
+	channels: Lsps2Channels,
+) -> (TestNode, TestConfig) {
 	let service_addr = service_node.listening_addresses().unwrap().first().unwrap().clone();
 	let mut client_config = random_config();
 	client_config.node_config.anchor_channels_config.enable_zero_fee_commitments |=
@@ -8761,7 +9200,7 @@ fn build_lsps2_client(
 	);
 	let client_node = client_builder.build(client_config.node_entropy.into()).unwrap();
 	client_node.start().unwrap();
-	client_node
+	(client_node, client_config)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -8794,7 +9233,15 @@ async fn lsps2_service_prunes_closed_channel_state() {
 
 	assert_eq!(list_lsps2_peer_states().await, vec![client_node.node_id().to_string()]);
 
-	client_node.close_channel(&client_user_channel_id, service_node.node_id()).unwrap();
+	// The client may still be persisting the monitor updates for the claim it just made, and LDK
+	// won't begin a cooperative shutdown while one is in flight.
+	tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), async {
+		while client_node.close_channel(&client_user_channel_id, service_node.node_id()).is_err() {
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+	})
+	.await
+	.expect("the client should be able to close the channel");
 	expect_event!(client_node, ChannelClosed);
 	expect_event!(service_node, ChannelClosed);
 
@@ -8891,6 +9338,81 @@ async fn lsps2_service_fails_payment_if_client_is_disconnected() {
 	expect_channel_ready_event!(service_node, client_node.node_id());
 	expect_event!(service_node, PaymentForwarded);
 	expect_channel_pending_event!(client_node, service_node.node_id());
+	expect_channel_ready_event!(client_node, service_node.node_id());
+	expect_payment_successful_event!(payer_node, payer_payment_id, None);
+	expect_payment_received_event!(client_node, jit_amount_msat * 99 / 100);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps2_client_receives_jit_payment_before_discovering_lsp() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
+	let (service_node, client_node, payer_node, client_config) =
+		setup_lsps2_nodes_with_client_config(
+			&bitcoind,
+			&electrsd,
+			service_store,
+			10_000_000,
+			true,
+			Lsps2Channels::Anchors,
+			LSPS2SpliceFallback::OpenChannel,
+			None,
+		)
+		.await;
+	let service_node_id = service_node.node_id();
+	let service_addr = service_node.listening_addresses().unwrap().first().unwrap().clone();
+	let client_node_id = client_node.node_id();
+	let client_addr = client_node.listening_addresses().unwrap().first().unwrap().clone();
+
+	let invoice_description =
+		Bolt11InvoiceDescription::Direct(Description::new(String::from("asdf")).unwrap());
+	let jit_amount_msat = 100_000_000;
+	let jit_invoice = client_node
+		.bolt11_payment()
+		.receive_via_jit_channel(jit_amount_msat, &invoice_description.clone().into(), 1024)
+		.unwrap();
+
+	// Restart the client while the service is down, so that it cannot learn which protocols its
+	// LSP supports.
+	client_node.stop().unwrap();
+	drop(client_node);
+	service_node.stop().unwrap();
+
+	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
+	let mut sync_config = EsploraSyncConfig::default();
+	sync_config.background_sync_config = None;
+	setup_builder!(client_builder, client_config.node_config);
+	client_builder.set_chain_source_esplora(esplora_url, Some(sync_config));
+	client_builder.add_liquidity_source(service_node_id, service_addr.clone(), None, true);
+	let client_node = client_builder.build(client_config.node_entropy.into()).unwrap();
+	client_node.start().unwrap();
+
+	// Protocol discovery is retried with a growing delay, first after 5 and then after another
+	// 10 seconds. Bring the service back right after the first retry failed, so that the payment
+	// below reaches the client before the second one.
+	tokio::time::sleep(Duration::from_secs(6)).await;
+	service_node.start().unwrap();
+	service_node.connect(client_node_id, client_addr, false).unwrap();
+	payer_node.connect(service_node_id, service_addr, false).unwrap();
+	wait_for_channel_ready_to_send(&payer_node, &service_node, jit_amount_msat).await;
+
+	let payer_payment_id = payer_node.bolt11_payment().send(&jit_invoice, None).unwrap();
+	expect_channel_pending_event!(client_node, service_node.node_id());
+
+	// Requesting another JIT channel only fails this way while the client doesn't know of any LSP
+	// supporting LSPS2, i.e., the channel above was accepted before discovery succeeded.
+	assert_eq!(
+		client_node.bolt11_payment().receive_via_jit_channel(
+			jit_amount_msat,
+			&invoice_description.into(),
+			1024
+		),
+		Err(NodeError::LiquiditySourceUnavailable)
+	);
+
+	expect_channel_pending_event!(service_node, client_node.node_id());
+	expect_channel_ready_event!(service_node, client_node.node_id());
+	expect_event!(service_node, PaymentForwarded);
 	expect_channel_ready_event!(client_node, service_node.node_id());
 	expect_payment_successful_event!(payer_node, payer_payment_id, None);
 	expect_payment_received_event!(client_node, jit_amount_msat * 99 / 100);
@@ -11753,15 +12275,12 @@ async fn open_channel_variants_reserve_funds_for_anchor_peers() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
 
-	let exact_variants = [
-		OpenChannelVariant::Standard,
-		OpenChannelVariant::Announced,
-		OpenChannelVariant::ZeroReserve,
-	];
-	let with_all_variants = [
-		OpenChannelVariant::StandardWithAll,
-		OpenChannelVariant::AnnouncedWithAll,
-		OpenChannelVariant::ZeroReserveWithAll,
+	// Each node pair covers one exact-amount and one all-funds variant, as every node holds
+	// connections to bitcoind, which only accepts a limited number of HTTP clients.
+	let variants = [
+		(OpenChannelVariant::Standard, OpenChannelVariant::StandardWithAll),
+		(OpenChannelVariant::Announced, OpenChannelVariant::AnnouncedWithAll),
+		(OpenChannelVariant::ZeroReserve, OpenChannelVariant::ZeroReserveWithAll),
 	];
 
 	let premine_amount_sat = 1_000_000;
@@ -11769,20 +12288,12 @@ async fn open_channel_variants_reserve_funds_for_anchor_peers() {
 	let anchor_reserve_sat = 25_000;
 
 	let mut addresses = Vec::new();
-	let mut exact_cases = Vec::new();
-	for variant in exact_variants {
+	let mut cases = Vec::new();
+	for (exact_variant, with_all_variant) in variants {
 		let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
 		addresses.push(node_a.onchain_payment().new_address().unwrap());
 		addresses.push(node_b.onchain_payment().new_address().unwrap());
-		exact_cases.push((variant, node_a, node_b));
-	}
-
-	let mut with_all_cases = Vec::new();
-	for variant in with_all_variants {
-		let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
-		addresses.push(node_a.onchain_payment().new_address().unwrap());
-		addresses.push(node_b.onchain_payment().new_address().unwrap());
-		with_all_cases.push((variant, node_a, node_b));
+		cases.push((exact_variant, with_all_variant, node_a, node_b));
 	}
 
 	premine_and_distribute_funds(
@@ -11793,26 +12304,26 @@ async fn open_channel_variants_reserve_funds_for_anchor_peers() {
 	)
 	.await;
 
-	for (_, node_a, node_b) in exact_cases.iter().chain(with_all_cases.iter()) {
+	for (_, _, node_a, node_b) in cases.iter() {
 		node_a.sync_wallets().unwrap();
 		node_b.sync_wallets().unwrap();
 		assert_eq!(node_a.list_balances().spendable_onchain_balance_sats, premine_amount_sat);
 		assert_eq!(node_b.list_balances().spendable_onchain_balance_sats, premine_amount_sat);
 	}
 
-	for (variant, node_a, node_b) in exact_cases {
+	for (exact_variant, _, node_a, node_b) in cases.iter() {
 		assert_eq!(
 			Err(NodeError::InsufficientFunds),
-			open_channel_variant(variant, &node_a, &node_b, exact_channel_amount_sat),
+			open_channel_variant(*exact_variant, node_a, node_b, exact_channel_amount_sat),
 			"{} should require funds for the channel amount plus anchor reserve",
-			variant.label()
+			exact_variant.label()
 		);
-		node_a.stop().unwrap();
-		node_b.stop().unwrap();
+		assert!(node_a.list_channels().is_empty());
+		assert_eq!(node_a.list_balances().spendable_onchain_balance_sats, premine_amount_sat);
 	}
 
 	let mut opened_with_all_cases = Vec::new();
-	for (variant, node_a, node_b) in with_all_cases {
+	for (_, variant, node_a, node_b) in cases {
 		open_channel_variant(variant, &node_a, &node_b, 0)
 			.unwrap_or_else(|e| panic!("{} failed: {e:?}", variant.label()));
 
@@ -12410,8 +12921,8 @@ async fn lsps2_splice_min_depth_policy() {
 		splice_fallback: LSPS2SpliceFallback::OpenChannel,
 	};
 
-	// Start with (6, 6) on both service and client to simulate pre-existing channels persisted
-	// before 0-conf splice depths were configured.
+	// Start with (6, 6) on the service to simulate pre-existing channels persisted before 0-conf
+	// splice depths were configured. The client sets none, so it takes the zero-conf depths.
 	let service_config = random_config();
 	setup_builder!(service_builder, service_config.node_config.clone());
 	service_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
@@ -12490,8 +13001,8 @@ async fn lsps2_splice_min_depth_policy() {
 	assert_eq!(svc_lsps2_chan.config.outbound_splice_min_depth, 6);
 
 	let cli_chan = client_node.list_channels().into_iter().next().unwrap();
-	assert_eq!(cli_chan.config.inbound_splice_min_depth, 6);
-	assert_eq!(cli_chan.config.outbound_splice_min_depth, 6);
+	assert_eq!(cli_chan.config.inbound_splice_min_depth, 0);
+	assert_eq!(cli_chan.config.outbound_splice_min_depth, 0);
 	assert!(cli_chan.config.accept_underpaying_htlcs);
 
 	// Restart service with LSPS2 depths (inbound: 2, outbound: 0) and client with (0, 0).
@@ -12587,14 +13098,15 @@ async fn lsps2_splice_min_depth_policy() {
 	expect_channel_ready_event!(service_node, client_node_id);
 	expect_channel_ready_event!(client_node, service_node_id);
 
-	// 3) Newly opened LSPS2 channel gets (2, 0) immediately and locks an LSP splice at 0-conf.
+	// 3) Newly opened LSPS2 channel gets (2, 0) immediately and locks an LSP splice at 0-conf. The
+	// client's configured outbound depth outlasts the zero-conf depths applied once it is pending.
 	payer_node.connect(service_node_id, service_addr.clone(), true).unwrap();
 	while !payer_node.list_channels().iter().all(|c| c.is_usable) {
 		tokio::time::sleep(Duration::from_millis(50)).await;
 	}
 	let mut client2_config = random_config();
 	client2_config.node_config.inbound_splice_min_depth = Some(0);
-	client2_config.node_config.outbound_splice_min_depth = Some(0);
+	client2_config.node_config.outbound_splice_min_depth = Some(1);
 	setup_builder!(client2_builder, client2_config.node_config);
 	client2_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
 	client2_builder.add_liquidity_source(service_node_id, service_addr.clone(), None, true);
@@ -12623,6 +13135,9 @@ async fn lsps2_splice_min_depth_policy() {
 		.unwrap();
 	assert_eq!(svc_c2_chan.config.inbound_splice_min_depth, 2);
 	assert_eq!(svc_c2_chan.config.outbound_splice_min_depth, 0);
+	let cli2_chan = client2_node.list_channels().into_iter().next().unwrap();
+	assert_eq!(cli2_chan.config.inbound_splice_min_depth, 0);
+	assert_eq!(cli2_chan.config.outbound_splice_min_depth, 1);
 
 	service_node.splice_in(&svc_c2_chan.user_channel_id, client2_node_id, 50_000, None).unwrap();
 	expect_splice_negotiated_event!(service_node, client2_node_id);
@@ -12633,4 +13148,228 @@ async fn lsps2_splice_min_depth_policy() {
 	service_node.stop().unwrap();
 	client_node.stop().unwrap();
 	payer_node.stop().unwrap();
+}
+
+#[cfg(feature = "chain-bitcoind")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn wallet_birthday_survives_restart_before_first_sync() {
+	let birthday_margin = (ANTI_REORG_DELAY * 2) as usize;
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::BitcoindRpcSync(&bitcoind);
+
+	// Learn one of the wallet's addresses via a throwaway node sharing the entropy.
+	let helper_config = random_config();
+	let node_entropy = helper_config.node_entropy;
+	let helper_node = setup_node(&chain_source, helper_config);
+	let addr = helper_node.onchain_payment().new_address().unwrap();
+	helper_node.stop().unwrap();
+
+	// Pay before the default scan window of the nodes under test.
+	let premine_amount_sat = 100_000;
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![addr],
+		Amount::from_sat(premine_amount_sat),
+	)
+	.await;
+	// Put the payment before the default checkpoint, outside the birthday margin.
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, birthday_margin + 6).await;
+
+	let tip_height: u32 = bitcoind.client.get_blockchain_info().unwrap().blocks.try_into().unwrap();
+	for chain_source in
+		[TestChainSource::BitcoindRpcSync(&bitcoind), TestChainSource::BitcoindRestSync(&bitcoind)]
+	{
+		for rescan_height in [None, Some(tip_height), Some(0)] {
+			let mut config = random_config();
+			config.node_entropy = node_entropy;
+			config.wallet_rescan_from_height = rescan_height;
+			let store = NamespaceWriteFailingStore::new_for_key("bdk_wallet", "local_chain");
+			let build_node = || {
+				setup_builder!(builder, config.node_config);
+				configure_chain_source(&chain_source, &mut builder, &config);
+				builder.build_with_store(config.node_entropy.into(), store.clone()).unwrap()
+			};
+
+			// Build the node for the first time, but drop it before it ever syncs. Its birthday
+			// must be part of the first write of the wallet's chain state, as a wallet persisted
+			// without it would reload at genesis.
+			drop(build_node());
+			assert_eq!(store.write_attempts.load(Ordering::Acquire), 1);
+
+			generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+
+			let node = build_node();
+			assert_eq!(store.write_attempts.load(Ordering::Acquire), 1);
+			node.start().unwrap();
+			node.sync_wallets().unwrap();
+
+			// Only a wallet asked to rescan from genesis sees the earlier payment.
+			let expected_balance_sat =
+				if rescan_height == Some(0) { premine_amount_sat } else { 0 };
+			assert_eq!(node.list_balances().total_onchain_balance_sats, expected_balance_sat);
+			node.stop().unwrap();
+		}
+	}
+}
+
+#[cfg(feature = "chain-bitcoind")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn wallet_birthday_margin_survives_reorg() {
+	let birthday_margin = (ANTI_REORG_DELAY * 2) as usize;
+	let tip_height = (50 + birthday_margin) as u32;
+	for use_rest in [false, true] {
+		for (start_before_reorg, rescan_height) in
+			[(false, None), (true, None), (false, Some(tip_height)), (true, Some(tip_height))]
+		{
+			let mut core_config = corepc_node::Conf::default();
+			core_config.network = "regtest";
+			core_config.args.push("-rest");
+			let bitcoind = BitcoinD::with_conf(
+				std::env::var("BITCOIND_EXE").expect("set BITCOIND_EXE"),
+				&core_config,
+			)
+			.unwrap();
+			let mining_address = bitcoind.client.new_address().unwrap();
+			let chain_source = if use_rest {
+				TestChainSource::BitcoindRestSync(&bitcoind)
+			} else {
+				TestChainSource::BitcoindRpcSync(&bitcoind)
+			};
+			let mut config = random_config();
+			setup_builder!(builder, config.node_config);
+			configure_chain_source(&chain_source, &mut builder, &config);
+
+			// Learn addresses without leaving wallet state for the node under test.
+			let helper =
+				builder.build_with_store(config.node_entropy.into(), InMemoryStore::new()).unwrap();
+			let old_address = helper.onchain_payment().new_address().unwrap();
+			let replacement_address = helper.onchain_payment().new_address().unwrap();
+			drop(helper);
+			bitcoind.client.generate_to_address(49, &mining_address).unwrap();
+			// Height 50 must be excluded; height 51 must be scanned.
+			bitcoind.client.generate_to_address(1, &old_address).unwrap();
+			let old_blocks = bitcoind.client.generate_to_address(1, &old_address).unwrap();
+			bitcoind.client.generate_to_address(birthday_margin - 1, &mining_address).unwrap();
+			// Even an explicit rescan from the tip must retain the birthday margin.
+			config.wallet_rescan_from_height = rescan_height;
+			configure_chain_source(&chain_source, &mut builder, &config);
+			let store = NamespaceWriteFailingStore::new_for_key("bdk_wallet", "local_chain");
+			let build_node =
+				|| builder.build_with_store(config.node_entropy.into(), store.clone()).unwrap();
+			let mut node = build_node();
+			assert_eq!(store.write_attempts.load(Ordering::Acquire), 1);
+			if start_before_reorg {
+				node.start().unwrap();
+				node.sync_wallets().unwrap();
+				assert_eq!(node.list_balances().total_onchain_balance_sats, 50 * 100_000_000);
+			}
+
+			// Replace the entire birthday margin, keeping the checkpoint at height 50. The first
+			// replacement block pays the wallet, so skipping any replayed blocks loses funds.
+			bitcoind.client.invalidate_block(old_blocks.0[0].parse().unwrap()).unwrap();
+			let replacement_blocks =
+				bitcoind.client.generate_to_address(1, &replacement_address).unwrap();
+			let replacement_block =
+				bitcoind.client.get_block(replacement_blocks.0[0].parse().unwrap()).unwrap();
+			let replacement_txid = replacement_block.txdata[0].compute_txid();
+			bitcoind.client.generate_to_address(birthday_margin, &mining_address).unwrap();
+			if !start_before_reorg {
+				// Reload the original checkpoint, rather than choosing a new birthday at 51.
+				drop(node);
+				node = build_node();
+				assert_eq!(store.write_attempts.load(Ordering::Acquire), 1);
+				node.start().unwrap();
+			}
+			node.sync_wallets().unwrap();
+			assert_eq!(node.list_balances().total_onchain_balance_sats, 50 * 100_000_000);
+			assert!(
+				node.list_all_payments().iter().any(|payment| matches!(
+					payment.kind,
+					PaymentKind::Onchain {
+						txid,
+						status: ConfirmationStatus::Confirmed { height: 51, .. },
+						..
+					} if txid == replacement_txid
+				)),
+				"replacement payment must be confirmed, REST={use_rest}, started={start_before_reorg}, rescan={rescan_height:?}"
+			);
+			node.stop().unwrap();
+			drop(node);
+			let node = build_node();
+			node.start().unwrap();
+			node.sync_wallets().unwrap();
+			assert_eq!(node.list_balances().total_onchain_balance_sats, 50 * 100_000_000);
+			assert!(
+				node.list_all_payments().iter().any(|payment| matches!(
+					payment.kind,
+					PaymentKind::Onchain {
+						txid,
+						status: ConfirmationStatus::Confirmed { height: 51, .. },
+						..
+					} if txid == replacement_txid
+				)),
+				"replacement payment must be confirmed, REST={use_rest}, started={start_before_reorg}, rescan={rescan_height:?}"
+			);
+			node.stop().unwrap();
+		}
+	}
+}
+
+#[cfg(feature = "chain-bitcoind")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn wallet_birthday_margin_handles_short_chains() {
+	let birthday_margin = (ANTI_REORG_DELAY * 2) as usize;
+	for use_rest in [false, true] {
+		for height in [0, 1, birthday_margin - 1, birthday_margin, birthday_margin + 1] {
+			let mut core_config = corepc_node::Conf::default();
+			core_config.network = "regtest";
+			core_config.args.push("-rest");
+			let bitcoind = BitcoinD::with_conf(
+				std::env::var("BITCOIND_EXE").expect("set BITCOIND_EXE"),
+				&core_config,
+			)
+			.unwrap();
+			let chain_source = if use_rest {
+				TestChainSource::BitcoindRestSync(&bitcoind)
+			} else {
+				TestChainSource::BitcoindRpcSync(&bitcoind)
+			};
+			let mut config = random_config();
+			setup_builder!(builder, config.node_config);
+			configure_chain_source(&chain_source, &mut builder, &config);
+			let helper =
+				builder.build_with_store(config.node_entropy.into(), InMemoryStore::new()).unwrap();
+			let address = helper.onchain_payment().new_address().unwrap();
+			drop(helper);
+			if height > 0 {
+				bitcoind.client.generate_to_address(1, &address).unwrap();
+			}
+			if height > 1 {
+				let mining_address = bitcoind.client.new_address().unwrap();
+				bitcoind.client.generate_to_address(height - 1, &mining_address).unwrap();
+			}
+			for rescan_height in [None, Some(height as u32), Some(0)] {
+				config.wallet_rescan_from_height = rescan_height;
+				configure_chain_source(&chain_source, &mut builder, &config);
+				let node = builder
+					.build_with_store(config.node_entropy.into(), InMemoryStore::new())
+					.unwrap();
+				node.start().unwrap();
+				node.sync_wallets().unwrap();
+				let expected =
+					if height > 0 && (height <= birthday_margin || rescan_height == Some(0)) {
+						50 * 100_000_000
+					} else {
+						0
+					};
+				assert_eq!(
+					node.list_balances().total_onchain_balance_sats,
+					expected,
+					"REST={use_rest}, tip={height}, rescan={rescan_height:?}"
+				);
+				node.stop().unwrap();
+			}
+		}
+	}
 }

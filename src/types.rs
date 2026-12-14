@@ -44,11 +44,11 @@ use crate::ffi::maybe_wrap;
 use crate::liquidity::client::lsps2::router::LSPS2Router;
 use crate::logger::Logger;
 use crate::message_handler::NodeCustomMessageHandler;
-use crate::payment::NodeOffersMessageHandler;
 use crate::payment::{
-	ChannelPairForwardingStats, ForwardedPaymentDetails, PaymentDetails, PendingPaymentDetails,
+	ChannelPairForwardingStats, ForwardedPaymentDetails, NodeOffersMessageHandler, PaymentDetails,
 };
 use crate::runtime::RuntimeSpawner;
+use crate::wallet::payment_tracker::TrackedOnchainPayment;
 use crate::wallet::provenance::ChannelTxFacts;
 
 #[cfg(feature = "uniffi")]
@@ -109,7 +109,8 @@ impl<'a> KVStore for dyn DynStoreTrait + 'a {
 impl<'a> PaginatedKVStore for dyn DynStoreTrait + 'a {
 	fn list_paginated(
 		&self, primary_namespace: &str, secondary_namespace: &str, page_token: Option<PageToken>,
-	) -> impl Future<Output = Result<PaginatedListResponse, bitcoin::io::Error>> + Send + 'static {
+	) -> impl Future<Output = Result<PaginatedListResponse, bitcoin::io::Error>> + Send + 'static
+	{
 		DynStoreTrait::list_paginated_async(
 			self,
 			primary_namespace,
@@ -157,7 +158,8 @@ impl KVStore for DynStoreRef {
 impl PaginatedKVStore for DynStoreRef {
 	fn list_paginated(
 		&self, primary_namespace: &str, secondary_namespace: &str, page_token: Option<PageToken>,
-	) -> impl Future<Output = Result<PaginatedListResponse, bitcoin::io::Error>> + Send + 'static {
+	) -> impl Future<Output = Result<PaginatedListResponse, bitcoin::io::Error>> + Send + 'static
+	{
 		DynStoreTrait::list_paginated_async(
 			&*self.0,
 			primary_namespace,
@@ -190,7 +192,8 @@ impl<T: PaginatedKVStore + Send + Sync> DynStoreTrait for DynStoreWrapper<T> {
 
 	fn list_async(
 		&self, primary_namespace: &str, secondary_namespace: &str,
-	) -> Pin<Box<dyn Future<Output = Result<Vec<String>, bitcoin::io::Error>> + Send + 'static>> {
+	) -> Pin<Box<dyn Future<Output = Result<Vec<String>, bitcoin::io::Error>> + Send + 'static>>
+	{
 		Box::pin(KVStore::list(&self.0, primary_namespace, secondary_namespace))
 	}
 
@@ -757,4 +760,5 @@ impl From<&(u64, Vec<u8>)> for CustomTlvRecord {
 	}
 }
 
-pub(crate) type PendingPaymentStore = DataStore<PendingPaymentDetails, Arc<Logger>, KeepAllEntries>;
+pub(crate) type OnchainPaymentTracker =
+	DataStore<TrackedOnchainPayment, Arc<Logger>, KeepAllEntries>;

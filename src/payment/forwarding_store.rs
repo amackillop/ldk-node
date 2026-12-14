@@ -863,6 +863,7 @@ async fn aggregate_expired_forwarded_payments_at(
 /// [`bucket_start_timestamp`]: crate::payment::ChannelPairForwardingStats::bucket_start_timestamp
 /// [`bucket_size_secs`]: crate::payment::ChannelPairForwardingStats::bucket_size_secs
 /// [`aggregated_at_timestamp`]: crate::payment::ChannelPairForwardingStats::aggregated_at_timestamp
+#[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn aggregate_channel_pair_stats(
 	buckets: &[ChannelPairForwardingStats],
 ) -> Option<ChannelPairForwardingStats> {
@@ -1029,7 +1030,8 @@ mod forwarding_stats_tests {
 	impl KVStore for FailRemoveForKey {
 		fn read(
 			&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
-		) -> impl std::future::Future<Output = Result<Vec<u8>, io::Error>> + 'static + Send {
+		) -> impl std::future::Future<Output = Result<Vec<u8>, io::Error>> + 'static + Send
+		{
 			self.inner.read(primary_namespace, secondary_namespace, key)
 		}
 		fn write(
@@ -1053,7 +1055,8 @@ mod forwarding_stats_tests {
 		}
 		fn list(
 			&self, primary_namespace: &str, secondary_namespace: &str,
-		) -> impl std::future::Future<Output = Result<Vec<String>, io::Error>> + 'static + Send {
+		) -> impl std::future::Future<Output = Result<Vec<String>, io::Error>> + 'static + Send
+		{
 			self.inner.list(primary_namespace, secondary_namespace)
 		}
 	}

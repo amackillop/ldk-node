@@ -6,8 +6,6 @@ typedef dictionary Config;
 
 typedef dictionary EsploraSyncConfig;
 
-typedef dictionary ElectrumSyncConfig;
-
 typedef dictionary TorConfig;
 
 typedef enum ForwardedPaymentTrackingMode;
@@ -73,6 +71,7 @@ interface Node {
 	OnchainPayment onchain_payment();
 	Liquidity liquidity();
 	ForwardingAnalytics forwarding_analytics();
+	Prober? prober();
 	[Throws=NodeError]
 	void lnurl_auth(string lnurl);
 	[Throws=NodeError]
@@ -121,6 +120,7 @@ interface Node {
 	sequence<PeerDetails> list_peers();
 	sequence<ChannelDetails> list_channels();
 	NetworkGraph network_graph();
+	[Throws=NodeError]
 	string sign_message([ByRef]sequence<u8> msg);
 	boolean verify_signature([ByRef]sequence<u8> msg, [ByRef]string sig, [ByRef]PublicKey pkey);
 	[Throws=NodeError]
@@ -150,6 +150,8 @@ typedef interface Liquidity;
 
 typedef interface ForwardingAnalytics;
 
+typedef interface Prober;
+
 [Error]
 enum NodeError {
 	"AlreadyRunning",
@@ -174,6 +176,7 @@ enum NodeError {
 	"WalletOperationTimeout",
 	"PayerProofCreationFailed",
 	"OnchainTxSigningFailed",
+	"MessageSigningFailed",
 	"TxSyncFailed",
 	"TxSyncTimeout",
 	"GossipUpdateFailed",
@@ -306,6 +309,7 @@ enum LSPS1PaymentState {
 enum Network {
 	"Bitcoin",
 	"Testnet",
+	"Testnet4",
 	"Signet",
 	"Regtest",
 };

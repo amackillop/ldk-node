@@ -9,7 +9,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, RwLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::{Amount, Transaction};
@@ -194,23 +194,29 @@ where
 		Arc::clone(&self.liquidity_manager)
 	}
 
-	/// Applies the configured LSPS2 splice minimum depths strictly to existing LSPS2 client
-	/// channels so non-client routing channels keep their defaults and stay RBF-compatible.
-	pub(crate) fn apply_channel_splice_min_depths(&self) {
-		let Some(lsps2_service) = self.lsps2_service.as_ref() else { return };
-		let Some(handler) = self.liquidity_manager.lsps2_service_handler() else { return };
-		let inbound = lsps2_service.service_config.inbound_splice_min_depth;
-		let outbound = lsps2_service.service_config.outbound_splice_min_depth;
-		for channel in self.channel_manager.list_channels() {
-			// `channel_needs_manual_broadcast` returns `Ok(_)` iff `user_channel_id` belongs to a
-			// persisted LSPS2 JIT channel for this counterparty.
-			if handler
+	/// Whether `channel` takes the configured LSPS2 splice minimum depths, i.e., whether it is one
+	/// of the service's client channels.
+	pub(crate) fn sets_splice_min_depths(&self, channel: &ChannelDetails) -> bool {
+		let Some(handler) = self.liquidity_manager.lsps2_service_handler() else { return false };
+		// `channel_needs_manual_broadcast` returns `Ok(_)` iff `user_channel_id` belongs to a
+		// persisted LSPS2 JIT channel for this counterparty.
+		self.lsps2_service.is_some()
+			&& handler
 				.channel_needs_manual_broadcast(
 					channel.user_channel_id,
 					&channel.counterparty.node_id,
 				)
-				.is_err()
-			{
+				.is_ok()
+	}
+
+	/// Applies the configured LSPS2 splice minimum depths strictly to existing LSPS2 client
+	/// channels, so other channels keep the depths `Config` or the zero-conf defaults give them.
+	pub(crate) fn apply_channel_splice_min_depths(&self) {
+		let Some(lsps2_service) = self.lsps2_service.as_ref() else { return };
+		let inbound = lsps2_service.service_config.inbound_splice_min_depth;
+		let outbound = lsps2_service.service_config.outbound_splice_min_depth;
+		for channel in self.channel_manager.list_channels() {
+			if !self.sets_splice_min_depths(&channel) {
 				continue;
 			}
 			let Some(update) = splice_min_depth_config_update(
@@ -699,7 +705,12 @@ where
 						}
 					}
 
-					let valid_until = LSPSDateTime(Utc::now() + LSPS2_GETINFO_REQUEST_EXPIRY);
+					let now = SystemTime::now()
+						.duration_since(UNIX_EPOCH)
+						.expect("system clock to be ahead of the unix epoch");
+					let valid_until = LSPSDateTime::new_from_duration_since_epoch(
+						now + LSPS2_GETINFO_REQUEST_EXPIRY,
+					);
 					let opening_fee_params = LSPS2RawOpeningFeeParams {
 						min_fee_msat: service_config.min_channel_opening_fee_msat,
 						proportional: service_config.channel_opening_fee_ppm,

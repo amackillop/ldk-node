@@ -81,11 +81,7 @@
 #![allow(ellipsis_inclusive_range_patterns)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-#[cfg(not(any(
-	feature = "chain-esplora",
-	feature = "chain-electrum",
-	feature = "chain-bitcoind"
-)))]
+#[cfg(not(any(feature = "chain-esplora", feature = "chain-bitcoind")))]
 compile_error!("at least one chain source feature must be enabled");
 
 mod balance;
@@ -133,9 +129,10 @@ use bitcoin::{Address, Amount, BlockHash, Network};
 pub use builder::{BuildError, Builder};
 use chain::ChainSource;
 use config::{
-	default_user_config, may_announce_channel, splice_min_depth_config_update, AsyncPaymentsRole,
-	ChannelConfig, Config, LNURL_AUTH_TIMEOUT_SECS, NODE_ANN_BCAST_INTERVAL,
-	PEER_RECONNECTION_INTERVAL, RGS_SYNC_INTERVAL,
+	default_user_config, may_announce_channel, splice_min_depth_config_update,
+	zero_conf_splice_min_depth_update, AsyncPaymentsRole, ChannelConfig, Config,
+	LNURL_AUTH_TIMEOUT_SECS, NODE_ANN_BCAST_INTERVAL, PEER_RECONNECTION_INTERVAL,
+	RGS_SYNC_INTERVAL,
 };
 use connection::ConnectionManager;
 pub use error::Error as NodeError;
@@ -167,7 +164,6 @@ use lightning::ln::funding::{
 use lightning::ln::msgs::{BaseMessageHandler, SocketAddress};
 use lightning::ln::peer_handler::CustomMessageHandler;
 use lightning::routing::gossip::NodeAlias;
-
 use lightning::sign::EntropySource;
 use lightning::util::persist::KVStore;
 use lightning::util::wallet_utils::{ConfirmedUtxo, Wallet as LdkWallet};
@@ -336,12 +332,6 @@ impl Node {
 
 		self.runtime.allow_cancellable_background_task_spawns();
 
-		// Start up any runtime-dependant chain sources (e.g. Electrum)
-		self.chain_source.start(Arc::clone(&self.runtime)).map_err(|e| {
-			log_error!(self.logger, "Failed to start chain syncing: {}", e);
-			e
-		})?;
-
 		let manager_owns_any_0fc_channels =
 			self.channel_manager.list_channels().into_iter().any(|channel| {
 				channel
@@ -379,6 +369,31 @@ impl Node {
 		// synced and no background task has started yet, so a failure here fails the start
 		// cleanly. A channel LDK no longer lists is left to its `ChannelClosed` event.
 		let channels = self.channel_manager.list_channels();
+
+		// Channels opened before LDK made splice depths independent of the channel's minimum
+		// depth, or while the counterparty's trust differed, get the splice depths we'd set now.
+		for channel in &channels {
+			let trusted = trusts_peer_0conf(
+				&self.config,
+				&self.liquidity_source,
+				&channel.counterparty.node_id,
+			);
+			if let Err(e) = apply_zero_conf_splice_min_depths(
+				&self.channel_manager,
+				channel,
+				trusted,
+				&self.config,
+				&self.liquidity_source,
+			) {
+				log_error!(
+					self.logger,
+					"Failed to set splice minimum depths of zero-conf channel {}: {:?}",
+					channel.channel_id,
+					e
+				);
+			}
+		}
+
 		self.runtime.block_on(self.wallet.drop_splice_rounds_lost_across_restart(
 			|channel_id| {
 				channels.iter().find(|channel| channel.channel_id == channel_id).map(|channel| {
@@ -418,7 +433,8 @@ impl Node {
 			has_untracked_funding || referenced.contains(outpoint)
 		}))?;
 
-		// Apply configured splice minimum depths to existing channels before peers connect.
+		// Apply configured splice minimum depths to existing channels before peers connect, and
+		// before the LSPS2 service's, which win on its client channels.
 		if self.config.inbound_splice_min_depth.is_some()
 			|| self.config.outbound_splice_min_depth.is_some()
 		{
@@ -1044,10 +1060,6 @@ impl Node {
 	/// some of the background tasks below were never spawned and the shutdown signals accordingly
 	/// find no receivers.
 	fn shutdown(&self) {
-		// Prevent blocking Electrum syncs from making any further callbacks before persistence
-		// tasks stop accepting work.
-		self.chain_source.begin_shutdown();
-
 		// Stop background tasks.
 		match self.stop_sender.send(()) {
 			Ok(()) => log_trace!(self.logger, "Sent shutdown signal to background tasks."),
@@ -1063,10 +1075,6 @@ impl Node {
 
 		// Wait until non-cancellable background tasks (mod LDK's background processor) are done.
 		self.runtime.wait_on_background_tasks();
-
-		// Stop any runtime-dependant chain sources.
-		self.chain_source.stop();
-		log_debug!(self.logger, "Stopped chain sources.");
 
 		// Stop the background processor.
 		match self.background_processor_stop_sender.send(()) {
@@ -1443,8 +1451,15 @@ impl Node {
 	}
 
 	/// Returns a reference to the [`Prober`], or `None` if no probing strategy is configured.
+	#[cfg(not(feature = "uniffi"))]
 	pub fn prober(&self) -> Option<&Prober> {
 		self.prober.as_deref()
+	}
+
+	/// Returns the [`Prober`], or `None` if no probing strategy is configured.
+	#[cfg(feature = "uniffi")]
+	pub fn prober(&self) -> Option<Arc<Prober>> {
+		self.prober.clone()
 	}
 
 	/// Retrieve a list of known channels.
@@ -1670,8 +1685,13 @@ impl Node {
 		};
 		let cur_anchor_reserve_sats =
 			total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
-		let spendable_amount_sats =
-			self.wallet.get_spendable_amount_sats(cur_anchor_reserve_sats).unwrap_or(0);
+		let spendable_amount_sats = if new_channel_with_funding_fee_rate.is_some() {
+			self.wallet.get_spendable_amount_sats(cur_anchor_reserve_sats).unwrap_or(0)
+		} else {
+			// A splice-in only spends confirmed outputs, and the check of its built contribution
+			// leaves out unconfirmed change, so check against the same funds before coin selection.
+			self.wallet.get_confirmed_unlocked_amount_sats().saturating_sub(cur_anchor_reserve_sats)
+		};
 
 		if spendable_amount_sats < amount_sats {
 			log_error!(
@@ -1716,6 +1736,65 @@ impl Node {
 		}
 
 		Ok(())
+	}
+
+	/// Checks, now that the fee of `contribution` is known, that it leaves the anchor reserve in
+	/// place. Otherwise, fails with [`Error::ChannelSplicingFailed`], after returning the inputs
+	/// and outputs `contribution` reserved for itself to the wallet via
+	/// `Wallet::release_inputs_and_outputs`. Those it inherited from a pending splice stay
+	/// reserved.
+	///
+	/// Once the transaction of `contribution` confirms, we hold `confirmed_unlocked_sats`, read
+	/// before `contribution` was built as building it locks the inputs it selects, plus the inputs
+	/// of `prior_contribution`, the contribution it replaces, which are ours again unless
+	/// `contribution` spends them too. What `contribution` may take from our wallet at most, see
+	/// [`max_wallet_spend_sats`], must leave the anchor reserve of those funds, unless it takes no
+	/// more than `prior_contribution` already may.
+	fn check_sufficient_onchain_funds_for_contribution(
+		&self, contribution: FundingContribution, prior_contribution: Option<&FundingContribution>,
+		confirmed_unlocked_sats: u64,
+	) -> Result<FundingContribution, Error> {
+		let required_funds_sats = max_wallet_spend_sats(&contribution);
+		if required_funds_sats <= prior_contribution.map_or(0, max_wallet_spend_sats) {
+			return Ok(contribution);
+		}
+
+		let prior_inputs_sats: u64 = prior_contribution.map_or(0, |prior_contribution| {
+			prior_contribution.inputs().iter().map(|input| input.output().value.to_sat()).sum()
+		});
+		let cur_anchor_reserve_sats =
+			total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
+		let available_funds_sats = confirmed_unlocked_sats
+			.saturating_add(prior_inputs_sats)
+			.saturating_sub(cur_anchor_reserve_sats);
+		if required_funds_sats <= available_funds_sats {
+			return Ok(contribution);
+		}
+
+		let action_str =
+			if prior_contribution.is_some() { "bump the splice fee" } else { "splice-in" };
+		log_error!(
+			self.logger,
+			"Unable to {} due to insufficient funds. Available: {}sats, Required: {}sats (including fees)",
+			action_str,
+			available_funds_sats,
+			required_funds_sats,
+		);
+
+		// Return what was set aside for the contribution we drop, but nothing it inherited from a
+		// pending splice: that splice's transaction may still confirm.
+		let inputs = contribution.reserved_inputs().map(|input| input.outpoint()).collect();
+		let outputs = contribution.reserved_outputs().cloned().collect();
+		if let Err(e) =
+			self.runtime.block_on(self.wallet.release_inputs_and_outputs(inputs, outputs))
+		{
+			log_error!(
+				self.logger,
+				"Failed to release the inputs of a dropped splice contribution: {}",
+				e
+			);
+		}
+		Err(Error::ChannelSplicingFailed)
 	}
 
 	/// Connect to a node and open a new unannounced channel.
@@ -1998,10 +2077,6 @@ impl Node {
 			});
 			let max_feerate = max_funding_feerate(min_feerate);
 
-			if let FundingAmount::Exact { amount_sats } = splice_amount_sats {
-				self.check_sufficient_onchain_funds(amount_sats, &counterparty_node_id, None)?;
-			}
-
 			let funding_template = self
 				.channel_manager
 				.splice_channel(&channel_details.channel_id, &counterparty_node_id)
@@ -2029,18 +2104,35 @@ impl Node {
 			};
 
 			let contribution = match splice_amount_sats {
-				FundingAmount::Exact { amount_sats } => self
-					.runtime
-					.block_on(funding_template.splice_in(
-						Amount::from_sat(amount_sats),
-						feerate,
-						max_feerate,
-						Arc::clone(&self.wallet),
-					))
-					.map_err(|e| {
-						log_error!(self.logger, "Failed to splice channel: {}", e);
-						Error::ChannelSplicingFailed
-					})?,
+				FundingAmount::Exact { amount_sats } => {
+					// Only checked here, so that a pending splice of ours, whose inputs are locked,
+					// fails above as such rather than for lack of funds.
+					self.check_sufficient_onchain_funds(amount_sats, &counterparty_node_id, None)?;
+
+					// Coin selection locks the inputs it picks, so read our funds before it.
+					let confirmed_unlocked_sats = self.wallet.get_confirmed_unlocked_amount_sats();
+
+					let contribution = self
+						.runtime
+						.block_on(funding_template.splice_in(
+							Amount::from_sat(amount_sats),
+							feerate,
+							max_feerate,
+							Arc::clone(&self.wallet),
+						))
+						.map_err(|e| {
+							log_error!(self.logger, "Failed to splice channel: {}", e);
+							Error::ChannelSplicingFailed
+						})?;
+
+					// The fee for our contribution is paid from the same on-chain funds as the
+					// amount, and coin selection doesn't keep the anchor reserve aside.
+					self.check_sufficient_onchain_funds_for_contribution(
+						contribution,
+						None,
+						confirmed_unlocked_sats,
+					)?
+				},
 				FundingAmount::Max => self.splice_in_with_all_contribution(
 					funding_template,
 					Vec::new(),
@@ -2220,6 +2312,12 @@ impl Node {
 	/// pending splice that requires a higher feerate to be replaced, or when the counterparty
 	/// initiates a splice concurrently and our contribution is added to theirs.
 	///
+	/// The fee for our contribution is paid from the same on-chain funds as `splice_amount_sats`.
+	/// Together with the most we may pay in fees, as described above, the amount must fit within our
+	/// confirmed on-chain funds beyond the anchor reserve. If the amount alone doesn't, this fails
+	/// with [`NodeError::InsufficientFunds`], and if the fees don't, with
+	/// [`NodeError::ChannelSplicingFailed`].
+	///
 	/// # Experimental API
 	///
 	/// This API is experimental. Currently, a splice-in will be marked as an outbound payment, but
@@ -2337,8 +2435,9 @@ impl Node {
 	///
 	/// [`Node::bump_channel_funding_fee`] preserves the destination output value, including for
 	/// maximum withdrawals. If the channel cannot cover the higher fee, it may fund the entire
-	/// output and fees from the on-chain wallet instead, leaving the channel balance unwithdrawn.
-	/// It does not reduce the destination output to pay the additional fee.
+	/// output and fees from the on-chain wallet instead, leaving the channel balance unwithdrawn,
+	/// or fail with [`NodeError::ChannelSplicingFailed`] if that would spend part of the anchor
+	/// reserve. It does not reduce the destination output to pay the additional fee.
 	///
 	/// Success means the contribution was submitted, not that the splice has completed. Monitor
 	/// [`Event::SpliceNegotiated`] or [`Event::SpliceNegotiationFailed`] for the negotiation result,
@@ -2466,6 +2565,12 @@ impl Node {
 	/// fees, leaving the channel balance unwithdrawn. This also applies to withdrawals created
 	/// with [`Node::splice_out_max`]; the output is not reduced to cover the higher fee.
 	///
+	/// The replacement may take more from our on-chain funds than the pending splice, such as for
+	/// the higher fee of a splice-in or a withdrawal funded by wallet inputs. If so, our confirmed
+	/// on-chain funds must still cover the anchor reserve once it confirms, even at the most we may
+	/// pay in fees as described below. Otherwise, this fails with
+	/// [`NodeError::ChannelSplicingFailed`].
+	///
 	/// A splice of all on-chain funds (see [`Node::splice_in_with_all`]) has no amount to preserve:
 	/// the bump is paid by adding less to the channel, or, if that would leave less than dust to
 	/// add, the splice is rebuilt from all confirmed funds, including any confirmed since.
@@ -2516,6 +2621,10 @@ impl Node {
 				return Err(Error::ChannelSplicingFailed);
 			};
 
+			// Coin selection for the replacement, if LDK needs one, locks the inputs it picks, so
+			// read our funds before it.
+			let confirmed_unlocked_sats = self.wallet.get_confirmed_unlocked_amount_sats();
+
 			let rbf_template = funding_template.clone();
 			let prior_value_added_sats = funding_template
 				.prior_contribution()
@@ -2544,7 +2653,15 @@ impl Node {
 				},
 			};
 			let contribution = match adjusted {
-				Some(contribution) => contribution,
+				// The replacement may take more from our wallet than the pending splice does: a
+				// splice-in pays the higher fee from its change or newly selected coins, and a
+				// splice-out whose channel balance can't cover it is funded from our wallet
+				// entirely. Neither keeps the anchor reserve aside.
+				Some(contribution) => self.check_sufficient_onchain_funds_for_contribution(
+					contribution,
+					funding_template.prior_contribution(),
+					confirmed_unlocked_sats,
+				)?,
 				// The pending splice spends manually selected inputs, as a splice-in of all funds
 				// does, so replace it with one built the same way from all confirmed funds: its
 				// inputs and any coins confirmed since.
@@ -2952,8 +3069,11 @@ impl Node {
 	/// can be sure that the signature was generated by the caller.
 	/// Signatures are EC recoverable, meaning that given the message and the
 	/// signature the `PublicKey` of the signer can be extracted.
-	pub fn sign_message(&self, msg: &[u8]) -> String {
-		self.keys_manager.sign_message(msg)
+	///
+	/// Returns [`Error::MessageSigningFailed`] if the prefixed message would serialize as a signed
+	/// gossip message, as the signature could otherwise be replayed as a forged gossip signature.
+	pub fn sign_message(&self, msg: &[u8]) -> Result<String, Error> {
+		self.keys_manager.sign_message(msg).map_err(|()| Error::MessageSigningFailed)
 	}
 
 	/// Verifies that the given ECDSA signature was created for the given message with the
@@ -3019,6 +3139,41 @@ fn max_splice_out_output(
 		.filter(|value| *value >= minimum_output)
 		.ok_or(FundingContributionError::InvalidSpliceValue)?;
 	Ok(output)
+}
+
+/// The most `contribution` may take from our on-chain wallet once its transaction confirms: its
+/// inputs, less the least change it may return.
+///
+/// After we built `contribution`, LDK may still raise its fee up to its maximum feerate, when our
+/// contribution joins a splice the counterparty initiated or the RBF minimum feerate rises. It
+/// pays the difference from the change, and drops the change entirely if less than dust would be
+/// left.
+fn max_wallet_spend_sats(contribution: &FundingContribution) -> u64 {
+	let inputs_sats: u64 =
+		contribution.inputs().iter().map(|input| input.output().value.to_sat()).sum();
+	let Some(change_output) = contribution.change_output() else {
+		return inputs_sats;
+	};
+
+	// At the same weight, the fee scales with the feerate, and as the acceptor we pay for less
+	// weight. Fees are rounded up, so this is at least the increase LDK may apply.
+	let fee_sats = contribution.estimated_fee().to_sat();
+	let feerate_sat_per_kwu = contribution.feerate().to_sat_per_kwu();
+	let max_feerate_sat_per_kwu = contribution.max_feerate().to_sat_per_kwu();
+	let max_fee_increase_sats = if feerate_sat_per_kwu == 0 {
+		0
+	} else {
+		fee_sats
+			.saturating_mul(max_feerate_sat_per_kwu.saturating_sub(feerate_sat_per_kwu))
+			.div_ceil(feerate_sat_per_kwu)
+	};
+
+	let dust_limit_sats = change_output.script_pubkey.minimal_non_dust().to_sat();
+	let min_change_sats = match change_output.value.to_sat().checked_sub(max_fee_increase_sats) {
+		Some(change_sats) if change_sats >= dust_limit_sats => change_sats,
+		_ => 0,
+	};
+	inputs_sats.saturating_sub(min_change_sats)
 }
 
 impl Drop for Node {
@@ -3154,6 +3309,41 @@ impl_writeable_tlv_based!(NodeMetrics, {
 	(10, _legacy_latest_channel_monitor_archival_height, (legacy, u32, |_| Ok(()), |_: &NodeMetrics| None::<Option<u32>> )),
 });
 
+/// Whether we trust the given peer not to double-spend funds it contributes to a channel before
+/// they confirm, i.e., whether we accept zero-conf channels from it.
+pub(crate) fn trusts_peer_0conf(
+	config: &Config, liquidity_source: &LiquiditySource<Arc<Logger>>, node_id: &PublicKey,
+) -> bool {
+	config.trusted_peers_0conf.contains(node_id)
+		|| liquidity_source.get_lsp_trust_0conf(node_id) == Some(true)
+}
+
+/// Keeps splices on a zero-conf channel zero-conf where it is safe to do so, as
+/// [`zero_conf_splice_min_depth_update`] says.
+///
+/// A channel whose splice depths the LSPS2 service sets, i.e., one of its client channels, is
+/// left to it.
+pub(crate) fn apply_zero_conf_splice_min_depths(
+	channel_manager: &ChannelManager, channel: &LdkChannelDetails, trusts_peer_0conf: bool,
+	config: &Config, liquidity_source: &LiquiditySource<Arc<Logger>>,
+) -> Result<(), lightning::util::errors::APIError> {
+	if liquidity_source.lsps2_service().sets_splice_min_depths(channel) {
+		return Ok(());
+	}
+	let Some(update) = zero_conf_splice_min_depth_update(
+		channel.confirmations_required,
+		trusts_peer_0conf,
+		config,
+	) else {
+		return Ok(());
+	};
+	channel_manager.update_partial_channel_config(
+		&channel.counterparty.node_id,
+		&[channel.channel_id],
+		&update,
+	)
+}
+
 pub(crate) fn total_anchor_channels_reserve_sats(
 	channel_manager: &ChannelManager, config: &Config,
 ) -> u64 {
@@ -3255,5 +3445,77 @@ mod tests {
 		assert_eq!(new.latest_fee_rate_cache_update_timestamp, Some(1_200));
 		assert_eq!(new.latest_pathfinding_scores_sync_timestamp, Some(1_300));
 		assert_eq!(new.latest_node_announcement_broadcast_timestamp, Some(2_000));
+	}
+
+	fn test_p2wpkh_script(seed: u8) -> bitcoin::ScriptBuf {
+		use bitcoin::hashes::Hash;
+		bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([seed; 20]))
+	}
+
+	/// A contribution spending a 100,000 sat coin, with the given change, whose fee of 1,001 sats
+	/// at 1,000 sat/kwu may rise up to `max_feerate_sat_per_kwu`.
+	fn test_splice_in_contribution(
+		change_sat: Option<u64>, max_feerate_sat_per_kwu: u64,
+	) -> FundingContribution {
+		let prevtx = bitcoin::Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: bitcoin::absolute::LockTime::ZERO,
+			input: vec![bitcoin::TxIn::default()],
+			output: vec![bitcoin::TxOut {
+				value: Amount::from_sat(100_000),
+				script_pubkey: test_p2wpkh_script(1),
+			}],
+		};
+		let change_output = change_sat.map(|change_sat| bitcoin::TxOut {
+			value: Amount::from_sat(change_sat),
+			script_pubkey: test_p2wpkh_script(2),
+		});
+		crate::wallet::test_utils::test_funding_contribution_with_parts(
+			1_001,
+			1_000,
+			max_feerate_sat_per_kwu,
+			&[prevtx],
+			&[],
+			change_output.as_ref(),
+		)
+	}
+
+	#[test]
+	fn max_wallet_spend_without_change_is_all_inputs() {
+		assert_eq!(max_wallet_spend_sats(&test_splice_in_contribution(None, 1_500)), 100_000);
+	}
+
+	#[test]
+	fn max_wallet_spend_holds_back_change_for_a_higher_fee() {
+		// At 1.5 times the feerate, the fee of 1,001 sats may rise by 500.5 sats, rounded up.
+		assert_eq!(
+			max_wallet_spend_sats(&test_splice_in_contribution(Some(10_000), 1_500)),
+			100_000 - 10_000 + 501
+		);
+		// Without room to raise the feerate, all of the change comes back.
+		assert_eq!(
+			max_wallet_spend_sats(&test_splice_in_contribution(Some(10_000), 1_000)),
+			100_000 - 10_000
+		);
+	}
+
+	#[test]
+	fn max_wallet_spend_counts_change_left_below_dust_as_spent() {
+		let dust_limit_sat = test_p2wpkh_script(2).minimal_non_dust().to_sat();
+		// Change left at the dust limit after the higher fee is kept.
+		assert_eq!(
+			max_wallet_spend_sats(&test_splice_in_contribution(Some(501 + dust_limit_sat), 1_500)),
+			100_000 - dust_limit_sat
+		);
+		// Below it, the change is dropped and spent along with the inputs.
+		assert_eq!(
+			max_wallet_spend_sats(&test_splice_in_contribution(
+				Some(501 + dust_limit_sat - 1),
+				1_500
+			)),
+			100_000
+		);
+		// So is change that can't even cover the higher fee.
+		assert_eq!(max_wallet_spend_sats(&test_splice_in_contribution(Some(400), 1_500)), 100_000);
 	}
 }

@@ -54,8 +54,8 @@ pub use lightning_liquidity::lsps1::msgs::{
 };
 pub use lightning_liquidity::lsps2::msgs::LSPS2OpeningFeeParams;
 use lightning_types::features::{
-	ChannelTypeFeatures as LdkChannelTypeFeatures, InitFeatures as LdkInitFeatures,
-	NodeFeatures as LdkNodeFeatures,
+	ChannelFeatures as LdkChannelFeatures, ChannelTypeFeatures as LdkChannelTypeFeatures,
+	InitFeatures as LdkInitFeatures, NodeFeatures as LdkNodeFeatures,
 };
 pub use lightning_types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
 pub use lightning_types::string::UntrustedString;
@@ -2011,7 +2011,7 @@ impl NodeFeatures {
 
 	/// Returns the BOLT 9 big-endian encoded representation of these features.
 	pub fn to_bytes(&self) -> Vec<u8> {
-		self.inner.encode()
+		self.inner.le_flags().iter().rev().copied().collect()
 	}
 
 	/// Whether this node's `node_announcement` advertises support for `option_data_loss_protect`.
@@ -2293,6 +2293,32 @@ impl From<LdkNodeFeatures> for NodeFeatures {
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Object)]
 #[uniffi::export(Debug, Eq)]
+pub struct ChannelFeatures {
+	pub(crate) inner: LdkChannelFeatures,
+}
+
+#[uniffi::export]
+impl ChannelFeatures {
+	/// Constructs channel features from big-endian BOLT 9 encoded bytes.
+	#[uniffi::constructor]
+	pub fn from_bytes(bytes: &[u8]) -> Self {
+		Self { inner: LdkChannelFeatures::from_be_bytes(bytes.to_vec()) }
+	}
+
+	/// Returns the BOLT 9 big-endian encoded representation of these features.
+	pub fn to_bytes(&self) -> Vec<u8> {
+		self.inner.le_flags().iter().rev().copied().collect()
+	}
+}
+
+impl From<LdkChannelFeatures> for ChannelFeatures {
+	fn from(features: LdkChannelFeatures) -> Self {
+		Self { inner: features }
+	}
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Object)]
+#[uniffi::export(Debug, Eq)]
 pub struct ChannelTypeFeatures {
 	pub(crate) inner: LdkChannelTypeFeatures,
 }
@@ -2403,7 +2429,7 @@ impl InitFeatures {
 
 	/// Returns the BOLT 9 big-endian encoded representation of these features.
 	pub fn to_bytes(&self) -> Vec<u8> {
-		self.inner.encode()
+		self.inner.le_flags().iter().rev().copied().collect()
 	}
 
 	/// Whether the peer's `init` message advertises support for `option_static_remotekey`.
@@ -2689,6 +2715,19 @@ mod tests {
 
 	use super::*;
 
+	#[test]
+	fn test_feature_bytes_roundtrip() {
+		for bytes in [vec![], vec![2], vec![0x80, 0, 0, 0, 0, 0, 0], vec![1; 126]] {
+			let node_features = NodeFeatures::from_bytes(&bytes);
+			assert_eq!(node_features.to_bytes(), bytes);
+			assert_eq!(NodeFeatures::from_bytes(&node_features.to_bytes()), node_features);
+
+			let init_features = InitFeatures::from_bytes(&bytes);
+			assert_eq!(init_features.to_bytes(), bytes);
+			assert_eq!(InitFeatures::from_bytes(&init_features.to_bytes()), init_features);
+		}
+	}
+
 	fn create_test_bolt11_invoice() -> (LdkBolt11Invoice, Bolt11Invoice) {
 		let invoice_string = "lnbc1pn8g249pp5f6ytj32ty90jhvw69enf30hwfgdhyymjewywcmfjevflg6s4z86qdqqcqzzgxqyz5vqrzjqwnvuc0u4txn35cafc7w94gxvq5p3cu9dd95f7hlrh0fvs46wpvhdfjjzh2j9f7ye5qqqqryqqqqthqqpysp5mm832athgcal3m7h35sc29j63lmgzvwc5smfjh2es65elc2ns7dq9qrsgqu2xcje2gsnjp0wn97aknyd3h58an7sjj6nhcrm40846jxphv47958c6th76whmec8ttr2wmg6sxwchvxmsc00kqrzqcga6lvsf9jtqgqy5yexa";
 		let ldk_invoice: LdkBolt11Invoice = invoice_string.parse().unwrap();
@@ -2759,6 +2798,23 @@ mod tests {
 		let wrapped_invoice = Bolt12Invoice { inner: ldk_invoice.clone() };
 
 		(ldk_invoice, wrapped_invoice)
+	}
+
+	#[test]
+	fn all_networks_roundtrip_through_ffi() {
+		use uniffi::{Lift, Lower};
+
+		for network in [
+			Network::Bitcoin,
+			Network::Testnet,
+			Network::Testnet4,
+			Network::Signet,
+			Network::Regtest,
+		] {
+			let lowered = <Network as Lower<crate::UniFfiTag>>::lower(network);
+			let lifted = <Network as Lift<crate::UniFfiTag>>::try_lift(lowered).unwrap();
+			assert_eq!(lifted, network);
+		}
 	}
 
 	#[test]

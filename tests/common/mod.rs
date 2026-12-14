@@ -39,8 +39,6 @@ use electrsd::corepc_node::{Client as BitcoindClient, Node as BitcoinD};
 use electrsd::electrum_client::ElectrumApi;
 use electrsd::{corepc_node, ElectrsD};
 use ldk_node::bip39::{Mnemonic, WordCount};
-#[cfg(feature = "chain-electrum")]
-use ldk_node::config::ElectrumSyncConfig;
 #[cfg(feature = "chain-esplora")]
 use ldk_node::config::EsploraSyncConfig;
 use ldk_node::config::{AsyncPaymentsRole, Config};
@@ -390,8 +388,6 @@ pub(crate) fn random_chain_source<'a>(
 		let mut sources = Vec::new();
 		#[cfg(feature = "chain-esplora")]
 		sources.push("ESPLORA".to_string());
-		#[cfg(feature = "chain-electrum")]
-		sources.push("ELECTRUM".to_string());
 		#[cfg(feature = "chain-bitcoind")]
 		{
 			sources.push("BITCOIND_RPC".to_string());
@@ -405,11 +401,6 @@ pub(crate) fn random_chain_source<'a>(
 		"ESPLORA" => {
 			println!("Randomly setting up Esplora chain syncing...");
 			TestChainSource::Esplora(electrsd)
-		},
-		#[cfg(feature = "chain-electrum")]
-		"ELECTRUM" => {
-			println!("Randomly setting up Electrum chain syncing...");
-			TestChainSource::Electrum(electrsd)
 		},
 		#[cfg(feature = "chain-bitcoind")]
 		"BITCOIND_RPC" => {
@@ -661,8 +652,6 @@ async fn settle_force_close_balance<E: ElectrumApi>(
 pub(crate) enum TestChainSource<'a> {
 	#[cfg(feature = "chain-esplora")]
 	Esplora(&'a ElectrsD),
-	#[cfg(feature = "chain-electrum")]
-	Electrum(&'a ElectrsD),
 	#[cfg(feature = "chain-bitcoind")]
 	BitcoindRpcSync(&'a BitcoinD),
 	#[cfg(feature = "chain-bitcoind")]
@@ -751,17 +740,6 @@ pub(crate) fn configure_chain_source(
 				sync_config.full_scan_stop_gap = full_scan_stop_gap;
 			}
 			builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
-		},
-		#[cfg(feature = "chain-electrum")]
-		TestChainSource::Electrum(electrsd) => {
-			let electrum_url = format!("tcp://{}", electrsd.electrum_url);
-			let mut sync_config = ElectrumSyncConfig::default();
-			sync_config.background_sync_config = None;
-			sync_config.force_wallet_full_scan = config.force_wallet_full_scan;
-			if let Some(full_scan_stop_gap) = config.full_scan_stop_gap {
-				sync_config.full_scan_stop_gap = full_scan_stop_gap;
-			}
-			builder.set_chain_source_electrum(electrum_url.clone(), Some(sync_config));
 		},
 		#[cfg(feature = "chain-bitcoind")]
 		TestChainSource::BitcoindRpcSync(bitcoind) => {
@@ -1926,7 +1904,8 @@ pub(crate) async fn do_channel_full_cycle<E: ElectrumApi>(
 		+ manual_cltv_amount_msat
 		+ determined_amount_msat
 		+ keysend_amount_msat)
-		/ 1000 - splice_out_sat;
+		/ 1000
+		- splice_out_sat;
 	let node_a_upper_bound_sat =
 		(premine_amount_sat - funding_amount_sat) + (funding_amount_sat - sum_of_all_payments_sat);
 	let node_a_lower_bound_sat = node_a_upper_bound_sat - onchain_fee_buffer_sat;
@@ -2080,7 +2059,8 @@ impl TestSyncStoreInner {
 	) -> lightning::io::Result<Vec<String>> {
 		let fs_res = KVStore::list(&self.fs_store, primary_namespace, secondary_namespace).await;
 		#[cfg(feature = "storage-sqlite")]
-		let sqlite_res = KVStore::list(&self.sqlite_store, primary_namespace, secondary_namespace).await;
+		let sqlite_res =
+			KVStore::list(&self.sqlite_store, primary_namespace, secondary_namespace).await;
 		let test_res =
 			KVStore::list(&self.test_store, primary_namespace, secondary_namespace).await;
 
