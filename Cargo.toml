@@ -249,6 +249,11 @@ harness = false
 #lightning = { path = "../rust-lightning/lightning" }
 #lightning-invoice = { path = "../rust-lightning/lightning-invoice" }
 
+# ConfigBuilder::call_timeout exists only on the electrum-client fork. A crate that builds LDK Node
+# with chain-electrum needs this patch too.
+[patch.crates-io]
+electrum-client = { git = "https://github.com/amackillop/rust-electrum-client", rev = "7d38b810f7f66cf4f2c7d11e4aae87985bc4537f" }
+
 # bitcoin-payment-instructions depends on upstream rust-lightning itself. A crate that builds LDK
 # Node with unified-payments needs this patch too.
 [patch."https://github.com/lightningdevkit/rust-lightning"]

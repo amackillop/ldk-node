@@ -521,11 +521,12 @@ impl ElectrumRuntimeClient {
 		server_url: String, sync_config: ElectrumSyncConfig, runtime: Arc<Runtime>,
 		logger: Arc<Logger>,
 	) -> Result<Self, Error> {
+		let per_request_timeout =
+			Duration::from_secs(sync_config.timeouts_config.per_request_timeout_secs as u64);
 		let electrum_config = ElectrumConfigBuilder::new()
 			.retry(ELECTRUM_CLIENT_NUM_RETRIES)
-			.timeout(Some(Duration::from_secs(
-				sync_config.timeouts_config.per_request_timeout_secs as u64,
-			)))
+			.timeout(Some(per_request_timeout))
+			.call_timeout(Some(per_request_timeout))
 			.build();
 
 		let electrum_client = Arc::new(
