@@ -2490,85 +2490,137 @@ impl Node {
 		splice_amount: FundingAmount, min_fee_rate: Option<bitcoin::FeeRate>,
 		max_fee_rate: Option<bitcoin::FeeRate>,
 	) -> Result<(), Error> {
-		let open_channels =
-			self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
-		if let Some(channel_details) =
-			open_channels.iter().find(|c| c.user_channel_id == user_channel_id.0)
-		{
-			if let FundingAmount::Exact { amount_sats } = &splice_amount {
-				if *amount_sats > channel_details.next_splice_out_maximum_sat {
-					return Err(Error::ChannelSplicingFailed);
-				}
-			}
+		let channel_details = self.splice_channel_details(user_channel_id, counterparty_node_id)?;
+		let SpliceOut { funding_template, output, feerate, max_feerate } = self.build_splice_out(
+			&channel_details,
+			address,
+			splice_amount,
+			min_fee_rate,
+			max_fee_rate,
+		)?;
+		let contribution =
+			funding_template.splice_out(vec![output], feerate, max_feerate).map_err(|e| {
+				log_error!(self.logger, "Failed to splice channel: {}", e);
+				Error::ChannelSplicingFailed
+			})?;
 
-			self.wallet.parse_and_validate_address(address)?;
+		self.channel_manager
+			.funding_contributed(
+				&channel_details.channel_id,
+				&counterparty_node_id,
+				contribution,
+				None,
+			)
+			.map_err(|e| {
+				log_error!(self.logger, "Failed to splice channel: {:?}", e);
+				Error::ChannelSplicingFailed
+			})
+	}
 
-			let min_feerate = min_fee_rate.unwrap_or_else(|| {
-				self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding)
-			});
-			let max_feerate = self.checked_splice_max_feerate(min_feerate, max_fee_rate)?;
-
-			let funding_template = self
-				.channel_manager
-				.splice_channel(&channel_details.channel_id, &counterparty_node_id)
-				.map_err(|e| {
-					log_error!(self.logger, "Failed to splice channel: {:?}", e);
-					Error::ChannelSplicingFailed
-				})?;
-
-			if funding_template.prior_contribution().is_some() {
+	fn splice_channel_details(
+		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
+	) -> Result<LdkChannelDetails, Error> {
+		self.channel_manager
+			.list_channels_with_counterparty(&counterparty_node_id)
+			.into_iter()
+			.find(|c| c.user_channel_id == user_channel_id.0)
+			.ok_or_else(|| {
 				log_error!(
 					self.logger,
-					"Failed to splice channel: a prior splice contribution is pending; use bump_channel_funding_fee to bump its fee"
+					"Channel not found for user_channel_id {} and counterparty {}",
+					user_channel_id,
+					counterparty_node_id
 				);
+				Error::ChannelSplicingFailed
+			})
+	}
+
+	/// Must stay free of side effects: [`Node::max_splice_out_amount`] calls it as a query.
+	fn build_splice_out(
+		&self, channel_details: &LdkChannelDetails, address: &Address,
+		splice_amount: FundingAmount, min_fee_rate: Option<bitcoin::FeeRate>,
+		max_fee_rate: Option<bitcoin::FeeRate>,
+	) -> Result<SpliceOut, Error> {
+		if let FundingAmount::Exact { amount_sats } = &splice_amount {
+			if *amount_sats > channel_details.next_splice_out_maximum_sat {
 				return Err(Error::ChannelSplicingFailed);
 			}
+		}
 
-			let feerate =
-				splice_bid_feerate(min_feerate, max_feerate, funding_template.min_rbf_feerate());
+		self.wallet.parse_and_validate_address(address)?;
 
-			let script_pubkey = address.script_pubkey();
-			let output = match splice_amount {
-				FundingAmount::Exact { amount_sats } => {
-					bitcoin::TxOut { value: Amount::from_sat(amount_sats), script_pubkey }
-				},
-				FundingAmount::Max => max_splice_out_output(
-					&funding_template,
-					script_pubkey,
-					Amount::from_sat(channel_details.next_splice_out_maximum_sat),
-					feerate,
-				)
-				.map_err(|e| {
-					log_error!(self.logger, "Failed to calculate maximum splice output: {}", e);
-					Error::ChannelSplicingFailed
-				})?,
-			};
-			let contribution =
-				funding_template.splice_out(vec![output], feerate, max_feerate).map_err(|e| {
-					log_error!(self.logger, "Failed to splice channel: {}", e);
-					Error::ChannelSplicingFailed
-				})?;
+		let min_feerate = min_fee_rate.unwrap_or_else(|| {
+			self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding)
+		});
+		let max_feerate = self.checked_splice_max_feerate(min_feerate, max_fee_rate)?;
 
-			self.channel_manager
-				.funding_contributed(
-					&channel_details.channel_id,
-					&counterparty_node_id,
-					contribution,
-					None,
-				)
-				.map_err(|e| {
-					log_error!(self.logger, "Failed to splice channel: {:?}", e);
-					Error::ChannelSplicingFailed
-				})
-		} else {
+		let counterparty_node_id = channel_details.counterparty.node_id;
+		let funding_template = self
+			.channel_manager
+			.splice_channel(&channel_details.channel_id, &counterparty_node_id)
+			.map_err(|e| {
+				log_error!(self.logger, "Failed to splice channel: {:?}", e);
+				Error::ChannelSplicingFailed
+			})?;
+
+		if funding_template.prior_contribution().is_some() {
 			log_error!(
 				self.logger,
-				"Channel not found for user_channel_id {} and counterparty {}",
-				user_channel_id,
-				counterparty_node_id
+				"Failed to splice channel: a prior splice contribution is pending; use bump_channel_funding_fee to bump its fee"
 			);
-			Err(Error::ChannelSplicingFailed)
+			return Err(Error::ChannelSplicingFailed);
 		}
+
+		let feerate =
+			splice_bid_feerate(min_feerate, max_feerate, funding_template.min_rbf_feerate());
+
+		let script_pubkey = address.script_pubkey();
+		let output = match splice_amount {
+			FundingAmount::Exact { amount_sats } => {
+				bitcoin::TxOut { value: Amount::from_sat(amount_sats), script_pubkey }
+			},
+			FundingAmount::Max => max_splice_out_output(
+				&funding_template,
+				script_pubkey,
+				Amount::from_sat(channel_details.next_splice_out_maximum_sat),
+				feerate,
+			)
+			.map_err(|e| {
+				log_error!(self.logger, "Failed to calculate maximum splice output: {}", e);
+				Error::ChannelSplicingFailed
+			})?,
+		};
+		Ok(SpliceOut { funding_template, output, feerate, max_feerate })
+	}
+
+	/// Returns the value [`Node::splice_out_max`] would send to `address` from the channel with the
+	/// same arguments, which [`Node::splice_out`] accepts as its amount.
+	///
+	/// `min_fee_rate` and `max_fee_rate` have the same meaning as in [`Node::splice_out`]. Like
+	/// [`Node::splice_out_max`], this fails with [`NodeError::ChannelSplicingFailed`] if the channel
+	/// is not found or cannot be spliced now, while a splice contribution of ours can still be
+	/// replaced, or if the channel cannot cover the fee and a non-dust output; with
+	/// [`NodeError::InvalidAddress`] if `address` is for another network; and with
+	/// [`NodeError::InvalidFeeRate`] if `max_fee_rate` is below the minimum.
+	///
+	/// The amount is read from the channel's current state and feerates; a later change to either
+	/// can make a splice-out of it fail.
+	pub fn max_splice_out_amount(
+		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey, address: &Address,
+		min_fee_rate: Option<FfiFeeRate>, max_fee_rate: Option<FfiFeeRate>,
+	) -> Result<u64, Error> {
+		if !*self.is_running.read().expect("lock") {
+			return Err(Error::NotRunning);
+		}
+		let channel_details = self.splice_channel_details(user_channel_id, counterparty_node_id)?;
+		let SpliceOut { output, .. } = self.build_splice_out(
+			&channel_details,
+			address,
+			FundingAmount::Max,
+			maybe_map_fee_rate_opt(min_fee_rate),
+			maybe_map_fee_rate_opt(max_fee_rate),
+		)?;
+		Ok(output.value.to_sat())
 	}
 
 	/// Fee-bumps the pending splice on a channel by replacing its in-flight funding transaction
@@ -3137,6 +3189,14 @@ impl Node {
 			| gossip_features
 			| self.liquidity_source.liquidity_manager().provided_node_features()
 	}
+}
+
+/// Not yet contributed.
+struct SpliceOut {
+	funding_template: FundingTemplate,
+	output: bitcoin::TxOut,
+	feerate: bitcoin::FeeRate,
+	max_feerate: bitcoin::FeeRate,
 }
 
 // TODO: Replace this helper with upstream LDK drain-output construction so the contribution

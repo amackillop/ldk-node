@@ -4728,6 +4728,104 @@ async fn max_fee_rate_bounds_a_splice_and_its_bump() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_out_of_the_reported_maximum_confirms() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
+
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![
+			node_a.onchain_payment().new_address().unwrap(),
+			node_b.onchain_payment().new_address().unwrap(),
+		],
+		Amount::from_sat(1_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	open_channel(&node_a, &node_b, 500_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	let user_channel_id_a = expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	let address = node_a.onchain_payment().new_address().unwrap();
+	let fee_rate = FeeRate::from_sat_per_vb(2).unwrap();
+	let maximum_sat = node_a
+		.max_splice_out_amount(
+			&user_channel_id_a,
+			node_b.node_id(),
+			&address,
+			Some(fee_rate.into()),
+			None,
+		)
+		.unwrap();
+	let channel = node_a.list_channels().remove(0);
+	assert!(maximum_sat < channel.next_splice_out_maximum_sat);
+
+	let higher_fee_rate = FeeRate::from_sat_per_vb(20).unwrap();
+	let maximum_at_higher_rate_sat = node_a
+		.max_splice_out_amount(
+			&user_channel_id_a,
+			node_b.node_id(),
+			&address,
+			Some(higher_fee_rate.into()),
+			None,
+		)
+		.unwrap();
+	assert!(maximum_at_higher_rate_sat < maximum_sat);
+
+	assert_eq!(
+		node_a.splice_out(
+			&user_channel_id_a,
+			node_b.node_id(),
+			&address,
+			maximum_sat + 1,
+			Some(fee_rate.into()),
+			None
+		),
+		Err(NodeError::ChannelSplicingFailed)
+	);
+
+	node_a
+		.splice_out(
+			&user_channel_id_a,
+			node_b.node_id(),
+			&address,
+			maximum_sat,
+			Some(fee_rate.into()),
+			None,
+		)
+		.unwrap();
+	let splice_txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
+	wait_for_tx(&electrsd.client, splice_txo.txid).await;
+
+	let splice_tx = electrsd.client.transaction_get(&splice_txo.txid).unwrap();
+	let paid_sat: Vec<u64> = splice_tx
+		.output
+		.iter()
+		.filter(|output| output.script_pubkey == address.script_pubkey())
+		.map(|output| output.value.to_sat())
+		.collect();
+	assert_eq!(paid_sat, vec![maximum_sat]);
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+	assert_eq!(node_a.list_channels()[0].funding_txo, Some(splice_txo));
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn splice_out_bump_fee_does_not_spend_anchor_reserve() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd_for_splice_rbf();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);

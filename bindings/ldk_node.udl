@@ -100,6 +100,8 @@ interface Node {
 	[Throws=NodeError]
 	void splice_out_max([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, [ByRef]Address address, FeeRate? min_fee_rate, FeeRate? max_fee_rate);
 	[Throws=NodeError]
+	u64 max_splice_out_amount([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, [ByRef]Address address, FeeRate? min_fee_rate, FeeRate? max_fee_rate);
+	[Throws=NodeError]
 	void bump_channel_funding_fee([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, FeeRate? min_fee_rate, FeeRate? max_fee_rate);
 	[Throws=NodeError]
 	void close_channel([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id);
