@@ -86,13 +86,14 @@ where
 
 /// Represents the configuration of the LSPS2 service.
 ///
-/// A buy from a client that already has a channel with us is served by splicing the liquidity into
-/// that channel rather than opening another, if the client supports splicing, the trust model is
-/// LSP-trusts-client, and the client's advertised `max_htlc_value_in_flight_msat` carries the
-/// payment, which no splice changes. A buy whose only channel is not yet usable, or whose HTLCs in
-/// flight leave no room for the payment within that limit, waits for it. Otherwise a new
-/// channel is opened beside it, as for a client without one, or the payment is failed back, as
-/// [`LSPS2ServiceConfig::splice_fallback`] says.
+/// Unless [`LSPS2ServiceConfig::existing_client_buys`] says to open a channel, a buy from a client
+/// that already has a channel with us is served by splicing the liquidity into that channel rather
+/// than opening another, if the client supports splicing, the trust model is LSP-trusts-client,
+/// and the client's advertised `max_htlc_value_in_flight_msat` carries the payment, which no
+/// splice changes. A buy whose only channel is not yet usable, or whose HTLCs in flight leave no
+/// room for the payment within that limit, waits for it. Otherwise a new channel is opened beside
+/// it, as for a client without one, or the payment is failed back, as `existing_client_buys` says.
+/// A splice we alone contribute to on an LSPS2 client channel locks at zero confirmations.
 ///
 /// See [bLIP-52 / LSPS2] for more information.
 ///
@@ -156,38 +157,44 @@ pub struct LSPS2ServiceConfig {
 	/// Minimum confirmations required before sending `splice_locked` for a splice the client
 	/// contributes inputs or outputs to on an LSPS2 client channel.
 	pub inbound_splice_min_depth: u32,
-	/// Minimum confirmations required before sending `splice_locked` for a splice the service
-	/// contributes inputs or outputs to on an LSPS2 client channel. Set to `0` for zero-conf
-	/// LSPS2 splice-ins while keeping non-client routing channels at their defaults; an RBF of a
-	/// client's splice still locks at one confirmation at least.
-	pub outbound_splice_min_depth: u32,
 	/// Whether, on an LSPS2 client channel, a splice contribution of ours joins only a splice we
 	/// initiate, as LDK's `ChannelConfig::contribute_only_to_own_splices` describes. Set, a buy
 	/// waits for the client's pending splice to lock. Unset, a buy is made an RBF of that splice
 	/// where LDK allows one, which a client whose splice locks at zero confirmations refuses,
 	/// failing the buy's payment, and which locks at one confirmation at least.
 	pub contribute_only_to_own_splices: bool,
-	/// What to do with a buy from a client that has a channel with us, when the buy can't be
-	/// spliced into it: the client lacks `option_splice`, [`Self::client_trusts_lsp`] is set, or
-	/// no channel can carry the payment. A client with no channel, or only ones shutting down,
-	/// always gets one opened.
+	/// What to do with a buy from a client that already has a channel with us. A client with no
+	/// channel, or only ones shutting down, always gets one opened.
 	///
-	/// With [`LSPS2SpliceFallback::FailPayment`] and [`Self::client_trusts_lsp`] both set, every
-	/// buy from a client that has a channel fails.
-	pub splice_fallback: LSPS2SpliceFallback,
+	/// With [`Self::client_trusts_lsp`] set, no buy can be spliced, so
+	/// [`LSPS2ExistingClientBuys::SpliceOrFail`] fails every buy from a client that has a channel.
+	pub existing_client_buys: LSPS2ExistingClientBuys,
 }
 
-/// What the LSPS2 service does with a buy it can't splice into a channel the client has.
+/// What the LSPS2 service does with a buy from a client that already has a channel with us.
+///
+/// A buy can't be spliced when the client lacks `option_splice`,
+/// [`LSPS2ServiceConfig::client_trusts_lsp`] is set, or no channel can carry the payment.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
-pub enum LSPS2SpliceFallback {
-	/// Fail the buy's payment back, leaving the client one channel. A retry fails the same way
-	/// unless the reason has changed, e.g., the client reconnected signaling `option_splice`.
-	FailPayment,
-	/// Open a new channel beside the client's, as for a client without one.
+pub enum LSPS2ExistingClientBuys {
+	/// Open a new channel beside the client's, as for a client without one, without trying to
+	/// splice.
+	Open,
+	/// Splice the buy into the client's channel, or fail its payment back when it can't be
+	/// spliced, leaving the client one channel. A retry fails the same way unless the reason has
+	/// changed, e.g., the client reconnected signaling `option_splice`.
+	SpliceOrFail,
+	/// Splice the buy into the client's channel, or open a new channel beside it when it can't be
+	/// spliced.
 	#[default]
-	OpenChannel,
+	SpliceOrOpen,
 }
+
+/// The depth at which the service locks a splice it alone contributes to on an LSPS2 client
+/// channel. A spliced buy is forwarded once its splice locks, so a deeper lock would hold the
+/// buy's payment for blocks.
+const LSPS2_OUTBOUND_SPLICE_MIN_DEPTH: u32 = 0;
 
 impl<L: Deref> LSPS2ServiceLiquiditySource<L>
 where
@@ -222,7 +229,7 @@ where
 		let Some(lsps2_service) = self.lsps2_service.as_ref() else { return };
 		let settings = SpliceSettings {
 			inbound_splice_min_depth: Some(lsps2_service.service_config.inbound_splice_min_depth),
-			outbound_splice_min_depth: Some(lsps2_service.service_config.outbound_splice_min_depth),
+			outbound_splice_min_depth: Some(LSPS2_OUTBOUND_SPLICE_MIN_DEPTH),
 			contribute_only_to_own_splices: Some(
 				lsps2_service.service_config.contribute_only_to_own_splices,
 			),
@@ -1224,7 +1231,7 @@ where
 		let plan = plan_jit_liquidity(
 			peer.init_features.supports_splicing(),
 			service_config.client_trusts_lsp,
-			service_config.splice_fallback,
+			service_config.existing_client_buys,
 			buy.amt_to_forward_msat,
 			&client_channels,
 		);
@@ -1344,7 +1351,7 @@ where
 		config.channel_config.forwarding_fee_base_msat = 0;
 		config.channel_config.forwarding_fee_proportional_millionths = 0;
 		config.channel_config.inbound_splice_min_depth = service_config.inbound_splice_min_depth;
-		config.channel_config.outbound_splice_min_depth = service_config.outbound_splice_min_depth;
+		config.channel_config.outbound_splice_min_depth = LSPS2_OUTBOUND_SPLICE_MIN_DEPTH;
 		config.channel_config.contribute_only_to_own_splices =
 			service_config.contribute_only_to_own_splices;
 
@@ -1782,8 +1789,11 @@ pub(crate) enum NoSpliceReason {
 	/// The client-trusts-LSP model withholds the funding transaction until the client claims,
 	/// but LDK broadcasts a splice transaction as soon as `tx_signatures` are exchanged.
 	ClientTrustsLsp,
-	/// No channel with the client is configured with `outbound_splice_min_depth == 0`, so an
-	/// outbound splice would wait for on-chain confirmations before locking.
+	/// [`LSPS2ServiceConfig::existing_client_buys`] is [`LSPS2ExistingClientBuys::Open`].
+	ConfiguredToOpen,
+	/// No channel with the client locks our splices at zero confirmations, so a splice would hold
+	/// the buy's payment for blocks. The service sets that depth on the LSPS2 channels it opens,
+	/// but a channel the client or the operator opened keeps its own.
 	OutboundSpliceRequiresConfirmations,
 }
 
@@ -1820,25 +1830,33 @@ pub(crate) enum ClientChannelState {
 /// Chooses how to serve a buy forwarding `amt_to_forward_msat` to a client we have `channels`
 /// with.
 ///
-/// A client with no channel, or only ones shutting down, gets one opened. Otherwise we splice into
-/// a usable zero-conf-outbound channel with room for the payment (preferring channels without a
-/// negotiated splice candidate over busy ones), and wait for a pending channel that may have room
-/// or a usable one whose HTLCs in flight fill it. A buy that can't be spliced, as the client lacks
-/// `option_splice`, the service uses the client-trusts-LSP model, no channel allows zero-conf
-/// outbound splices, or no channel can carry the payment, gets a channel opened beside the
-/// client's or its payment failed back, as `splice_fallback` says. Among several channels, we
-/// prefer an idle channel, then the largest, and then the lowest channel id.
+/// A client with no channel, or only ones shutting down, gets one opened. Otherwise, as
+/// `existing_client_buys` says, we open a channel beside the client's, or splice into a usable
+/// channel with room for the payment (preferring channels without a negotiated splice candidate
+/// over busy ones), and wait for a pending channel that may have room or a usable one whose HTLCs
+/// in flight fill it. Only a channel that locks our splices at zero confirmations is spliced into
+/// or waited for. A buy that can't be spliced, as the client lacks `option_splice`, the service
+/// uses the client-trusts-LSP model, no channel locks our splices at zero confirmations, or no
+/// channel can carry the payment, gets a channel opened beside the client's or its payment failed
+/// back. Among several channels, we prefer an idle
+/// channel, then the largest, and then the lowest channel id.
 pub(crate) fn plan_jit_liquidity(
-	client_supports_splicing: bool, client_trusts_lsp: bool, splice_fallback: LSPS2SpliceFallback,
-	amt_to_forward_msat: u64, channels: &[ClientChannel],
+	client_supports_splicing: bool, client_trusts_lsp: bool,
+	existing_client_buys: LSPS2ExistingClientBuys, amt_to_forward_msat: u64,
+	channels: &[ClientChannel],
 ) -> JitLiquidityPlan {
 	if channels.iter().all(|channel| channel.state == ClientChannelState::ShuttingDown) {
 		return JitLiquidityPlan::Open;
 	}
-	let fall_back = |reason| match splice_fallback {
-		LSPS2SpliceFallback::FailPayment => JitLiquidityPlan::FailBack(reason),
-		LSPS2SpliceFallback::OpenChannel => JitLiquidityPlan::OpenBeside(reason),
+	let fall_back = |reason| match existing_client_buys {
+		LSPS2ExistingClientBuys::SpliceOrFail => JitLiquidityPlan::FailBack(reason),
+		LSPS2ExistingClientBuys::Open | LSPS2ExistingClientBuys::SpliceOrOpen => {
+			JitLiquidityPlan::OpenBeside(reason)
+		},
 	};
+	if existing_client_buys == LSPS2ExistingClientBuys::Open {
+		return fall_back(NoSpliceReason::ConfiguredToOpen);
+	}
 	if !client_supports_splicing {
 		return fall_back(NoSpliceReason::ClientLacksSplicing);
 	}
@@ -1962,11 +1980,23 @@ mod tests {
 	}
 
 	fn plan(channels: &[ClientChannel]) -> JitLiquidityPlan {
-		plan_jit_liquidity(true, false, LSPS2SpliceFallback::OpenChannel, AMOUNT_MSAT, channels)
+		plan_jit_liquidity(
+			true,
+			false,
+			LSPS2ExistingClientBuys::SpliceOrOpen,
+			AMOUNT_MSAT,
+			channels,
+		)
 	}
 
 	fn plan_failing_back(channels: &[ClientChannel]) -> JitLiquidityPlan {
-		plan_jit_liquidity(true, false, LSPS2SpliceFallback::FailPayment, AMOUNT_MSAT, channels)
+		plan_jit_liquidity(
+			true,
+			false,
+			LSPS2ExistingClientBuys::SpliceOrFail,
+			AMOUNT_MSAT,
+			channels,
+		)
 	}
 
 	#[test]
@@ -2022,7 +2052,7 @@ mod tests {
 
 	#[test]
 	fn a_client_without_option_splice_gets_a_channel_opened() {
-		let open = LSPS2SpliceFallback::OpenChannel;
+		let open = LSPS2ExistingClientBuys::SpliceOrOpen;
 		assert_eq!(
 			plan_jit_liquidity(false, false, open, AMOUNT_MSAT, &[usable(1, 100_000)]),
 			JitLiquidityPlan::OpenBeside(NoSpliceReason::ClientLacksSplicing)
@@ -2031,7 +2061,7 @@ mod tests {
 
 	#[test]
 	fn a_client_without_option_splice_gets_a_channel_opened_beside_a_pending_one() {
-		let open = LSPS2SpliceFallback::OpenChannel;
+		let open = LSPS2ExistingClientBuys::SpliceOrOpen;
 		assert_eq!(
 			plan_jit_liquidity(false, false, open, AMOUNT_MSAT, &[pending(1, 100_000)]),
 			JitLiquidityPlan::OpenBeside(NoSpliceReason::ClientLacksSplicing)
@@ -2040,7 +2070,7 @@ mod tests {
 
 	#[test]
 	fn the_client_trusts_lsp_model_opens_a_channel() {
-		let open = LSPS2SpliceFallback::OpenChannel;
+		let open = LSPS2ExistingClientBuys::SpliceOrOpen;
 		assert_eq!(
 			plan_jit_liquidity(true, true, open, AMOUNT_MSAT, &[usable(1, 100_000)]),
 			JitLiquidityPlan::OpenBeside(NoSpliceReason::ClientTrustsLsp)
@@ -2065,7 +2095,7 @@ mod tests {
 
 	#[test]
 	fn a_buy_that_cant_be_spliced_fails_back_when_so_configured() {
-		let fail_payment = LSPS2SpliceFallback::FailPayment;
+		let fail_payment = LSPS2ExistingClientBuys::SpliceOrFail;
 		let channel = usable(1, 100_000);
 		assert_eq!(
 			plan_jit_liquidity(false, false, fail_payment, AMOUNT_MSAT, &[channel]),
@@ -2105,8 +2135,8 @@ mod tests {
 	}
 
 	#[test]
-	fn the_fallback_opens_a_channel_by_default() {
-		assert_eq!(LSPS2SpliceFallback::default(), LSPS2SpliceFallback::OpenChannel);
+	fn existing_client_buys_splice_or_open_a_channel_by_default() {
+		assert_eq!(LSPS2ExistingClientBuys::default(), LSPS2ExistingClientBuys::SpliceOrOpen);
 	}
 
 	#[test]
@@ -2301,6 +2331,28 @@ mod tests {
 		assert_eq!(
 			plan(&[non_zero_conf, zero_conf]),
 			JitLiquidityPlan::Splice(zero_conf.channel_id)
+		);
+	}
+
+	#[test]
+	fn configured_to_open_opens_beside_a_channel_it_could_splice_into() {
+		let open = LSPS2ExistingClientBuys::Open;
+		for channel in [usable(1, 100_000), pending(1, 100_000)] {
+			assert_eq!(
+				plan_jit_liquidity(true, false, open, AMOUNT_MSAT, &[channel]),
+				JitLiquidityPlan::OpenBeside(NoSpliceReason::ConfiguredToOpen)
+			);
+		}
+	}
+
+	#[test]
+	fn configured_to_open_leaves_a_client_without_a_channel_one_opened() {
+		let open = LSPS2ExistingClientBuys::Open;
+		let closing = with_state(1, 100_000, ClientChannelState::ShuttingDown);
+		assert_eq!(plan_jit_liquidity(true, false, open, AMOUNT_MSAT, &[]), JitLiquidityPlan::Open);
+		assert_eq!(
+			plan_jit_liquidity(true, false, open, AMOUNT_MSAT, &[closing]),
+			JitLiquidityPlan::Open
 		);
 	}
 

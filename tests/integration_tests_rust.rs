@@ -45,7 +45,7 @@ use ldk_node::config::{
 	ADDRESS_POOL_SIZE, DEFAULT_FULL_SCAN_STOP_GAP,
 };
 use ldk_node::entropy::NodeEntropy;
-use ldk_node::liquidity::{LSPS2ServiceConfig, LSPS2SpliceFallback};
+use ldk_node::liquidity::{LSPS2ExistingClientBuys, LSPS2ServiceConfig};
 use ldk_node::payment::{
 	ConfirmationStatus, ForwardedPaymentId, PayerProofOptions, PaymentDetails, PaymentDirection,
 	PaymentKind, PaymentStatus, TransactionType, UnifiedPaymentResult,
@@ -8717,9 +8717,8 @@ async fn do_lsps2_client_service_integration(client_trusts_lsp: bool) {
 		client_trusts_lsp,
 		disable_client_reserve: false,
 		inbound_splice_min_depth: 6,
-		outbound_splice_min_depth: 0,
 		contribute_only_to_own_splices: false,
-		splice_fallback: LSPS2SpliceFallback::OpenChannel,
+		existing_client_buys: LSPS2ExistingClientBuys::SpliceOrOpen,
 	};
 
 	let service_config = random_config();
@@ -9105,9 +9104,8 @@ async fn bolt12_lsps2_client_service_integration() {
 		client_trusts_lsp: true,
 		disable_client_reserve: false,
 		inbound_splice_min_depth: 6,
-		outbound_splice_min_depth: 0,
 		contribute_only_to_own_splices: false,
-		splice_fallback: LSPS2SpliceFallback::OpenChannel,
+		existing_client_buys: LSPS2ExistingClientBuys::SpliceOrOpen,
 	};
 
 	let service_config = random_config();
@@ -9604,9 +9602,8 @@ async fn do_lsps2_service_enforces_max_client_to_self_delay(
 		client_trusts_lsp: false,
 		disable_client_reserve: false,
 		inbound_splice_min_depth: 6,
-		outbound_splice_min_depth: 0,
 		contribute_only_to_own_splices: false,
-		splice_fallback: LSPS2SpliceFallback::OpenChannel,
+		existing_client_buys: LSPS2ExistingClientBuys::SpliceOrOpen,
 	};
 
 	let service_config = random_config();
@@ -9702,9 +9699,8 @@ async fn lsps2_client_trusts_lsp() {
 		client_trusts_lsp: true,
 		disable_client_reserve: false,
 		inbound_splice_min_depth: 6,
-		outbound_splice_min_depth: 0,
 		contribute_only_to_own_splices: false,
-		splice_fallback: LSPS2SpliceFallback::OpenChannel,
+		existing_client_buys: LSPS2ExistingClientBuys::SpliceOrOpen,
 	};
 
 	let service_config = random_config();
@@ -9881,9 +9877,8 @@ async fn lsps2_lsp_trusts_client_but_client_does_not_claim() {
 		client_trusts_lsp: false,
 		disable_client_reserve: false,
 		inbound_splice_min_depth: 6,
-		outbound_splice_min_depth: 0,
 		contribute_only_to_own_splices: false,
-		splice_fallback: LSPS2SpliceFallback::OpenChannel,
+		existing_client_buys: LSPS2ExistingClientBuys::SpliceOrOpen,
 	};
 
 	let service_config = random_config();
@@ -10005,7 +10000,7 @@ async fn setup_lsps2_nodes<S: PaginatedKVStore + Send + Sync + 'static>(
 		service_funds_sat,
 		client_trusts_0conf,
 		Lsps2Channels::Anchors,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		None,
 	)
 	.await
@@ -10044,8 +10039,8 @@ impl Lsps2Channels {
 /// `service_logs` if given.
 async fn setup_lsps2_nodes_with<S: PaginatedKVStore + Send + Sync + 'static>(
 	bitcoind: &BitcoinD, electrsd: &ElectrsD, service_store: S, service_funds_sat: u64,
-	client_trusts_0conf: bool, channels: Lsps2Channels, splice_fallback: LSPS2SpliceFallback,
-	service_logs: Option<Arc<CollectingLogWriter>>,
+	client_trusts_0conf: bool, channels: Lsps2Channels,
+	existing_client_buys: LSPS2ExistingClientBuys, service_logs: Option<Arc<CollectingLogWriter>>,
 ) -> (TestNode, TestNode, TestNode) {
 	let (service_node, client_node, payer_node, _) = setup_lsps2_nodes_with_client_config(
 		bitcoind,
@@ -10054,7 +10049,7 @@ async fn setup_lsps2_nodes_with<S: PaginatedKVStore + Send + Sync + 'static>(
 		service_funds_sat,
 		client_trusts_0conf,
 		channels,
-		splice_fallback,
+		existing_client_buys,
 		service_logs,
 	)
 	.await;
@@ -10064,8 +10059,8 @@ async fn setup_lsps2_nodes_with<S: PaginatedKVStore + Send + Sync + 'static>(
 /// Like [`setup_lsps2_nodes_with`], also returning the client's config.
 async fn setup_lsps2_nodes_with_client_config<S: PaginatedKVStore + Send + Sync + 'static>(
 	bitcoind: &BitcoinD, electrsd: &ElectrsD, service_store: S, service_funds_sat: u64,
-	client_trusts_0conf: bool, channels: Lsps2Channels, splice_fallback: LSPS2SpliceFallback,
-	service_logs: Option<Arc<CollectingLogWriter>>,
+	client_trusts_0conf: bool, channels: Lsps2Channels,
+	existing_client_buys: LSPS2ExistingClientBuys, service_logs: Option<Arc<CollectingLogWriter>>,
 ) -> (TestNode, TestNode, TestNode, TestConfig) {
 	let spliceable = channels.spliceable();
 
@@ -10082,9 +10077,8 @@ async fn setup_lsps2_nodes_with_client_config<S: PaginatedKVStore + Send + Sync 
 		client_trusts_lsp: false,
 		disable_client_reserve: spliceable,
 		inbound_splice_min_depth: 6,
-		outbound_splice_min_depth: 0,
 		contribute_only_to_own_splices: false,
-		splice_fallback,
+		existing_client_buys,
 	};
 
 	let mut service_config = random_config();
@@ -10337,7 +10331,7 @@ async fn lsps2_client_receives_jit_payment_before_discovering_lsp() {
 			10_000_000,
 			true,
 			Lsps2Channels::Anchors,
-			LSPS2SpliceFallback::OpenChannel,
+			LSPS2ExistingClientBuys::SpliceOrOpen,
 			None,
 		)
 		.await;
@@ -10473,7 +10467,7 @@ async fn lsps2_service_splices_later_buys_into_the_clients_channel() {
 		10_000_000,
 		true,
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		None,
 	)
 	.await;
@@ -10519,7 +10513,7 @@ async fn lsps2_service_fails_payment_if_it_cannot_fund_a_splice() {
 		250_000,
 		true,
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		None,
 	)
 	.await;
@@ -10569,7 +10563,7 @@ async fn lsps2_service_splices_a_buy_above_the_channels_opening_value() {
 		10_000_000,
 		true,
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::FailPayment,
+		LSPS2ExistingClientBuys::SpliceOrFail,
 		None,
 	)
 	.await;
@@ -10608,7 +10602,7 @@ async fn lsps2_service_forwards_a_spliced_buy_after_restarting_before_the_lock()
 		10_000_000,
 		false,
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		None,
 	)
 	.await;
@@ -10781,7 +10775,7 @@ async fn lsps2_service_splices_concurrent_buys_of_a_client_one_at_a_time() {
 		10_000_000,
 		false,
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		Some(Arc::clone(&service_logs)),
 	)
 	.await;
@@ -10837,7 +10831,7 @@ async fn lsps2_service_serves_a_buy_after_the_operators_pending_splice() {
 		10_000_000,
 		false,
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		Some(Arc::clone(&service_logs)),
 	)
 	.await;
@@ -10899,7 +10893,7 @@ async fn lsps2_service_keeps_a_buy_for_an_offline_client_until_it_reconnects() {
 		10_000_000,
 		false,
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		Some(Arc::clone(&service_logs)),
 	)
 	.await;
@@ -10994,7 +10988,7 @@ async fn lsps2_service_splices_a_buy_made_while_the_jit_channel_is_pending() {
 		10_000_000,
 		false,
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		Some(Arc::clone(&service_logs)),
 	)
 	.await;
@@ -11045,7 +11039,7 @@ async fn lsps2_service_splices_two_clients_at_once_from_disjoint_inputs() {
 		10_000_000,
 		false,
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		None,
 	)
 	.await;
@@ -11132,7 +11126,7 @@ async fn lsps2_service_fails_payment_if_its_coins_are_unconfirmed() {
 		10_000_000,
 		true,
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		Some(Arc::clone(&service_logs)),
 	)
 	.await;
@@ -11174,7 +11168,7 @@ async fn lsps2_service_fails_payment_if_its_coins_are_unconfirmed() {
 #[cfg(feature = "chain-bitcoind")]
 fn build_lsps2_service_node<S: PaginatedKVStore + Send + Sync + 'static>(
 	bitcoind: &BitcoinD, electrsd: &ElectrsD, service_config: &TestConfig, service_store: S,
-	channels: Lsps2Channels, splice_fallback: LSPS2SpliceFallback,
+	channels: Lsps2Channels, existing_client_buys: LSPS2ExistingClientBuys,
 	service_logs: Option<Arc<CollectingLogWriter>>,
 ) -> TestNode {
 	let spliceable = channels.spliceable();
@@ -11191,9 +11185,8 @@ fn build_lsps2_service_node<S: PaginatedKVStore + Send + Sync + 'static>(
 		client_trusts_lsp: false,
 		disable_client_reserve: spliceable,
 		inbound_splice_min_depth: 6,
-		outbound_splice_min_depth: 0,
 		contribute_only_to_own_splices: true,
-		splice_fallback,
+		existing_client_buys,
 	};
 
 	let mut config = service_config.clone();
@@ -11227,7 +11220,7 @@ async fn lsps2_service_replays_event_on_persistence_failure() {
 		10_000_000,
 		false,
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		Some(Arc::clone(&service_logs)),
 	)
 	.await;
@@ -11292,7 +11285,7 @@ async fn lsps2_service_reconciles_orphaned_pending_splice_on_startup() {
 		&service_config,
 		service_store.clone(),
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		Some(Arc::clone(&service_logs)),
 	);
 	let client_node =
@@ -11362,7 +11355,7 @@ async fn lsps2_service_reconciles_orphaned_pending_splice_on_startup() {
 		&service_config,
 		service_store,
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		None,
 	);
 	let service_addr = service_node.listening_addresses().unwrap().first().unwrap().clone();
@@ -11393,7 +11386,7 @@ async fn lsps2_service_forwards_queued_channel_ready_after_restart_while_client_
 		&service_config,
 		service_store.clone(),
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		Some(Arc::clone(&service_logs)),
 	);
 	let client_node =
@@ -11460,7 +11453,7 @@ async fn lsps2_service_forwards_queued_channel_ready_after_restart_while_client_
 		&service_config,
 		service_store,
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		None,
 	);
 	expect_channel_ready_event!(service_node, client_node.node_id());
@@ -11490,7 +11483,7 @@ async fn lsps2_service_replayed_channel_closed_does_not_fail_retried_payment() {
 		10_000_000,
 		false,
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		Some(Arc::clone(&service_logs)),
 	)
 	.await;
@@ -11544,7 +11537,7 @@ async fn lsps2_service_splices_a_buy_while_a_direct_payment_is_in_flight() {
 		&service_config,
 		service_store,
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		Some(Arc::clone(&service_logs)),
 	);
 	let service_addr = service_node.listening_addresses().unwrap().first().unwrap().clone();
@@ -11656,7 +11649,7 @@ async fn lsps2_service_defers_buy_on_operator_splice_out_race_and_unlocks_utxo()
 		250_000,
 		false,
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		Some(Arc::clone(&service_logs)),
 	)
 	.await;
@@ -11747,7 +11740,7 @@ async fn lsps2_service_queues_buy_behind_client_splice_and_executes_automaticall
 		&service_config,
 		service_store,
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		Some(Arc::clone(&service_logs)),
 	);
 
@@ -11878,7 +11871,7 @@ async fn lsps2_service_cancels_unnegotiated_splice_on_stage_0_disconnect() {
 		250_000,
 		false,
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		Some(Arc::clone(&service_logs)),
 	)
 	.await;
@@ -11974,9 +11967,8 @@ async fn lsps2_service_cancels_unnegotiated_splice_on_peer_disconnect_mid_negoti
 		client_trusts_lsp: false,
 		disable_client_reserve: true,
 		inbound_splice_min_depth: 6,
-		outbound_splice_min_depth: 0,
 		contribute_only_to_own_splices: false,
-		splice_fallback: LSPS2SpliceFallback::OpenChannel,
+		existing_client_buys: LSPS2ExistingClientBuys::SpliceOrOpen,
 	};
 	let mut cfg = service_config.clone();
 	cfg.node_config.anchor_channels_config.enable_zero_fee_commitments = true;
@@ -12136,7 +12128,7 @@ async fn lsps2_service_fails_deferred_buy_past_valid_until_with_unknown_next_pee
 		&service_config,
 		service_store.clone(),
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		Some(Arc::clone(&service_logs)),
 	);
 	let client_node =
@@ -12230,7 +12222,7 @@ async fn lsps2_service_fails_deferred_buy_past_valid_until_with_unknown_next_pee
 		&service_config,
 		service_store,
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		Some(Arc::clone(&service_logs_after)),
 	);
 	let service_addr = service_node.listening_addresses().unwrap().first().unwrap().clone();
@@ -12253,7 +12245,7 @@ async fn lsps2_service_expires_channel_less_deferred_buy_after_restart() {
 		&service_config,
 		service_store.clone(),
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		Some(Arc::clone(&service_logs)),
 	);
 	let client_node =
@@ -12365,7 +12357,7 @@ async fn lsps2_service_expires_channel_less_deferred_buy_after_restart() {
 		&service_config,
 		service_store,
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		Some(Arc::clone(&service_logs_after)),
 	);
 	assert!(
@@ -12392,7 +12384,7 @@ async fn lsps2_service_retries_expired_buy_after_persistence_failure() {
 		&service_config,
 		service_store.clone(),
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		Some(Arc::clone(&service_logs)),
 	);
 	let client_node =
@@ -12486,7 +12478,7 @@ async fn lsps2_service_retries_expired_buy_after_persistence_failure() {
 		&service_config,
 		service_store.clone(),
 		Lsps2Channels::Spliceable,
-		LSPS2SpliceFallback::OpenChannel,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
 		Some(Arc::clone(&service_logs_after)),
 	);
 	let service_addr = service_node.listening_addresses().unwrap().first().unwrap().clone();
@@ -12521,7 +12513,7 @@ async fn lsps2_service_retries_expired_buy_after_persistence_failure() {
 
 #[cfg(feature = "chain-bitcoind")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn lsps2_service_refuses_to_splice_channel_requiring_outbound_confirmations() {
+async fn lsps2_service_opens_a_channel_beside_when_configured_not_to_splice() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
 	let service_logs = Arc::new(CollectingLogWriter::new());
@@ -12539,9 +12531,8 @@ async fn lsps2_service_refuses_to_splice_channel_requiring_outbound_confirmation
 		client_trusts_lsp: false,
 		disable_client_reserve: true,
 		inbound_splice_min_depth: 6,
-		outbound_splice_min_depth: 6,
 		contribute_only_to_own_splices: false,
-		splice_fallback: LSPS2SpliceFallback::FailPayment,
+		existing_client_buys: LSPS2ExistingClientBuys::Open,
 	};
 	let mut service_config = random_config();
 	service_config.node_config.anchor_channels_config.enable_zero_fee_commitments = true;
@@ -12598,10 +12589,17 @@ async fn lsps2_service_refuses_to_splice_channel_requiring_outbound_confirmation
 	)
 	.await;
 
-	let _ = pay_jit_invoice(&client_node, &payer_node, 30_000_000);
-	assert_logged(&service_logs, "OutboundSpliceRequiresConfirmations").await;
-	expect_event!(payer_node, PaymentFailed);
-	assert_eq!(client_node.list_channels().len(), 1);
+	open_first_confirmed_jit_channel(
+		&bitcoind,
+		&electrsd,
+		&service_node,
+		&client_node,
+		&payer_node,
+		30_000_000,
+	)
+	.await;
+	assert_logged(&service_logs, "ConfiguredToOpen").await;
+	assert_eq!(client_node.list_channels().len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -13490,9 +13488,8 @@ async fn do_lsps2_multi_lsp_picks_cheapest(
 		client_trusts_lsp: true,
 		disable_client_reserve: false,
 		inbound_splice_min_depth: 6,
-		outbound_splice_min_depth: 0,
 		contribute_only_to_own_splices: false,
-		splice_fallback: LSPS2SpliceFallback::OpenChannel,
+		existing_client_buys: LSPS2ExistingClientBuys::SpliceOrOpen,
 	};
 	let cheap_node_config = random_config();
 	setup_builder!(cheap_builder, cheap_node_config.node_config);
@@ -13517,9 +13514,8 @@ async fn do_lsps2_multi_lsp_picks_cheapest(
 		client_trusts_lsp: true,
 		disable_client_reserve: false,
 		inbound_splice_min_depth: 6,
-		outbound_splice_min_depth: 0,
 		contribute_only_to_own_splices: false,
-		splice_fallback: LSPS2SpliceFallback::OpenChannel,
+		existing_client_buys: LSPS2ExistingClientBuys::SpliceOrOpen,
 	};
 	let expensive_node_config = random_config();
 	setup_builder!(expensive_builder, expensive_node_config.node_config);
@@ -13805,9 +13801,8 @@ async fn lsps2_service_funding_fee_does_not_spend_anchor_reserve() {
 		client_trusts_lsp: false,
 		disable_client_reserve: false,
 		inbound_splice_min_depth: 6,
-		outbound_splice_min_depth: 0,
 		contribute_only_to_own_splices: false,
-		splice_fallback: LSPS2SpliceFallback::OpenChannel,
+		existing_client_buys: LSPS2ExistingClientBuys::SpliceOrOpen,
 	};
 
 	let service_config = random_config();
@@ -13906,8 +13901,10 @@ async fn lsps2_service_funding_fee_does_not_spend_anchor_reserve() {
 }
 
 /// Verifies the splice minimum-depth policy across new and restarted channels:
-/// - `LSPS2ServiceConfig`'s splice depths apply strictly to LSPS2 client channels (non-client
-///   routing channels keep `(6, 6)`), both at open and on restart via `Node::start`.
+/// - `LSPS2ServiceConfig`'s inbound splice depth, and the service's outbound depth of 0, apply
+///   strictly to LSPS2 client channels (non-client routing channels keep `(6, 6)`), both at open
+///   and on restart via `Node::start`, which also resets a client channel persisted at another
+///   outbound depth.
 /// - An LSP-funded splice locks at 0-conf without mining a block on both a restarted pre-existing
 ///   channel and a newly opened channel.
 /// - A client-contributed splice waits for the LSP's `inbound_splice_min_depth` confirmations.
@@ -13919,7 +13916,7 @@ async fn lsps2_splice_min_depth_policy() {
 	let mut sync_config = EsploraSyncConfig::default();
 	sync_config.background_sync_config = None;
 
-	let make_lsps2_cfg = |inbound_splice_min_depth, outbound_splice_min_depth| LSPS2ServiceConfig {
+	let make_lsps2_cfg = |inbound_splice_min_depth| LSPS2ServiceConfig {
 		require_token: None,
 		advertise_service: false,
 		channel_opening_fee_ppm: 10_000,
@@ -13932,17 +13929,16 @@ async fn lsps2_splice_min_depth_policy() {
 		client_trusts_lsp: false,
 		disable_client_reserve: false,
 		inbound_splice_min_depth,
-		outbound_splice_min_depth,
 		contribute_only_to_own_splices: false,
-		splice_fallback: LSPS2SpliceFallback::OpenChannel,
+		existing_client_buys: LSPS2ExistingClientBuys::SpliceOrOpen,
 	};
 
-	// Start with (6, 6) on the service to simulate pre-existing channels persisted before 0-conf
-	// splice depths were configured. The client sets none, so it takes the zero-conf depths.
+	// Start with an inbound depth of 6 on the service. The client sets none, so it takes the
+	// zero-conf depths.
 	let service_config = random_config();
 	setup_builder!(service_builder, service_config.node_config.clone());
 	service_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
-	service_builder.enable_liquidity_provider(make_lsps2_cfg(6, 6));
+	service_builder.enable_liquidity_provider(make_lsps2_cfg(6));
 	let service_node = service_builder.build(service_config.node_entropy.into()).unwrap();
 	service_node.start().unwrap();
 	let service_node_id = service_node.node_id();
@@ -13988,7 +13984,6 @@ async fn lsps2_splice_min_depth_policy() {
 	expect_channel_ready_event!(payer_node, service_node_id);
 	expect_channel_ready_event!(service_node, payer_node_id);
 
-	// Pre-existing LSPS2 channel opened with (6, 6).
 	let desc = Bolt11InvoiceDescription::Direct(Description::new("preexisting".into()).unwrap());
 	let invoice = client_node
 		.bolt11_payment()
@@ -14014,6 +14009,18 @@ async fn lsps2_splice_min_depth_policy() {
 		.find(|c| c.counterparty.node_id == client_node_id)
 		.unwrap();
 	assert_eq!(svc_lsps2_chan.config.inbound_splice_min_depth, 6);
+	assert_eq!(svc_lsps2_chan.config.outbound_splice_min_depth, 0);
+
+	let mut legacy_config = svc_lsps2_chan.config;
+	legacy_config.outbound_splice_min_depth = 6;
+	service_node
+		.update_channel_config(&svc_lsps2_chan.user_channel_id, client_node_id, legacy_config)
+		.unwrap();
+	let svc_lsps2_chan = service_node
+		.list_channels()
+		.into_iter()
+		.find(|c| c.counterparty.node_id == client_node_id)
+		.unwrap();
 	assert_eq!(svc_lsps2_chan.config.outbound_splice_min_depth, 6);
 
 	let cli_chan = client_node.list_channels().into_iter().next().unwrap();
@@ -14021,7 +14028,7 @@ async fn lsps2_splice_min_depth_policy() {
 	assert_eq!(cli_chan.config.outbound_splice_min_depth, 0);
 	assert!(cli_chan.config.accept_underpaying_htlcs);
 
-	// Restart service with LSPS2 depths (inbound: 2, outbound: 0) and client with (0, 0).
+	// Restart the service with an inbound depth of 2 and the client with (0, 0).
 	service_node.stop().unwrap();
 	client_node.stop().unwrap();
 	drop(service_node);
@@ -14029,7 +14036,7 @@ async fn lsps2_splice_min_depth_policy() {
 
 	setup_builder!(service_builder, service_config.node_config.clone());
 	service_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
-	service_builder.enable_liquidity_provider(make_lsps2_cfg(2, 0));
+	service_builder.enable_liquidity_provider(make_lsps2_cfg(2));
 	let service_node = service_builder.build(service_config.node_entropy.into()).unwrap();
 	service_node.start().unwrap();
 
