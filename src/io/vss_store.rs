@@ -104,10 +104,6 @@ impl VssStore {
 		base_url: String, store_id: String, vss_seed: [u8; 32],
 		header_provider: Arc<dyn VssHeaderProvider>,
 	) -> io::Result<Self> {
-		// Setting up the store already issues requests to the VSS server, which requires a
-		// `CryptoProvider` to be available for TLS connections.
-		optionally_install_rustls_cryptoprovider();
-
 		#[cfg(target_has_atomic = "64")]
 		let next_version = AtomicU64::new(1);
 		#[cfg(not(target_has_atomic = "64"))]
@@ -963,6 +959,11 @@ pub enum VssStoreBuildError {
 	KeyDerivationFailed,
 	/// Store setup failed
 	StoreSetupFailed,
+	/// No `rustls` [`CryptoProvider`] is installed, and the `aws-lc-rs` feature that installs one
+	/// is disabled.
+	///
+	/// [`CryptoProvider`]: rustls::crypto::CryptoProvider
+	TlsCryptoProviderMissing,
 }
 
 impl fmt::Display for VssStoreBuildError {
@@ -970,6 +971,7 @@ impl fmt::Display for VssStoreBuildError {
 		match *self {
 			Self::KeyDerivationFailed => write!(f, "Key derivation failed"),
 			Self::StoreSetupFailed => write!(f, "Store setup failed"),
+			Self::TlsCryptoProviderMissing => write!(f, "No rustls CryptoProvider is installed"),
 		}
 	}
 }
@@ -1119,6 +1121,11 @@ impl VssStoreBuilder {
 			})?;
 
 		let vss_seed_bytes: [u8; 32] = vss_xprv.private_key.secret_bytes();
+
+		// Setting up the store already issues requests to the VSS server, which requires a
+		// `CryptoProvider` to be available for TLS connections.
+		optionally_install_rustls_cryptoprovider()
+			.ok_or(VssStoreBuildError::TlsCryptoProviderMissing)?;
 
 		let vss_store = VssStore::new(
 			self.vss_url.clone(),

@@ -74,6 +74,7 @@ LDK Node's optional dependencies are grouped by the functionality they provide:
 
 | Feature | Functionality |
 | --- | --- |
+| `aws-lc-rs` | Installs `aws-lc-rs` as `rustls`' `CryptoProvider` unless the application installed one |
 | `chain-esplora` | Esplora chain source |
 | `chain-bitcoind` | Bitcoin Core RPC and REST chain source |
 | `storage-sqlite` | SQLite storage, linking the system's SQLite library |
@@ -86,9 +87,9 @@ LDK Node's optional dependencies are grouped by the functionality they provide:
 | `uniffi` | UniFFI language bindings |
 | `uniffi-default` | The standard language-binding feature set |
 
-The `default` feature set enables the Esplora and Bitcoin Core chain sources, bundled SQLite,
-filesystem and VSS storage, and unified payments. PostgreSQL and UniFFI remain opt-in. Every build
-must enable at least one chain source feature.
+The `default` feature set enables `aws-lc-rs`, the Esplora and Bitcoin Core chain sources, bundled
+SQLite, filesystem and VSS storage, and unified payments. PostgreSQL and UniFFI remain opt-in.
+Every build must enable at least one chain source feature.
 
 `storage-sqlite` links the SQLite library installed on the system, which hence needs to be
 available at build time and at runtime, in version 3.35.0 or newer. Enable `storage-sqlite-bundled`
@@ -97,6 +98,10 @@ instead to build SQLite from source and link it statically, which requires a C c
 On Linux, `storage-postgres` uses the system OpenSSL installation and requires the OpenSSL
 development headers and `pkg-config`. Enable `storage-postgres-vendored-tls` instead to build
 OpenSSL from source. Vendored builds require a C compiler, `make`, and Perl.
+
+Without `aws-lc-rs` (e.g., for targets `aws-lc-sys` does not build for), the application must
+install a `rustls` `CryptoProvider` via `CryptoProvider::install_default` before building the
+`Node`, or the build fails with `BuildError::TlsCryptoProviderMissing`.
 
 Disable the default features to select only the functionality and dependencies an application
 needs. For example:

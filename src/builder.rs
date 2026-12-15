@@ -14,7 +14,7 @@ use std::fmt;
 use std::net::ToSocketAddrs;
 #[cfg(feature = "storage-filesystem")]
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, Once, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
 use bdk_wallet::descriptor::IntoWalletDescriptor;
@@ -82,7 +82,7 @@ use crate::io::utils::{
 	read_scorer,
 };
 #[cfg(feature = "storage-vss")]
-use crate::io::vss_store::VssStoreBuilder;
+use crate::io::vss_store::{VssStoreBuildError, VssStoreBuilder};
 use crate::io::{
 	self, CHANNEL_FORWARDING_STATS_PERSISTENCE_SECONDARY_NAMESPACE,
 	CHANNEL_TX_FACTS_PERSISTENCE_PRIMARY_NAMESPACE,
@@ -243,6 +243,11 @@ pub enum BuildError {
 	///
 	/// [`Config::our_to_self_delay`]: crate::config::Config::our_to_self_delay
 	InvalidToSelfDelay,
+	/// No `rustls` [`CryptoProvider`] is installed, and the `aws-lc-rs` feature that installs one
+	/// is disabled.
+	///
+	/// [`CryptoProvider`]: rustls::crypto::CryptoProvider
+	TlsCryptoProviderMissing,
 }
 
 impl fmt::Display for BuildError {
@@ -293,6 +298,10 @@ impl fmt::Display for BuildError {
 			Self::InvalidToSelfDelay => {
 				write!(f, "The configured to_self_delay is below the least LDK accepts.")
 			},
+			Self::TlsCryptoProviderMissing => write!(
+				f,
+				"No rustls CryptoProvider is installed. Install one or enable the aws-lc-rs feature."
+			),
 		}
 	}
 }
@@ -879,10 +888,9 @@ impl NodeBuilder {
 	) -> Result<Node, BuildError> {
 		let logger = setup_logger(&self.log_writer_config, &self.config)?;
 		let builder = VssStoreBuilder::new(node_entropy, vss_url, store_id, self.config.network);
-		let vss_store = builder.build_with_sigs_auth(fixed_headers).map_err(|e| {
-			log_error!(logger, "Failed to setup VSS store: {}", e);
-			BuildError::KVStoreSetupFailed
-		})?;
+		let vss_store = builder
+			.build_with_sigs_auth(fixed_headers)
+			.map_err(|e| vss_store_build_error(&logger, e))?;
 
 		self.build_with_store_and_logger(node_entropy, vss_store, logger)
 	}
@@ -916,11 +924,9 @@ impl NodeBuilder {
 	) -> Result<Node, BuildError> {
 		let logger = setup_logger(&self.log_writer_config, &self.config)?;
 		let builder = VssStoreBuilder::new(node_entropy, vss_url, store_id, self.config.network);
-		let vss_store =
-			builder.build_with_lnurl(lnurl_auth_server_url, fixed_headers).map_err(|e| {
-				log_error!(logger, "Failed to setup VSS store: {}", e);
-				BuildError::KVStoreSetupFailed
-			})?;
+		let vss_store = builder
+			.build_with_lnurl(lnurl_auth_server_url, fixed_headers)
+			.map_err(|e| vss_store_build_error(&logger, e))?;
 
 		self.build_with_store_and_logger(node_entropy, vss_store, logger)
 	}
@@ -945,10 +951,9 @@ impl NodeBuilder {
 	) -> Result<Node, BuildError> {
 		let logger = setup_logger(&self.log_writer_config, &self.config)?;
 		let builder = VssStoreBuilder::new(node_entropy, vss_url, store_id, self.config.network);
-		let vss_store = builder.build_with_fixed_headers(fixed_headers).map_err(|e| {
-			log_error!(logger, "Failed to setup VSS store: {}", e);
-			BuildError::KVStoreSetupFailed
-		})?;
+		let vss_store = builder
+			.build_with_fixed_headers(fixed_headers)
+			.map_err(|e| vss_store_build_error(&logger, e))?;
 
 		self.build_with_store_and_logger(node_entropy, vss_store, logger)
 	}
@@ -971,10 +976,9 @@ impl NodeBuilder {
 	) -> Result<Node, BuildError> {
 		let logger = setup_logger(&self.log_writer_config, &self.config)?;
 		let builder = VssStoreBuilder::new(node_entropy, vss_url, store_id, self.config.network);
-		let vss_store = builder.build_with_header_provider(header_provider).map_err(|e| {
-			log_error!(logger, "Failed to setup VSS store: {}", e);
-			BuildError::KVStoreSetupFailed
-		})?;
+		let vss_store = builder
+			.build_with_header_provider(header_provider)
+			.map_err(|e| vss_store_build_error(&logger, e))?;
 
 		self.build_with_store_and_logger(node_entropy, vss_store, logger)
 	}
@@ -1608,7 +1612,10 @@ fn build_with_store_internal(
 	async_payments_role: Option<AsyncPaymentsRole>, seed_bytes: [u8; 64], runtime: Arc<Runtime>,
 	logger: Arc<Logger>, kv_store: Arc<DynStore>,
 ) -> Result<Node, BuildError> {
-	optionally_install_rustls_cryptoprovider();
+	if optionally_install_rustls_cryptoprovider().is_none() {
+		log_error!(logger, "No rustls CryptoProvider is installed and aws-lc-rs is disabled.");
+		return Err(BuildError::TlsCryptoProviderMissing);
+	}
 
 	if config.our_to_self_delay.is_some_and(|delay| delay < channelmanager::BREAKDOWN_TIMEOUT) {
 		log_error!(
@@ -2764,24 +2771,38 @@ fn build_with_store_internal(
 	})
 }
 
-pub(crate) fn optionally_install_rustls_cryptoprovider() {
-	// Acquire a global Mutex, ensuring that only one process at a time install the provider. This
-	// is mostly required for running tests concurrently.
-	static INIT_CRYPTO: Once = Once::new();
+/// Returns `rustls`' process-wide [`CryptoProvider`]. If none is installed, installs `aws-lc-rs`
+/// with the `aws-lc-rs` feature, and returns `None` without it.
+///
+/// [`CryptoProvider`]: rustls::crypto::CryptoProvider
+pub(crate) fn optionally_install_rustls_cryptoprovider(
+) -> Option<&'static Arc<rustls::crypto::CryptoProvider>> {
+	#[cfg(feature = "aws-lc-rs")]
+	{
+		// Installs at most once per process, as concurrent tests would otherwise race.
+		static INIT_CRYPTO: std::sync::Once = std::sync::Once::new();
 
-	INIT_CRYPTO.call_once(|| {
-		// Only install our default `CryptoProvider` for `rustls` if none was set previously, leaving
-		// the choice to any downstream code that explicitly installed one.
-		if rustls::crypto::CryptoProvider::get_default().is_none() {
-			let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-		}
+		INIT_CRYPTO.call_once(|| {
+			// Only install our default `CryptoProvider` for `rustls` if none was set previously,
+			// leaving the choice to any downstream code that explicitly installed one.
+			if rustls::crypto::CryptoProvider::get_default().is_none() {
+				let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+			}
+		});
+	}
 
-		// Refuse to startup without TLS support. Better to catch it now than even later at runtime.
-		assert!(
-			rustls::crypto::CryptoProvider::get_default().is_some(),
-			"We need to have a CryptoProvider"
-		);
-	});
+	rustls::crypto::CryptoProvider::get_default()
+}
+
+#[cfg(feature = "storage-vss")]
+fn vss_store_build_error(logger: &Logger, e: VssStoreBuildError) -> BuildError {
+	log_error!(logger, "Failed to setup VSS store: {}", e);
+	match e {
+		VssStoreBuildError::KeyDerivationFailed | VssStoreBuildError::StoreSetupFailed => {
+			BuildError::KVStoreSetupFailed
+		},
+		VssStoreBuildError::TlsCryptoProviderMissing => BuildError::TlsCryptoProviderMissing,
+	}
 }
 
 /// Sets up the node logger.
@@ -2931,6 +2952,44 @@ mod tests {
 		);
 
 		assert!(matches!(result, Err(BuildError::ReadFailed)));
+	}
+
+	// Both tests below need that no test in this binary installed a `CryptoProvider`: an https
+	// request through bitreq would make `rustls` install `ring` for the whole process.
+	#[test]
+	#[cfg(not(feature = "aws-lc-rs"))]
+	fn build_without_a_tls_crypto_provider_fails() {
+		let builder = NodeBuilder::new();
+		let logger = Arc::new(Logger::new_log_facade());
+		#[cfg(not(feature = "uniffi"))]
+		let node_entropy = NodeEntropy::from_seed_bytes([42; 64]);
+		#[cfg(feature = "uniffi")]
+		let node_entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
+
+		let result =
+			builder.build_with_store_and_logger(node_entropy, InMemoryStore::new(), logger);
+
+		assert!(matches!(result, Err(BuildError::TlsCryptoProviderMissing)));
+	}
+
+	#[test]
+	#[cfg(all(feature = "storage-vss", not(feature = "aws-lc-rs")))]
+	fn vss_build_without_a_tls_crypto_provider_fails() {
+		let mut builder = NodeBuilder::new();
+		builder.set_log_facade_logger();
+		#[cfg(not(feature = "uniffi"))]
+		let node_entropy = NodeEntropy::from_seed_bytes([42; 64]);
+		#[cfg(feature = "uniffi")]
+		let node_entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
+
+		let result = builder.build_with_vss_store_and_fixed_headers(
+			node_entropy,
+			"https://127.0.0.1:1".to_string(),
+			"store".to_string(),
+			std::collections::HashMap::new(),
+		);
+
+		assert!(matches!(result, Err(BuildError::TlsCryptoProviderMissing)));
 	}
 
 	#[test]
@@ -3152,10 +3211,9 @@ mod tests {
 	}
 
 	#[test]
+	#[cfg(feature = "aws-lc-rs")]
 	fn default_crypto_provider_supports_post_quantum_key_exchange() {
-		super::optionally_install_rustls_cryptoprovider();
-
-		let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
+		let provider = super::optionally_install_rustls_cryptoprovider().unwrap();
 		assert!(
 			provider.kx_groups.iter().any(|g| g.name() == rustls::NamedGroup::X25519MLKEM768),
 			"the default CryptoProvider should offer hybrid post-quantum key exchange"

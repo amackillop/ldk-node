@@ -54,6 +54,11 @@
   use `rustls` before building their `Node` should therefore install their preferred provider
   via `CryptoProvider::install_default` prior to their first TLS use, as otherwise `rustls`
   may panic.
+- The `aws-lc-rs` provider is behind the new `aws-lc-rs` feature, part of `default` and
+  `uniffi-default`. Builds without it, e.g., for targets `aws-lc-sys` does not build for, must
+  install a `rustls` `CryptoProvider` before building a `Node`, as building otherwise fails with
+  `BuildError::TlsCryptoProviderMissing`. Building a `VssStore` through `VssStoreBuilder` fails
+  with `VssStoreBuildError::TlsCryptoProviderMissing` likewise.
 - Support for sourcing chain data from Electrum servers has been removed. The `chain-electrum`
   feature, `Builder::set_chain_source_electrum`, and `ElectrumSyncConfig` are gone, and nodes
   previously syncing via Electrum need to be configured with an Esplora or Bitcoin Core chain
