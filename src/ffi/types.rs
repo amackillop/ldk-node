@@ -28,8 +28,8 @@ pub use bitcoin::{Address, BlockHash, Network, OutPoint, ScriptBuf, Txid};
 pub use lightning::chain::channelmonitor::BalanceSource;
 pub use lightning::events::{ClosureReason, PaymentFailureReason};
 use lightning::ln::channel_state::{
-	ChannelShutdownState, CounterpartyForwardingInfo, InboundHTLCDetails, InboundHTLCStateDetails,
-	OutboundHTLCDetails, OutboundHTLCStateDetails,
+	ChannelShutdownState, ConfirmedSpliceCandidate, CounterpartyForwardingInfo, InboundHTLCDetails,
+	InboundHTLCStateDetails, OutboundHTLCDetails, OutboundHTLCStateDetails, SpliceCandidateStatus,
 };
 use lightning::ln::channelmanager::PaymentId;
 use lightning::ln::msgs::DecodeError;
@@ -2014,6 +2014,69 @@ pub enum ChannelShutdownState {
 	/// We've successfully negotiated a closing_signed dance. At this point `ChannelManager` is about
 	/// to drop the channel.
 	ShutdownComplete,
+}
+
+/// The stage a splice or RBF round has reached, as reported in
+/// [`SpliceCandidate::status`](crate::SpliceCandidate::status).
+#[uniffi::remote(Enum)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpliceCandidateStatus {
+	/// We have committed a contribution and are awaiting quiescence before it begins negotiating.
+	WaitingOnQuiescence,
+	/// We have committed a contribution but cannot replace the pending candidate via RBF. Once the
+	/// pending candidate locks, it begins a fresh splice, unless it reuses the pending funding's
+	/// inputs or outputs, in which case it is discarded.
+	WaitingOnLock,
+	/// We have proposed this round to the counterparty and are awaiting their acknowledgement.
+	AwaitingAck {
+		/// Whether we are the initiator of this round.
+		is_initiator: bool,
+		/// The feerate of the splice transaction under negotiation, in sat per 1000 weight units.
+		funding_feerate_sat_per_1000_weight: u32,
+	},
+	/// The splice transaction is being interactively constructed.
+	ConstructingTransaction {
+		/// Whether we are the initiator of this round.
+		is_initiator: bool,
+		/// The feerate of the splice transaction under negotiation, in sat per 1000 weight units.
+		funding_feerate_sat_per_1000_weight: u32,
+		/// The value, in satoshis, of the channel once this round confirms and is promoted.
+		new_channel_value_satoshis: u64,
+	},
+	/// The splice transaction has been negotiated and is awaiting signatures from both
+	/// counterparties.
+	AwaitingSignatures {
+		/// Whether we are the initiator of this round.
+		is_initiator: bool,
+		/// The feerate of the splice transaction under negotiation, in sat per 1000 weight units.
+		funding_feerate_sat_per_1000_weight: u32,
+		/// The value, in satoshis, of the channel once this round confirms and is promoted.
+		new_channel_value_satoshis: u64,
+		/// The txid of the splice transaction.
+		txid: Txid,
+	},
+	/// The splice transaction has been signed and is awaiting sufficient on-chain confirmations for
+	/// both counterparties to exchange `splice_locked`.
+	Negotiated {
+		/// The txid of the splice transaction.
+		txid: Txid,
+		/// The value, in satoshis, of the channel once this candidate confirms and is promoted.
+		new_channel_value_satoshis: u64,
+	},
+}
+
+/// The confirmation progress of the negotiated splice candidate that has confirmed on-chain, as
+/// reported in [`SpliceDetails::confirmed_candidate`](crate::SpliceDetails::confirmed_candidate).
+#[uniffi::remote(Record)]
+pub struct ConfirmedSpliceCandidate {
+	/// The txid of the candidate that has confirmed on-chain.
+	pub txid: Txid,
+	/// The current number of confirmations of the candidate's transaction.
+	pub confirmations: u32,
+	/// The number of confirmations required before `splice_locked` can be sent for the candidate.
+	pub confirmations_required: u32,
+	/// Whether we have sent `splice_locked` for this candidate.
+	pub splice_locked_sent: bool,
 }
 
 /// Exposes the state of pending inbound HTLCs.

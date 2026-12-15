@@ -51,8 +51,8 @@ use ldk_node::payment::{
 	PaymentKind, PaymentStatus, TransactionType, UnifiedPaymentResult,
 };
 use ldk_node::{
-	BuildError, Builder, Event, Node, NodeError, ReserveType, SpliceFailureReason, SpliceOutput,
-	SpliceParameters, UserChannelId,
+	BuildError, Builder, Event, Node, NodeError, ReserveType, SpliceCandidateStatus,
+	SpliceFailureReason, SpliceOutput, SpliceParameters, UserChannelId,
 };
 use lightning::chain::channelmonitor::ANTI_REORG_DELAY;
 use lightning::ln::channelmanager::{PaymentId, BREAKDOWN_TIMEOUT};
@@ -4906,6 +4906,85 @@ async fn splice_in_with_all_leaves_out_excluded_coins() {
 		),
 		Err(NodeError::InsufficientFunds)
 	);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_details_report_a_pending_splice_and_its_confirmations() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, true);
+
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![
+			node_a.onchain_payment().new_address().unwrap(),
+			node_b.onchain_payment().new_address().unwrap(),
+		],
+		Amount::from_sat(1_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	open_channel(&node_a, &node_b, 500_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	let user_channel_id_b = expect_channel_ready_event!(node_b, node_a.node_id());
+	assert_eq!(node_b.list_channels()[0].splice_details, None);
+
+	let fee_rate = FeeRate::from_sat_per_vb(2).unwrap();
+	node_b
+		.splice_in(&user_channel_id_b, node_a.node_id(), 200_000, Some(fee_rate.into()), None)
+		.unwrap();
+	let splice_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
+	wait_for_tx(&electrsd.client, splice_txo.txid).await;
+
+	let details = node_b.list_channels().remove(0).splice_details.expect("a pending splice");
+	assert_eq!(details.confirmed_candidate, None);
+	assert_eq!(details.received_splice_locked_txid, None);
+	assert_eq!(details.candidates.len(), 1);
+	let candidate = &details.candidates[0];
+	match &candidate.status {
+		SpliceCandidateStatus::Negotiated { txid, .. } => assert_eq!(*txid, splice_txo.txid),
+		status => panic!("unexpected status {status:?}"),
+	}
+	let contribution = candidate.contribution.as_ref().expect("node_b contributed");
+	match contribution.parameters {
+		SpliceParameters::In { amount_sats } => assert!(amount_sats >= 200_000),
+		ref parameters => panic!("unexpected parameters {parameters:?}"),
+	}
+	assert_eq!(contribution.feerate_sat_per_kwu, fee_rate.to_sat_per_kwu());
+	assert!(contribution.estimated_fee_sats > 0);
+
+	let details_a = node_a.list_channels().remove(0).splice_details.expect("a pending splice");
+	assert_eq!(details_a.candidates.len(), 1);
+	assert_eq!(details_a.candidates[0].contribution, None);
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	let details = node_b.list_channels().remove(0).splice_details.expect("a pending splice");
+	let confirmed = details.confirmed_candidate.expect("the splice confirmed");
+	assert_eq!(confirmed.txid, splice_txo.txid);
+	assert_eq!(confirmed.confirmations, 1);
+	assert!(confirmed.confirmations_required > 1);
+	assert!(!confirmed.splice_locked_sent);
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 5).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+	assert_eq!(node_b.list_channels()[0].funding_txo, Some(splice_txo));
+	assert_eq!(node_b.list_channels()[0].splice_details, None);
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();

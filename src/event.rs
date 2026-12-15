@@ -260,7 +260,11 @@ impl From<&FundingContribution> for SpliceParameters {
 	/// this node's splice-outs pay outputs from the channel balance, so they add nothing to it,
 	/// whereas its splice-ins add to it and pay outputs only to this node's own wallet (the anchor
 	/// reserve a splice-in of all available funds keeps back), which are not what the splice is
-	/// for.
+	/// for. One exception: a splice-out that [`Node::bump_channel_funding_fee`] funds from the
+	/// on-chain wallet keeps in the channel any surplus left by dropping change, and is then
+	/// reported as a splice-in of that surplus.
+	///
+	/// [`Node::bump_channel_funding_fee`]: crate::Node::bump_channel_funding_fee
 	fn from(contribution: &FundingContribution) -> Self {
 		let value_added = contribution.value_added();
 		if value_added > Amount::ZERO {

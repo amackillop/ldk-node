@@ -155,8 +155,8 @@ use lightning::chain::BlockLocator;
 use lightning::impl_writeable_tlv_based;
 use lightning::ln::channel_state::ChannelDetails as LdkChannelDetails;
 pub use lightning::ln::channel_state::{
-	ChannelShutdownState, InboundHTLCDetails, InboundHTLCStateDetails, OutboundHTLCDetails,
-	OutboundHTLCStateDetails,
+	ChannelShutdownState, ConfirmedSpliceCandidate, InboundHTLCDetails, InboundHTLCStateDetails,
+	OutboundHTLCDetails, OutboundHTLCStateDetails, SpliceCandidateStatus,
 };
 use lightning::ln::channelmanager::PaymentId;
 use lightning::ln::funding::{
@@ -200,7 +200,8 @@ use types::{
 	KeysManager, OnionMessenger, PaymentStore, PeerManager, Router, Scorer, Sweeper, Wallet,
 };
 pub use types::{
-	ChannelCounterparty, ChannelDetails, CustomTlvRecord, PeerDetails, ReserveType, UserChannelId,
+	ChannelCounterparty, ChannelDetails, CustomTlvRecord, PeerDetails, ReserveType,
+	SpliceCandidate, SpliceContribution, SpliceDetails, UserChannelId,
 };
 #[cfg(feature = "storage-vss")]
 pub use vss_client;

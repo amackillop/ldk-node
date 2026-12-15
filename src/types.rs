@@ -11,13 +11,16 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use bitcoin::secp256k1::PublicKey;
-use bitcoin::{OutPoint, ScriptBuf};
+use bitcoin::{OutPoint, ScriptBuf, Txid};
 use lightning::chain::chainmonitor;
 use lightning::impl_writeable_tlv_based;
 use lightning::ln::channel_state::{
-	ChannelDetails as LdkChannelDetails, ChannelShutdownState, CounterpartyForwardingInfo,
-	InboundHTLCDetails, OutboundHTLCDetails,
+	ChannelDetails as LdkChannelDetails, ChannelShutdownState, ConfirmedSpliceCandidate,
+	CounterpartyForwardingInfo, InboundHTLCDetails, OutboundHTLCDetails,
+	SpliceCandidateDetails as LdkSpliceCandidateDetails, SpliceCandidateStatus,
+	SpliceDetails as LdkSpliceDetails,
 };
+use lightning::ln::funding::FundingContribution;
 use lightning::ln::msgs::{RoutingMessageHandler, SocketAddress};
 use lightning::ln::peer_handler::IgnoringMessageHandler;
 use lightning::ln::types::ChannelId;
@@ -39,6 +42,7 @@ use lightning_types::features::ChannelTypeFeatures;
 use crate::chain::ChainSource;
 use crate::config::{AnchorChannelsConfig, ChannelConfig};
 use crate::data_store::{DataStore, KeepAllEntries, KeepLeastRecentlyUsed, KeepNoEntries};
+use crate::event::SpliceParameters;
 use crate::fee_estimator::OnchainFeeEstimator;
 use crate::ffi::maybe_wrap;
 use crate::liquidity::client::lsps2::router::LSPS2Router;
@@ -650,6 +654,80 @@ pub struct ChannelDetails {
 	///
 	/// Will be `None` for objects serialized prior to LDK Node v0.8.
 	pub current_dust_exposure_msat: Option<u64>,
+	/// The splice and RBF rounds on this channel that have not yet locked, if any.
+	pub splice_details: Option<SpliceDetails>,
+}
+
+/// The splice and RBF rounds on a channel that have not yet locked, as reported in
+/// [`ChannelDetails::splice_details`].
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct SpliceDetails {
+	/// The rounds that have not yet locked, in order: any negotiated candidates awaiting
+	/// confirmation (oldest first), the round under negotiation (if any), and a contribution we
+	/// have committed but not yet begun negotiating (last).
+	///
+	/// The candidates all double-spend the same input, so at most one confirms. Entries before
+	/// [`SpliceCandidateStatus::AwaitingSignatures`] do not survive a restart.
+	pub candidates: Vec<SpliceCandidate>,
+	/// The negotiated candidate that has confirmed on-chain (or, on a zero-conf channel, that we
+	/// have locked at zero confirmations), with its confirmation progress.
+	pub confirmed_candidate: Option<ConfirmedSpliceCandidate>,
+	/// The txid in the `splice_locked` the counterparty sent. During a reorg it may differ from
+	/// [`Self::confirmed_candidate`].
+	pub received_splice_locked_txid: Option<Txid>,
+}
+
+/// A splice or RBF round on a channel, as reported in [`SpliceDetails::candidates`].
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct SpliceCandidate {
+	/// Our contribution to this round, or `None` if only the counterparty contributes to it.
+	pub contribution: Option<SpliceContribution>,
+	/// The stage this round has reached.
+	pub status: SpliceCandidateStatus,
+}
+
+/// Our contribution to a splice round, as reported in [`SpliceCandidate::contribution`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct SpliceContribution {
+	/// What the contribution does with this node's funds.
+	pub parameters: SpliceParameters,
+	/// The fee, in satoshis, the contribution pays at [`Self::feerate_sat_per_kwu`].
+	pub estimated_fee_sats: u64,
+	/// The minimum feerate, in satoshis per 1000 weight units, the contribution was built at; for
+	/// one with inputs, the feerate they were selected at.
+	pub feerate_sat_per_kwu: u64,
+}
+
+impl From<&LdkSpliceDetails> for SpliceDetails {
+	fn from(details: &LdkSpliceDetails) -> Self {
+		SpliceDetails {
+			candidates: details.candidates.iter().map(SpliceCandidate::from).collect(),
+			confirmed_candidate: details.confirmed_candidate.clone(),
+			received_splice_locked_txid: details.received_splice_locked_txid,
+		}
+	}
+}
+
+impl From<&LdkSpliceCandidateDetails> for SpliceCandidate {
+	fn from(candidate: &LdkSpliceCandidateDetails) -> Self {
+		SpliceCandidate {
+			contribution: candidate.contribution.as_ref().map(SpliceContribution::from),
+			status: candidate.status.clone(),
+		}
+	}
+}
+
+impl From<&FundingContribution> for SpliceContribution {
+	fn from(contribution: &FundingContribution) -> Self {
+		SpliceContribution {
+			parameters: SpliceParameters::from(contribution),
+			estimated_fee_sats: contribution.estimated_fee().to_sat(),
+			feerate_sat_per_kwu: contribution.feerate().to_sat_per_kwu(),
+		}
+	}
 }
 
 impl ChannelDetails {
@@ -719,6 +797,7 @@ impl ChannelDetails {
 			pending_inbound_htlcs: value.pending_inbound_htlcs,
 			pending_outbound_htlcs: value.pending_outbound_htlcs,
 			current_dust_exposure_msat: value.current_dust_exposure_msat,
+			splice_details: value.splice_details.as_ref().map(SpliceDetails::from),
 		}
 	}
 }
