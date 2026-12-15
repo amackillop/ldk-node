@@ -30,6 +30,7 @@ use crate::fee_estimator::{
 use crate::io::utils::update_and_persist_node_metrics;
 use crate::logger::{log_bytes, log_debug, log_error, log_trace, log_warn, LdkLogger, Logger};
 use crate::payment::NodeOffersMessageHandler;
+use crate::splice_watch::SpliceWatch;
 use crate::tx_broadcaster::SortedTransactions;
 use crate::types::{ChainMonitor, ChannelManager, DynStore, Sweeper, Wallet};
 use crate::{Error, PersistedNodeMetrics};
@@ -273,7 +274,7 @@ impl EsploraChainSource {
 	pub(super) async fn sync_lightning_wallet(
 		&self, channel_manager: Arc<ChannelManager>,
 		offers_message_handler: Arc<NodeOffersMessageHandler>, chain_monitor: Arc<ChainMonitor>,
-		output_sweeper: Arc<Sweeper>,
+		output_sweeper: Arc<Sweeper>, splice_watch: Arc<SpliceWatch>,
 	) -> Result<(), Error> {
 		let receiver_res = {
 			let mut status_lock = self.lightning_wallet_sync_status.lock().expect("lock");
@@ -296,6 +297,7 @@ impl EsploraChainSource {
 				offers_message_handler,
 				chain_monitor,
 				output_sweeper,
+				splice_watch,
 			)
 			.await;
 
@@ -307,7 +309,7 @@ impl EsploraChainSource {
 	async fn sync_lightning_wallet_inner(
 		&self, channel_manager: Arc<ChannelManager>,
 		offers_message_handler: Arc<NodeOffersMessageHandler>, chain_monitor: Arc<ChainMonitor>,
-		output_sweeper: Arc<Sweeper>,
+		output_sweeper: Arc<Sweeper>, splice_watch: Arc<SpliceWatch>,
 	) -> Result<(), Error> {
 		let sync_cman = Arc::clone(&channel_manager);
 		let sync_offers = Arc::clone(&offers_message_handler);
@@ -318,6 +320,7 @@ impl EsploraChainSource {
 			&*sync_offers as &(dyn Confirm + Sync + Send),
 			&*sync_cmon as &(dyn Confirm + Sync + Send),
 			&*sync_sweeper as &(dyn Confirm + Sync + Send),
+			&*splice_watch as &(dyn Confirm + Sync + Send),
 		];
 
 		let timeout_fut = tokio::time::timeout(

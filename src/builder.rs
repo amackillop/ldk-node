@@ -108,6 +108,7 @@ use crate::probing::{
 	RandomWalkStrategy,
 };
 use crate::runtime::{Runtime, RuntimeSpawner};
+use crate::splice_watch::SpliceWatch;
 use crate::tx_broadcaster::TransactionBroadcaster;
 use crate::types::{
 	AsyncPersister, ChainMonitor, ChannelManager, ChannelTxFactsStore, DynStore, DynStoreRef,
@@ -2633,6 +2634,20 @@ fn build_with_store_internal(
 		wallet.set_event_queue(Arc::clone(&event_queue));
 	}
 
+	let splice_watch = match runtime.block_on(SpliceWatch::read(
+		Arc::clone(&kv_store),
+		Arc::clone(&chain_source),
+		config.emit_splice_tx_status_changed_events.then(|| Arc::clone(&event_queue)),
+		Arc::clone(&runtime),
+		Arc::clone(&logger),
+	)) {
+		Ok(splice_watch) => Arc::new(splice_watch),
+		Err(e) => {
+			log_error!(logger, "Failed to read the splice watches from store: {}", e);
+			return Err(BuildError::ReadFailed);
+		},
+	};
+
 	let peer_store = match peer_info_res {
 		Ok(peer_store) => Arc::new(peer_store),
 		Err(e) => {
@@ -2743,6 +2758,7 @@ fn build_with_store_internal(
 		channel_manager,
 		chain_monitor,
 		output_sweeper,
+		splice_watch,
 		peer_manager,
 		onion_messenger,
 		offers_message_handler,

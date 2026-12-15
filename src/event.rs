@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use bitcoin::blockdata::locktime::absolute::LockTime;
 use bitcoin::secp256k1::PublicKey;
-use bitcoin::{Amount, FeeRate, OutPoint, ScriptBuf, Txid};
+use bitcoin::{Amount, FeeRate, OutPoint, ScriptBuf, Transaction, Txid};
 use lightning::blinded_path::message::NextMessageHop;
 use lightning::chain::chaininterface::FundingCandidate;
 use lightning::chain::transaction::OutPoint as LdkOutPoint;
@@ -27,6 +27,7 @@ use lightning::events::{
 	OutboundHTLCLocator as LdkOutboundHtlcLocator, PaymentFailureReason, PaymentPurpose,
 	ReplayEvent,
 };
+use lightning::ln::channel_state::SpliceCandidateStatus;
 use lightning::ln::channelmanager::{FailureCode, PaymentId, TrustedChannelFeatures};
 use lightning::ln::funding::FundingContribution;
 use lightning::ln::types::ChannelId;
@@ -66,6 +67,7 @@ use crate::payment::store::{
 use crate::payment::PaymentMetadata;
 use crate::probing::Prober;
 use crate::runtime::Runtime;
+use crate::splice_watch::SpliceWatch;
 use crate::types::{
 	ChainMonitor, CustomTlvRecord, DynStore, KeysManager, OnionMessenger, PaymentStore, Sweeper,
 	UserSpliceId, Wallet,
@@ -557,6 +559,20 @@ pub enum Event {
 		/// The height of the wallet's chain tip after the sync.
 		tip_height: u32,
 	},
+	/// The on-chain status of a transaction of one of this node's splice-outs changed, as
+	/// [`Node::splice_tx_status`] reports it: it started being followed, confirmed, its
+	/// confirmation count changed (up to LDK's `ANTI_REORG_DELAY`, past which it is treated as
+	/// final), it was reorged out, or another transaction spending the same funding confirmed
+	/// instead or was reorged out. A restart may raise it again for a status already reported.
+	///
+	/// Only raised if [`Config::emit_splice_tx_status_changed_events`] is enabled.
+	///
+	/// [`Node::splice_tx_status`]: crate::Node::splice_tx_status
+	/// [`Config::emit_splice_tx_status_changed_events`]: crate::config::Config::emit_splice_tx_status_changed_events
+	SpliceTxStatusChanged {
+		/// The transaction whose status changed.
+		txid: Txid,
+	},
 }
 
 impl_writeable_tlv_based_enum!(Event,
@@ -654,6 +670,10 @@ impl_writeable_tlv_based_enum!(Event,
 	(253, OnchainWalletSynced) => {
 		(0, txids, required_vec),
 		(2, tip_height, required),
+	},
+	// The fork's own variant, kept clear of upstream's next numbers until it is renumbered upstream.
+	(251, SpliceTxStatusChanged) => {
+		(0, txid, required),
 	},
 );
 
@@ -867,6 +887,7 @@ where
 	chain_monitor: Arc<ChainMonitor>,
 	connection_manager: Arc<ConnectionManager<L>>,
 	output_sweeper: Arc<Sweeper>,
+	splice_watch: Arc<SpliceWatch>,
 	network_graph: Arc<Graph>,
 	liquidity_source: Arc<LiquiditySource<Arc<Logger>>>,
 	payment_store: Arc<PaymentStore>,
@@ -889,17 +910,80 @@ impl<L: Deref + Clone + Sync + Send + 'static> EventHandler<L>
 where
 	L::Target: LdkLogger,
 {
+	/// Starts following the splice round `tx` on chain if it is a round of a splice-out of ours on
+	/// the channel, or a later round of a splice already followed, by the channel funding it
+	/// spends. Called while the round awaits our signatures, so the channel's funding is still the
+	/// one it spends and the round is still among the channel's candidates.
+	fn watch_splice_out(
+		&self, counterparty_node_id: PublicKey, channel_id: ChannelId, tx: &Transaction,
+	) -> Result<(), lightning::io::Error> {
+		let Some(channel) = self
+			.channel_manager
+			.list_channels_with_counterparty(&counterparty_node_id)
+			.into_iter()
+			.find(|channel| channel.channel_id == channel_id)
+		else {
+			return Ok(());
+		};
+		let txid = tx.compute_txid();
+		let is_splice_out =
+			channel.splice_details.iter().flat_map(|d| d.candidates.iter()).any(|candidate| {
+				matches!(
+					&candidate.status,
+					SpliceCandidateStatus::AwaitingSignatures { txid: round, .. } if *round == txid
+				) && candidate.contribution.as_ref().is_some_and(|contribution| {
+					matches!(SpliceParameters::from(contribution), SpliceParameters::Out { .. })
+				})
+			});
+		let funding = channel
+			.funding_txo
+			.map(|txo| txo.into_bitcoin_outpoint())
+			.filter(|funding| tx.input.iter().any(|input| input.previous_output == *funding));
+		let (Some(spent), Some(redeem_script)) = (funding, channel.funding_redeem_script.as_ref())
+		else {
+			if is_splice_out {
+				log_error!(
+					self.logger,
+					"Not following splice-out {} of channel {}: it spends no known funding",
+					txid,
+					channel_id
+				);
+			}
+			return Ok(());
+		};
+		// A bump funded from the wallet can read as a splice-in of its surplus, so an RBF of a
+		// followed version still pending is followed whatever its contribution reads as.
+		let pending: Vec<Txid> = channel
+			.splice_details
+			.iter()
+			.flat_map(|details| details.candidates.iter())
+			.filter_map(|candidate| match &candidate.status {
+				SpliceCandidateStatus::Negotiated { txid, .. } => Some(*txid),
+				_ => None,
+			})
+			.collect();
+		if !is_splice_out && !self.splice_watch.follows_any(&spent, &pending) {
+			return Ok(());
+		}
+		self.splice_watch.watch(
+			spent,
+			redeem_script.to_p2wsh(),
+			txid,
+			self.channel_manager.current_best_block(),
+		)
+	}
+
 	pub fn new(
 		event_queue: Arc<EventQueue<L>>, wallet: Arc<Wallet>,
 		bump_tx_event_handler: Arc<BumpTransactionEventHandler>,
 		channel_manager: Arc<ChannelManager>, chain_monitor: Arc<ChainMonitor>,
 		connection_manager: Arc<ConnectionManager<L>>, output_sweeper: Arc<Sweeper>,
-		network_graph: Arc<Graph>, liquidity_source: Arc<LiquiditySource<Arc<Logger>>>,
-		payment_store: Arc<PaymentStore>, forwarding_store: Arc<ForwardingStore>,
-		peer_store: Arc<PeerStore<L>>, keys_manager: Arc<KeysManager>,
-		static_invoice_store: Option<StaticInvoiceStore>, onion_messenger: Arc<OnionMessenger>,
-		om_mailbox: Option<Arc<OnionMessageMailbox>>, prober: Option<Arc<Prober>>,
-		runtime: Arc<Runtime>, logger: L, config: Arc<Config>,
+		splice_watch: Arc<SpliceWatch>, network_graph: Arc<Graph>,
+		liquidity_source: Arc<LiquiditySource<Arc<Logger>>>, payment_store: Arc<PaymentStore>,
+		forwarding_store: Arc<ForwardingStore>, peer_store: Arc<PeerStore<L>>,
+		keys_manager: Arc<KeysManager>, static_invoice_store: Option<StaticInvoiceStore>,
+		onion_messenger: Arc<OnionMessenger>, om_mailbox: Option<Arc<OnionMessageMailbox>>,
+		prober: Option<Arc<Prober>>, runtime: Arc<Runtime>, logger: L, config: Arc<Config>,
 		pending_funding_fee_rates: Arc<Mutex<HashMap<u128, FeeRate>>>,
 	) -> Self {
 		Self {
@@ -910,6 +994,7 @@ where
 			chain_monitor,
 			connection_manager,
 			output_sweeper,
+			splice_watch,
 			network_graph,
 			liquidity_source,
 			payment_store,
@@ -3177,6 +3262,19 @@ where
 							self.cancel_splice(counterparty_node_id, channel_id);
 							return Ok(());
 						}
+						if let Err(e) = self.watch_splice_out(
+							counterparty_node_id,
+							channel_id,
+							&partially_signed_tx,
+						) {
+							log_error!(
+								self.logger,
+								"Failed to persist the watch of the splice round of channel {}: {}",
+								channel_id,
+								e,
+							);
+							return Err(ReplayEvent());
+						}
 						match self.channel_manager.funding_transaction_signed(
 							&channel_id,
 							&counterparty_node_id,
@@ -3660,6 +3758,7 @@ mod tests {
 			Arc::clone(&node.chain_monitor),
 			Arc::clone(&node.connection_manager),
 			Arc::clone(&node.output_sweeper),
+			Arc::clone(&node.splice_watch),
 			Arc::clone(&node.network_graph),
 			Arc::clone(&node.liquidity_source),
 			Arc::clone(&node.payment_store),

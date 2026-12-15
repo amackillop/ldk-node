@@ -108,6 +108,7 @@ mod peer_store;
 pub mod probing;
 mod runtime;
 mod scoring;
+mod splice_watch;
 mod tx_broadcaster;
 mod types;
 mod util;
@@ -125,7 +126,7 @@ pub use bitcoin;
 use bitcoin::secp256k1::PublicKey;
 #[cfg(feature = "uniffi")]
 pub use bitcoin::FeeRate;
-use bitcoin::{Address, Amount, BlockHash, Network};
+use bitcoin::{Address, Amount, BlockHash, Network, Txid};
 pub use builder::{BuildError, Builder};
 use chain::ChainSource;
 use config::{
@@ -194,6 +195,8 @@ pub use probing::ArcedProbingConfigBuilder as ProbingConfigBuilder;
 pub use probing::ProbingConfigError;
 use probing::{run_prober, Prober};
 use runtime::Runtime;
+pub use splice_watch::SpliceTxStatus;
+use splice_watch::SpliceWatch;
 pub use tokio;
 use types::{
 	Broadcaster, BumpTransactionEventHandler, ChainMonitor, ChannelManager, DynStore, Graph,
@@ -266,6 +269,7 @@ pub struct Node {
 	channel_manager: Arc<ChannelManager>,
 	chain_monitor: Arc<ChainMonitor>,
 	output_sweeper: Arc<Sweeper>,
+	splice_watch: Arc<SpliceWatch>,
 	peer_manager: Arc<PeerManager>,
 	onion_messenger: Arc<OnionMessenger>,
 	offers_message_handler: Arc<NodeOffersMessageHandler>,
@@ -470,6 +474,7 @@ impl Node {
 			Arc::clone(&self.offers_message_handler),
 			Arc::clone(&self.chain_monitor),
 			Arc::clone(&self.output_sweeper),
+			Arc::clone(&self.splice_watch),
 			zero_fee_commitments_support_required,
 		))?;
 
@@ -481,6 +486,7 @@ impl Node {
 		let sync_offers = Arc::clone(&self.offers_message_handler);
 		let sync_cmon = Arc::clone(&self.chain_monitor);
 		let sync_sweeper = Arc::clone(&self.output_sweeper);
+		let sync_splice_watch = Arc::clone(&self.splice_watch);
 		self.runtime.spawn_background_task(async move {
 			chain_source
 				.continuously_sync_wallets(
@@ -490,6 +496,7 @@ impl Node {
 					sync_offers,
 					sync_cmon,
 					sync_sweeper,
+					sync_splice_watch,
 				)
 				.await;
 		});
@@ -826,6 +833,7 @@ impl Node {
 			Arc::clone(&self.chain_monitor),
 			Arc::clone(&self.connection_manager),
 			Arc::clone(&self.output_sweeper),
+			Arc::clone(&self.splice_watch),
 			Arc::clone(&self.network_graph),
 			Arc::clone(&self.liquidity_source),
 			Arc::clone(&self.payment_store),
@@ -2829,6 +2837,18 @@ impl Node {
 		}
 	}
 
+	/// Returns where a transaction of one of this node's splice-outs stands on chain, or `None` if
+	/// `txid` is not one. Each version of a splice-out, fee bumps included, is followed from when
+	/// this node signs it, so a version that never reached the chain reads as
+	/// [`SpliceTxStatus::Unconfirmed`] until another transaction spending the same funding
+	/// confirms. With [`Config::emit_splice_tx_status_changed_events`] enabled,
+	/// [`Event::SpliceTxStatusChanged`] reports each change.
+	///
+	/// [`Config::emit_splice_tx_status_changed_events`]: crate::config::Config::emit_splice_tx_status_changed_events
+	pub fn splice_tx_status(&self, txid: &Txid) -> Option<SpliceTxStatus> {
+		self.splice_watch.status(txid, self.channel_manager.current_best_block().height)
+	}
+
 	/// Manually sync the network graph from the Rapid Gossip Sync server, if that is the gossip
 	/// source.
 	///
@@ -2869,6 +2889,7 @@ impl Node {
 		let sync_offers = Arc::clone(&self.offers_message_handler);
 		let sync_cmon = Arc::clone(&self.chain_monitor);
 		let sync_sweeper = Arc::clone(&self.output_sweeper);
+		let sync_splice_watch = Arc::clone(&self.splice_watch);
 		self.runtime.block_on(async move {
 			if chain_source.is_transaction_based() {
 				chain_source.update_fee_rate_estimates().await?;
@@ -2878,6 +2899,7 @@ impl Node {
 						sync_offers,
 						sync_cmon,
 						Arc::clone(&sync_sweeper),
+						Arc::clone(&sync_splice_watch),
 					)
 					.await?;
 				chain_source.sync_onchain_wallet(sync_wallet).await?;
@@ -2890,6 +2912,7 @@ impl Node {
 						sync_offers,
 						sync_cmon,
 						Arc::clone(&sync_sweeper),
+						Arc::clone(&sync_splice_watch),
 					)
 					.await?;
 			}

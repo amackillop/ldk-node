@@ -91,6 +91,7 @@ interface Node {
 	[Throws=NodeError]
 	UserChannelId open_0reserve_channel_with_all(PublicKey node_id, SocketAddress address, u64? push_to_counterparty_msat, FeeRate? fee_rate, ChannelConfig? channel_config);
 	FeeRate funding_fee_rate();
+	SpliceTxStatus? splice_tx_status([ByRef]Txid txid);
 	[Throws=NodeError]
 	SpliceContribution splice_in([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, u64 splice_amount_sats, FeeRate? min_fee_rate, FeeRate? max_fee_rate, UserSpliceId user_splice_id);
 	[Throws=NodeError]
@@ -327,6 +328,8 @@ dictionary OutPoint {
 typedef dictionary ChannelDetails;
 
 typedef dictionary SpliceContribution;
+
+typedef enum SpliceTxStatus;
 
 typedef dictionary PeerDetails;
 

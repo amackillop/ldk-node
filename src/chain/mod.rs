@@ -33,6 +33,7 @@ use crate::config::{BackgroundSyncConfig, Config, WALLET_SYNC_INTERVAL_MINIMUM_S
 use crate::fee_estimator::OnchainFeeEstimator;
 use crate::logger::{log_debug, log_info, log_trace, LdkLogger, Logger};
 use crate::payment::NodeOffersMessageHandler;
+use crate::splice_watch::SpliceWatch;
 use crate::tx_broadcaster::BroadcastPackage;
 use crate::types::{Broadcaster, ChainMonitor, ChannelManager, DynStore, Sweeper, Wallet};
 use crate::{Error, PersistedNodeMetrics};
@@ -161,6 +162,7 @@ pub(crate) struct ChainListener {
 	pub(crate) offers_message_handler: std::sync::Weak<NodeOffersMessageHandler>,
 	pub(crate) chain_monitor: std::sync::Weak<ChainMonitor>,
 	pub(crate) output_sweeper: std::sync::Weak<Sweeper>,
+	pub(crate) splice_watch: std::sync::Weak<SpliceWatch>,
 }
 
 #[cfg(feature = "chain-bitcoind")]
@@ -173,6 +175,7 @@ impl ChainListener {
 		Arc<NodeOffersMessageHandler>,
 		Arc<ChainMonitor>,
 		Arc<Sweeper>,
+		Arc<SpliceWatch>,
 	)> {
 		Some((
 			self.onchain_wallet.upgrade()?,
@@ -180,6 +183,7 @@ impl ChainListener {
 			self.offers_message_handler.upgrade()?,
 			self.chain_monitor.upgrade()?,
 			self.output_sweeper.upgrade()?,
+			self.splice_watch.upgrade()?,
 		))
 	}
 }
@@ -196,6 +200,7 @@ impl Listen for ChainListener {
 			offers_message_handler,
 			chain_monitor,
 			output_sweeper,
+			splice_watch,
 		)) = self.upgrade()
 		{
 			onchain_wallet.filtered_block_connected(header, txdata, height);
@@ -203,6 +208,7 @@ impl Listen for ChainListener {
 			offers_message_handler.filtered_block_connected(header, txdata, height);
 			chain_monitor.filtered_block_connected(header, txdata, height);
 			output_sweeper.filtered_block_connected(header, txdata, height);
+			splice_watch.filtered_block_connected(header, txdata, height);
 		}
 	}
 	fn block_connected(&self, block: &bitcoin::Block, height: u32) {
@@ -212,6 +218,7 @@ impl Listen for ChainListener {
 			offers_message_handler,
 			chain_monitor,
 			output_sweeper,
+			splice_watch,
 		)) = self.upgrade()
 		{
 			onchain_wallet.block_connected(block, height);
@@ -219,6 +226,7 @@ impl Listen for ChainListener {
 			offers_message_handler.block_connected(block, height);
 			chain_monitor.block_connected(block, height);
 			output_sweeper.block_connected(block, height);
+			splice_watch.block_connected(block, height);
 		}
 	}
 
@@ -229,6 +237,7 @@ impl Listen for ChainListener {
 			offers_message_handler,
 			chain_monitor,
 			output_sweeper,
+			splice_watch,
 		)) = self.upgrade()
 		{
 			onchain_wallet.blocks_disconnected(fork_point_block);
@@ -236,6 +245,7 @@ impl Listen for ChainListener {
 			offers_message_handler.blocks_disconnected(fork_point_block);
 			chain_monitor.blocks_disconnected(fork_point_block);
 			output_sweeper.blocks_disconnected(fork_point_block);
+			splice_watch.blocks_disconnected(fork_point_block);
 		}
 	}
 }
@@ -339,7 +349,8 @@ impl ChainSource {
 		&self, stop_sync_receiver: tokio::sync::watch::Receiver<()>, onchain_wallet: Arc<Wallet>,
 		channel_manager: Arc<ChannelManager>,
 		offers_message_handler: Arc<NodeOffersMessageHandler>, chain_monitor: Arc<ChainMonitor>,
-		output_sweeper: Arc<Sweeper>, zero_fee_commitments_support_required: bool,
+		output_sweeper: Arc<Sweeper>, splice_watch: Arc<SpliceWatch>,
+		zero_fee_commitments_support_required: bool,
 	) -> Result<(), Error> {
 		// Replay can broadcast claims, so refresh fees and validate the backend before syncing.
 		// TODO: drop 0FC chain source validation when support is ubiquitous.
@@ -363,6 +374,7 @@ impl ChainSource {
 						offers_message_handler,
 						chain_monitor,
 						output_sweeper,
+						splice_watch,
 						&self.tx_broadcaster,
 					)
 					.await
@@ -375,6 +387,7 @@ impl ChainSource {
 						offers_message_handler,
 						chain_monitor,
 						output_sweeper,
+						splice_watch,
 					)
 					.await
 			},
@@ -385,7 +398,7 @@ impl ChainSource {
 		&self, stop_sync_receiver: tokio::sync::watch::Receiver<()>, onchain_wallet: Arc<Wallet>,
 		channel_manager: Arc<ChannelManager>,
 		offers_message_handler: Arc<NodeOffersMessageHandler>, chain_monitor: Arc<ChainMonitor>,
-		output_sweeper: Arc<Sweeper>,
+		output_sweeper: Arc<Sweeper>, splice_watch: Arc<SpliceWatch>,
 	) {
 		match &self.kind {
 			#[cfg(feature = "chain-esplora")]
@@ -400,6 +413,7 @@ impl ChainSource {
 						offers_message_handler,
 						chain_monitor,
 						output_sweeper,
+						splice_watch,
 						background_sync_config,
 						Arc::clone(&self.logger),
 					)
@@ -423,6 +437,7 @@ impl ChainSource {
 						offers_message_handler,
 						chain_monitor,
 						output_sweeper,
+						splice_watch,
 					)
 					.await
 			},
@@ -433,8 +448,8 @@ impl ChainSource {
 		&self, mut stop_sync_receiver: tokio::sync::watch::Receiver<()>,
 		onchain_wallet: Arc<Wallet>, channel_manager: Arc<ChannelManager>,
 		offers_message_handler: Arc<NodeOffersMessageHandler>, chain_monitor: Arc<ChainMonitor>,
-		output_sweeper: Arc<Sweeper>, background_sync_config: &BackgroundSyncConfig,
-		logger: Arc<Logger>,
+		output_sweeper: Arc<Sweeper>, splice_watch: Arc<SpliceWatch>,
+		background_sync_config: &BackgroundSyncConfig, logger: Arc<Logger>,
 	) {
 		// Setup syncing intervals
 		let onchain_wallet_sync_interval_secs = background_sync_config
@@ -484,6 +499,7 @@ impl ChainSource {
 						Arc::clone(&offers_message_handler),
 						Arc::clone(&chain_monitor),
 						Arc::clone(&output_sweeper),
+						Arc::clone(&splice_watch),
 						).await;
 				}
 			}
@@ -512,7 +528,7 @@ impl ChainSource {
 	pub(crate) async fn sync_lightning_wallet(
 		&self, channel_manager: Arc<ChannelManager>,
 		offers_message_handler: Arc<NodeOffersMessageHandler>, chain_monitor: Arc<ChainMonitor>,
-		output_sweeper: Arc<Sweeper>,
+		output_sweeper: Arc<Sweeper>, splice_watch: Arc<SpliceWatch>,
 	) -> Result<(), Error> {
 		match &self.kind {
 			#[cfg(feature = "chain-esplora")]
@@ -523,6 +539,7 @@ impl ChainSource {
 						offers_message_handler,
 						chain_monitor,
 						output_sweeper,
+						splice_watch,
 					)
 					.await
 			},
@@ -538,7 +555,7 @@ impl ChainSource {
 	pub(crate) async fn poll_and_update_listeners(
 		&self, onchain_wallet: Arc<Wallet>, channel_manager: Arc<ChannelManager>,
 		offers_message_handler: Arc<NodeOffersMessageHandler>, chain_monitor: Arc<ChainMonitor>,
-		output_sweeper: Arc<Sweeper>,
+		output_sweeper: Arc<Sweeper>, splice_watch: Arc<SpliceWatch>,
 	) -> Result<(), Error> {
 		#[cfg(not(feature = "chain-bitcoind"))]
 		let _ = (
@@ -547,6 +564,7 @@ impl ChainSource {
 			&offers_message_handler,
 			&chain_monitor,
 			&output_sweeper,
+			&splice_watch,
 		);
 
 		match &self.kind {
@@ -565,6 +583,7 @@ impl ChainSource {
 						offers_message_handler,
 						chain_monitor,
 						output_sweeper,
+						splice_watch,
 					)
 					.await
 			},

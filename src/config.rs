@@ -281,6 +281,7 @@ impl Default for ForwardedPaymentTrackingMode {
 /// | `contribute_only_to_own_splices`       | None                                |
 /// | `our_to_self_delay`                    | None                                |
 /// | `emit_onchain_wallet_synced_events`    | false                               |
+/// | `emit_splice_tx_status_changed_events` | false                               |
 ///
 /// See [`AnchorChannelsConfig`], [`RouteParametersConfig`], and
 /// [`ForwardedPaymentTrackingMode`] for more information regarding their respective default values.
@@ -415,6 +416,13 @@ pub struct Config {
 	///
 	/// [`Event::OnchainWalletSynced`]: crate::Event::OnchainWalletSynced
 	pub emit_onchain_wallet_synced_events: bool,
+	/// Whether to raise [`Event::SpliceTxStatusChanged`] when the on-chain status of a transaction
+	/// of one of this node's splice-outs changes. [`Node::splice_tx_status`] reports the status
+	/// either way.
+	///
+	/// [`Event::SpliceTxStatusChanged`]: crate::Event::SpliceTxStatusChanged
+	/// [`Node::splice_tx_status`]: crate::Node::splice_tx_status
+	pub emit_splice_tx_status_changed_events: bool,
 }
 
 impl Default for Config {
@@ -444,6 +452,7 @@ impl Default for Config {
 			contribute_only_to_own_splices: None,
 			our_to_self_delay: None,
 			emit_onchain_wallet_synced_events: false,
+			emit_splice_tx_status_changed_events: false,
 		}
 	}
 }

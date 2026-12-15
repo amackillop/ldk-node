@@ -52,7 +52,8 @@ use ldk_node::payment::{
 };
 use ldk_node::{
 	BuildError, Builder, Event, Node, NodeError, ReserveType, SpliceCandidateStatus,
-	SpliceFailureReason, SpliceOutput, SpliceParameters, UserChannelId, UserSpliceId,
+	SpliceFailureReason, SpliceOutput, SpliceParameters, SpliceTxStatus, UserChannelId,
+	UserSpliceId,
 };
 use lightning::chain::channelmonitor::ANTI_REORG_DELAY;
 use lightning::ln::channelmanager::{PaymentId, BREAKDOWN_TIMEOUT};
@@ -1803,6 +1804,186 @@ async fn open_channel_keeping_a_coin(
 	let user_channel_id_a = expect_channel_ready_event!(node_a, node_b.node_id());
 	expect_channel_ready_event!(node_b, node_a.node_id());
 	user_channel_id_a
+}
+
+/// A splice-out's versions are followed on chain: a bump's confirmation conflicts the version it
+/// replaced, a reorg unconfirms it, and its status outlives a later splice of the channel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_tx_status_follows_a_splice_out_through_a_bump_a_reorg_and_a_later_splice() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd_for_splice_rbf();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let mut config_a = random_config();
+	config_a.node_config.emit_splice_tx_status_changed_events = true;
+	config_a.store_type = TestStoreType::Sqlite;
+	let node_a = setup_node(&chain_source, config_a.clone());
+	let node_b = setup_node(&chain_source, random_config());
+	let user_channel_id_a =
+		open_channel_keeping_a_coin(&bitcoind, &electrsd, &node_a, &node_b).await;
+
+	// Reads node A's events until `txid`'s status changes to one `matches` accepts, handling the
+	// splice's other events on the way.
+	async fn status_changed(
+		node: &TestNode, txid: Txid, matches: impl Fn(&SpliceTxStatus) -> bool,
+	) -> SpliceTxStatus {
+		loop {
+			let event = tokio::time::timeout(Duration::from_secs(60), node.next_event_async())
+				.await
+				.expect("SpliceTxStatusChanged within 60s");
+			node.event_handled().unwrap();
+			match event {
+				Event::SpliceTxStatusChanged { txid: changed } if changed == txid => {
+					let status = node.splice_tx_status(&txid).expect("a followed splice-out");
+					if matches(&status) {
+						return status;
+					}
+				},
+				Event::SpliceTxStatusChanged { .. }
+				| Event::SpliceNegotiated { .. }
+				| Event::ChannelReady { .. } => {},
+				event => panic!("unexpected event {event:?}"),
+			}
+		}
+	}
+	async fn sync_until(
+		node: &TestNode, txid: Txid, matches: impl Fn(&SpliceTxStatus) -> bool + Copy,
+	) -> SpliceTxStatus {
+		node.sync_wallets().unwrap();
+		status_changed(node, txid, matches).await
+	}
+	fn confirmed(status: &SpliceTxStatus) -> Option<(u32, u32)> {
+		match status {
+			SpliceTxStatus::Confirmed { height, confirmations, .. } => {
+				Some((*height, *confirmations))
+			},
+			_ => None,
+		}
+	}
+
+	let address = bitcoind.client.new_address().unwrap();
+	node_a
+		.splice_out(
+			&user_channel_id_a,
+			node_b.node_id(),
+			&address,
+			100_000,
+			None,
+			None,
+			UserSpliceId(1),
+		)
+		.unwrap();
+	let first = loop {
+		let event = tokio::time::timeout(Duration::from_secs(60), node_a.next_event_async())
+			.await
+			.expect("SpliceNegotiated within 60s");
+		node_a.event_handled().unwrap();
+		match event {
+			Event::SpliceNegotiated { new_funding_txo, .. } => break new_funding_txo.txid,
+			Event::SpliceTxStatusChanged { .. } => {},
+			event => panic!("unexpected event {event:?}"),
+		}
+	};
+	assert_eq!(node_a.splice_tx_status(&first), Some(SpliceTxStatus::Unconfirmed));
+	assert_eq!(node_b.splice_tx_status(&first), None);
+	wait_for_tx(&electrsd.client, first).await;
+
+	node_a
+		.bump_channel_funding_fee(&user_channel_id_a, node_b.node_id(), None, None, None)
+		.unwrap();
+	let bump = loop {
+		let event = tokio::time::timeout(Duration::from_secs(60), node_a.next_event_async())
+			.await
+			.expect("SpliceNegotiated within 60s");
+		node_a.event_handled().unwrap();
+		match event {
+			Event::SpliceNegotiated { new_funding_txo, .. } => break new_funding_txo.txid,
+			Event::SpliceTxStatusChanged { .. } => {},
+			event => panic!("unexpected event {event:?}"),
+		}
+	};
+	assert_ne!(bump, first);
+	assert_eq!(node_a.splice_tx_status(&bump), Some(SpliceTxStatus::Unconfirmed));
+	wait_for_tx(&electrsd.client, bump).await;
+
+	// The bump confirms, which conflicts the version it replaced.
+	let height = bitcoind.client.get_blockchain_info().unwrap().blocks as u32 + 1;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	let status = sync_until(&node_a, bump, |status| confirmed(status).is_some()).await;
+	assert_eq!(confirmed(&status), Some((height, 1)));
+	assert_eq!(
+		node_a.splice_tx_status(&first),
+		Some(SpliceTxStatus::Conflicted { by: bump, height })
+	);
+
+	// A reorg that drops the bump's block unconfirms both versions, and mining confirms the bump
+	// again on the new chain.
+	invalidate_blocks(&bitcoind.client, 1);
+	let replacement_address = bitcoind.client.new_address().unwrap();
+	for _ in 0..2 {
+		let _: serde_json::Value = bitcoind
+			.client
+			.call("generateblock", &[json!(replacement_address.to_string()), json!([])])
+			.expect("failed to generate an empty block");
+	}
+	wait_for_block(&bitcoind.client, &electrsd.client, height as usize + 1).await;
+	let status = sync_until(&node_a, bump, |status| *status == SpliceTxStatus::Unconfirmed).await;
+	assert_eq!(status, SpliceTxStatus::Unconfirmed);
+	assert_eq!(node_a.splice_tx_status(&first), Some(SpliceTxStatus::Unconfirmed));
+
+	let height = bitcoind.client.get_blockchain_info().unwrap().blocks as u32 + 1;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	let status = sync_until(&node_a, bump, |status| confirmed(status).is_some()).await;
+	assert_eq!(confirmed(&status), Some((height, 1)));
+
+	// The watch survives a restart and resumes from where it was.
+	node_a.stop().unwrap();
+	drop(node_a);
+	let node_a = setup_node(&chain_source, config_a);
+	assert_eq!(confirmed(&node_a.splice_tx_status(&bump).unwrap()), Some((height, 1)));
+	assert_eq!(
+		node_a.splice_tx_status(&first),
+		Some(SpliceTxStatus::Conflicted { by: bump, height })
+	);
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	sync_until(&node_a, bump, |status| confirmed(status) == Some((height, 2))).await;
+
+	// Once the bump locks, a later splice takes over the channel's funding, and the bump's status
+	// keeps counting confirmations.
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 4).await;
+	sync_until(&node_a, bump, |status| confirmed(status) == Some((height, 6))).await;
+	node_b.sync_wallets().unwrap();
+	node_a
+		.splice_in(&user_channel_id_a, node_b.node_id(), 100_000, None, None, UserSpliceId(2))
+		.unwrap();
+	let later = loop {
+		let event = tokio::time::timeout(Duration::from_secs(60), node_a.next_event_async())
+			.await
+			.expect("SpliceNegotiated within 60s");
+		node_a.event_handled().unwrap();
+		match event {
+			Event::SpliceNegotiated { new_funding_txo, .. } => break new_funding_txo.txid,
+			Event::ChannelReady { .. } | Event::SpliceTxStatusChanged { .. } => {},
+			event => panic!("unexpected event {event:?}"),
+		}
+	};
+	assert_eq!(node_a.splice_tx_status(&later), None);
+	wait_for_tx(&electrsd.client, later).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	let channel = node_a.list_channels().remove(0);
+	assert_eq!(channel.funding_txo.map(|txo| txo.txid), Some(later));
+	let tip = bitcoind.client.get_blockchain_info().unwrap().blocks as u32;
+	assert_eq!(
+		confirmed(&node_a.splice_tx_status(&bump).unwrap()),
+		Some((height, tip + 1 - height))
+	);
+	assert_eq!(
+		node_a.splice_tx_status(&first),
+		Some(SpliceTxStatus::Conflicted { by: bump, height })
+	);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
 }
 
 /// The inputs of a splice LDK still tracks when the node starts stay locked. Pinned to Esplora so

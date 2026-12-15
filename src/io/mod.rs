@@ -41,6 +41,13 @@ pub(crate) const ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_SECONDARY_NAMESPACE: &str =
 pub(crate) const CHANNEL_TX_FACTS_PERSISTENCE_PRIMARY_NAMESPACE: &str = "channel_tx_facts";
 pub(crate) const CHANNEL_TX_FACTS_PERSISTENCE_SECONDARY_NAMESPACE: &str = "";
 
+/// The splice-outs [`crate::splice_watch::SpliceWatch`] follows on chain: those whose spend is not
+/// yet final under one key, and each settled one under its own key in a namespace of their own.
+pub(crate) const SPLICE_WATCH_PERSISTENCE_PRIMARY_NAMESPACE: &str = "splice_watch";
+pub(crate) const SPLICE_WATCH_LIVE_SECONDARY_NAMESPACE: &str = "";
+pub(crate) const SPLICE_WATCH_LIVE_KEY: &str = "live";
+pub(crate) const SPLICE_WATCH_SETTLED_SECONDARY_NAMESPACE: &str = "settled";
+
 /// Forwarded payment information is persisted under this primary namespace.
 pub(crate) const FORWARDED_PAYMENT_PERSISTENCE_PRIMARY_NAMESPACE: &str = "forwarded_payments";
 pub(crate) const FORWARDED_PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE: &str = "details";
