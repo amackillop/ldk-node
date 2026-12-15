@@ -2860,6 +2860,7 @@ mod tests {
 	use crate::entropy::NodeEntropy;
 	use crate::io::test_utils::InMemoryStore;
 	use crate::logger::Logger;
+	use crate::UserSpliceId;
 
 	struct ChannelManagerReadFailingStore(InMemoryStore);
 
@@ -3028,11 +3029,11 @@ mod tests {
 			Err(Error::NotRunning)
 		);
 		assert_eq!(
-			node.splice_in(&user_channel_id, node_id, 1_000, None, None),
+			node.splice_in(&user_channel_id, node_id, 1_000, None, None, UserSpliceId(0)),
 			Err(Error::NotRunning)
 		);
 		assert_eq!(
-			node.bump_channel_funding_fee(&user_channel_id, node_id, None, None),
+			node.bump_channel_funding_fee(&user_channel_id, node_id, None, None, None),
 			Err(Error::NotRunning)
 		);
 		assert_eq!(node.bolt11_payment().fail_for_id(payment_id), Err(Error::NotRunning));

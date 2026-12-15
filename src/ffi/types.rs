@@ -172,7 +172,7 @@ pub use crate::liquidity::LSPS1OrderStatus;
 pub use crate::logger::{LogLevel, LogRecord, LogWriter};
 use crate::payment::{ChannelPairForwardingStatsId, ForwardedPaymentId};
 pub use crate::probing::ProbingConfig;
-use crate::{hex_utils, SocketAddress, UserChannelId};
+use crate::{hex_utils, SocketAddress, UserChannelId, UserSpliceId};
 
 uniffi::custom_type!(PublicKey, String, {
 	remote,
@@ -1391,6 +1391,16 @@ uniffi::custom_type!(UserChannelId, String, {
 	remote,
 	try_lift: |val| {
 		Ok(UserChannelId(u128::from_str(&val).map_err(|_| Error::InvalidChannelId)?))
+	},
+	lower: |obj| {
+		obj.0.to_string()
+	},
+});
+
+uniffi::custom_type!(UserSpliceId, String, {
+	remote,
+	try_lift: |val| {
+		Ok(UserSpliceId(u128::from_str(&val).map_err(|_| Error::InvalidSpliceId)?))
 	},
 	lower: |obj| {
 		obj.0.to_string()

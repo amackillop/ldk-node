@@ -92,17 +92,17 @@ interface Node {
 	UserChannelId open_0reserve_channel_with_all(PublicKey node_id, SocketAddress address, u64? push_to_counterparty_msat, FeeRate? fee_rate, ChannelConfig? channel_config);
 	FeeRate funding_fee_rate();
 	[Throws=NodeError]
-	void splice_in([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, u64 splice_amount_sats, FeeRate? min_fee_rate, FeeRate? max_fee_rate);
+	SpliceContribution splice_in([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, u64 splice_amount_sats, FeeRate? min_fee_rate, FeeRate? max_fee_rate, UserSpliceId user_splice_id);
 	[Throws=NodeError]
-	void splice_in_with_all([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, FeeRate? min_fee_rate, FeeRate? max_fee_rate, sequence<OutPoint> excluded_outpoints);
+	SpliceContribution splice_in_with_all([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, FeeRate? min_fee_rate, FeeRate? max_fee_rate, sequence<OutPoint> excluded_outpoints, UserSpliceId user_splice_id);
 	[Throws=NodeError]
-	void splice_out([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, [ByRef]Address address, u64 splice_amount_sats, FeeRate? min_fee_rate, FeeRate? max_fee_rate);
+	SpliceContribution splice_out([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, [ByRef]Address address, u64 splice_amount_sats, FeeRate? min_fee_rate, FeeRate? max_fee_rate, UserSpliceId user_splice_id);
 	[Throws=NodeError]
-	void splice_out_max([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, [ByRef]Address address, FeeRate? min_fee_rate, FeeRate? max_fee_rate);
+	SpliceContribution splice_out_max([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, [ByRef]Address address, FeeRate? min_fee_rate, FeeRate? max_fee_rate, UserSpliceId user_splice_id);
 	[Throws=NodeError]
 	u64 max_splice_out_amount([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, [ByRef]Address address, FeeRate? min_fee_rate, FeeRate? max_fee_rate);
 	[Throws=NodeError]
-	void bump_channel_funding_fee([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, FeeRate? min_fee_rate, FeeRate? max_fee_rate);
+	SpliceContribution bump_channel_funding_fee([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, FeeRate? min_fee_rate, FeeRate? max_fee_rate, UserSpliceId? user_splice_id);
 	[Throws=NodeError]
 	void close_channel([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id);
 	[Throws=NodeError]
@@ -227,6 +227,7 @@ enum NodeError {
 	"ChainSourceNotSupported",
 	"InvalidPayerProof",
 	"RouteNotFound",
+	"InvalidSpliceId",
 };
 
 typedef dictionary NodeStatus;
@@ -325,6 +326,8 @@ dictionary OutPoint {
 
 typedef dictionary ChannelDetails;
 
+typedef dictionary SpliceContribution;
+
 typedef dictionary PeerDetails;
 
 [Remote]
@@ -402,6 +405,9 @@ typedef string ChannelId;
 
 [Custom]
 typedef string UserChannelId;
+
+[Custom]
+typedef string UserSpliceId;
 
 typedef interface Mnemonic;
 

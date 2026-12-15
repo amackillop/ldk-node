@@ -68,7 +68,7 @@ use crate::probing::Prober;
 use crate::runtime::Runtime;
 use crate::types::{
 	ChainMonitor, CustomTlvRecord, DynStore, KeysManager, OnionMessenger, PaymentStore, Sweeper,
-	Wallet,
+	UserSpliceId, Wallet,
 };
 use crate::wallet::provenance::{ChannelOutputRole, ChannelTxFacts, FactsRecordOutcome};
 use crate::wallet::{
@@ -498,6 +498,13 @@ pub enum Event {
 		counterparty_node_id: PublicKey,
 		/// The outpoint of the channel's splice funding transaction.
 		new_funding_txo: OutPoint,
+		/// The id given to the call that made our contribution to the splice, or that the LSPS2
+		/// service gave its own splice.
+		///
+		/// Will be `None` for a contribution that carries no id, for a channel written by a version
+		/// that did not record our contribution, and for events serialized by versions that did
+		/// not record it.
+		user_splice_id: Option<UserSpliceId>,
 	},
 	/// A channel splice negotiation round with local inputs or outputs, or a fee bump of a
 	/// splice's funding transaction, has failed.
@@ -523,6 +530,12 @@ pub enum Event {
 		/// Will be `None` for events serialized by LDK Node v0.7, and for a failure LDK persisted
 		/// before an upgrade to this version and reports after it.
 		parameters: Option<SpliceParameters>,
+		/// The id given to the call that made the failed contribution, or that the LSPS2 service
+		/// gave its own splice.
+		///
+		/// Will be `None` for a contribution that carries no id, whenever `parameters` is `None`,
+		/// and for events serialized by versions that did not record it.
+		user_splice_id: Option<UserSpliceId>,
 	},
 }
 
@@ -601,6 +614,7 @@ impl_writeable_tlv_based_enum!(Event,
 		(3, counterparty_node_id, required),
 		(5, user_channel_id, required),
 		(7, new_funding_txo, required),
+		(1_000_001, user_splice_id, option), // Fork type; renumber when upstreamed
 	},
 	(9, SpliceNegotiationFailed) => {
 		(1, channel_id, required),
@@ -609,6 +623,7 @@ impl_writeable_tlv_based_enum!(Event,
 		// TLV 7 (abandoned_funding_txo) may be set for LDK Node v0.7.
 		(9, reason, upgradable_option),
 		(11, parameters, upgradable_option),
+		(1_000_001, user_splice_id, option), // Fork type; renumber when upstreamed
 	},
 	// The fork's own variant, kept clear of upstream's next numbers until it is renumbered upstream.
 	(255, PaymentReceiveFailed) => {
@@ -3236,6 +3251,7 @@ where
 					user_channel_id: UserChannelId(user_channel_id),
 					counterparty_node_id,
 					new_funding_txo,
+					user_splice_id: user_splice_id.map(UserSpliceId),
 				};
 
 				match self.event_queue.add_event(event).await {
@@ -3305,6 +3321,7 @@ where
 					counterparty_node_id,
 					reason: Some(reason.into()),
 					parameters,
+					user_splice_id: user_splice_id.map(UserSpliceId),
 				};
 
 				match self.event_queue.add_event(event).await {
@@ -3915,8 +3932,46 @@ mod tests {
 				counterparty_node_id,
 				reason: None,
 				parameters: None,
+				user_splice_id: None,
 			})
 		);
+	}
+
+	#[tokio::test]
+	async fn splice_negotiated_round_trips_user_splice_id() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let logger = Arc::new(TestLogger::new());
+		let event_queue = Arc::new(EventQueue::new(Arc::clone(&store), Arc::clone(&logger)));
+
+		let expected_event = Event::SpliceNegotiated {
+			channel_id: ChannelId([42u8; 32]),
+			user_channel_id: UserChannelId(4242),
+			counterparty_node_id: PublicKey::from_str(
+				"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+			)
+			.unwrap(),
+			new_funding_txo: OutPoint {
+				txid: Txid::from_str(
+					"0101010101010101010101010101010101010101010101010101010101010101",
+				)
+				.unwrap(),
+				vout: 1,
+			},
+			user_splice_id: Some(UserSpliceId(7)),
+		};
+		event_queue.add_event(expected_event.clone()).await.unwrap();
+
+		let persisted_bytes = KVStore::read(
+			&*store,
+			EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
+			EVENT_QUEUE_PERSISTENCE_SECONDARY_NAMESPACE,
+			EVENT_QUEUE_PERSISTENCE_KEY,
+		)
+		.await
+		.unwrap();
+		let deser_event_queue =
+			EventQueue::read(&mut &persisted_bytes[..], (Arc::clone(&store), logger)).unwrap();
+		assert_eq!(deser_event_queue.next_event(), Some(expected_event));
 	}
 
 	#[tokio::test]
@@ -3941,6 +3996,7 @@ mod tests {
 					script_pubkey: ScriptBuf::new(),
 				}],
 			}),
+			user_splice_id: Some(UserSpliceId(7)),
 		};
 		event_queue.add_event(expected_event.clone()).await.unwrap();
 
@@ -3971,6 +4027,7 @@ mod tests {
 			counterparty_node_id,
 			reason: Some(SpliceFailureReason::PeerDisconnected),
 			parameters: Some(SpliceParameters::In { amount_sats: 10_000 }),
+			user_splice_id: Some(UserSpliceId(7)),
 		};
 
 		// The new fields use odd TLVs, so a reader without them — LDK Node v0.7 — must

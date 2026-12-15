@@ -52,7 +52,7 @@ use ldk_node::payment::{
 };
 use ldk_node::{
 	BuildError, Builder, Event, Node, NodeError, ReserveType, SpliceCandidateStatus,
-	SpliceFailureReason, SpliceOutput, SpliceParameters, UserChannelId,
+	SpliceFailureReason, SpliceOutput, SpliceParameters, UserChannelId, UserSpliceId,
 };
 use lightning::chain::channelmonitor::ANTI_REORG_DELAY;
 use lightning::ln::channelmanager::{PaymentId, BREAKDOWN_TIMEOUT};
@@ -1823,7 +1823,9 @@ async fn inputs_of_a_pending_splice_stay_locked_across_restart() {
 		open_channel_keeping_a_coin(&bitcoind, &electrsd, &node_a, &node_b).await;
 
 	let spendable_before_sats = node_a.list_balances().spendable_onchain_balance_sats;
-	node_a.splice_in(&user_channel_id_a, node_b.node_id(), 300_000, None, None).unwrap();
+	node_a
+		.splice_in(&user_channel_id_a, node_b.node_id(), 300_000, None, None, UserSpliceId(0))
+		.unwrap();
 	let splice_txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
 	wait_for_tx(&electrsd.client, splice_txo.txid).await;
 	let spendable_locked_sats = node_a.list_balances().spendable_onchain_balance_sats;
@@ -1835,6 +1837,91 @@ async fn inputs_of_a_pending_splice_stay_locked_across_restart() {
 
 	assert_eq!(logs_a.count(UNLOCKED_UNREFERENCED_OUTPUT), 0);
 	assert_eq!(node_a.list_balances().spendable_onchain_balance_sats, spendable_locked_sats);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[cfg(feature = "chain-esplora")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn user_splice_id_is_carried_by_the_splice_and_its_events_across_restart() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd_for_splice_rbf();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let mut config_a = random_config();
+	config_a.store_type = TestStoreType::Sqlite;
+	let node_a = setup_node(&chain_source, config_a.clone());
+	let node_b = setup_node(&chain_source, random_config());
+	let user_channel_id_a =
+		open_channel_keeping_a_coin(&bitcoind, &electrsd, &node_a, &node_b).await;
+
+	let splice_id = UserSpliceId(42);
+	let contribution = node_a
+		.splice_in(&user_channel_id_a, node_b.node_id(), 300_000, None, None, splice_id)
+		.unwrap();
+	assert_eq!(contribution.user_splice_id, Some(splice_id));
+	match contribution.parameters {
+		SpliceParameters::In { amount_sats } => assert!(amount_sats >= 300_000),
+		ref parameters => panic!("unexpected parameters {parameters:?}"),
+	}
+	assert!(contribution.estimated_fee_sats > 0);
+
+	async fn next_splice_negotiated(node: &TestNode) -> (bitcoin::OutPoint, Option<UserSpliceId>) {
+		let event = tokio::time::timeout(Duration::from_secs(60), node.next_event_async())
+			.await
+			.expect("SpliceNegotiated within 60s");
+		match event {
+			Event::SpliceNegotiated { new_funding_txo, user_splice_id, .. } => {
+				(new_funding_txo, user_splice_id)
+			},
+			event => panic!("unexpected event {event:?}"),
+		}
+	}
+
+	// The event is read but not handled, so the restart delivers it again.
+	let (splice_txo, event_splice_id) = next_splice_negotiated(&node_a).await;
+	assert_eq!(event_splice_id, Some(splice_id));
+	wait_for_tx(&electrsd.client, splice_txo.txid).await;
+
+	node_a.stop().unwrap();
+	drop(node_a);
+	let node_a = setup_node(&chain_source, config_a);
+
+	assert_eq!(next_splice_negotiated(&node_a).await, (splice_txo, Some(splice_id)));
+	node_a.event_handled().unwrap();
+	let details = node_a.list_channels().remove(0).splice_details.expect("a pending splice");
+	let ids: Vec<_> = details
+		.candidates
+		.iter()
+		.map(|candidate| candidate.contribution.as_ref().and_then(|c| c.user_splice_id))
+		.collect();
+	assert_eq!(ids, vec![Some(splice_id)]);
+
+	let bump_id = UserSpliceId(43);
+	let bump = node_a
+		.bump_channel_funding_fee(&user_channel_id_a, node_b.node_id(), None, None, Some(bump_id))
+		.unwrap();
+	assert_eq!(bump.user_splice_id, Some(bump_id));
+	let (bump_txo, event_bump_id) = next_splice_negotiated(&node_a).await;
+	node_a.event_handled().unwrap();
+	assert_ne!(bump_txo, splice_txo);
+	assert_eq!(event_bump_id, Some(bump_id));
+	let details = node_a.list_channels().remove(0).splice_details.expect("a pending splice");
+	let ids: Vec<_> = details
+		.candidates
+		.iter()
+		.map(|candidate| candidate.contribution.as_ref().and_then(|c| c.user_splice_id))
+		.collect();
+	assert_eq!(ids, vec![Some(splice_id), Some(bump_id)]);
+
+	// Without an id, a bump continues the bumped splice's.
+	let rebump = node_a
+		.bump_channel_funding_fee(&user_channel_id_a, node_b.node_id(), None, None, None)
+		.unwrap();
+	assert_eq!(rebump.user_splice_id, Some(bump_id));
+	let (rebump_txo, event_rebump_id) = next_splice_negotiated(&node_a).await;
+	node_a.event_handled().unwrap();
+	assert_ne!(rebump_txo, bump_txo);
+	assert_eq!(event_rebump_id, Some(bump_id));
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();
@@ -1859,7 +1946,9 @@ async fn inputs_of_a_splice_lost_across_restart_are_unlocked() {
 
 	let spendable_before_sats = node_a.list_balances().spendable_onchain_balance_sats;
 	node_a.disconnect(node_b.node_id()).unwrap();
-	node_a.splice_in(&user_channel_id_a, node_b.node_id(), 300_000, None, None).unwrap();
+	node_a
+		.splice_in(&user_channel_id_a, node_b.node_id(), 300_000, None, None, UserSpliceId(0))
+		.unwrap();
 	let spendable_locked_sats = node_a.list_balances().spendable_onchain_balance_sats;
 	assert!(spendable_locked_sats <= spendable_before_sats - 300_000);
 
@@ -3595,7 +3684,8 @@ async fn splice_channel() {
 			&address,
 			excessive_splice_out_sats,
 			None,
-			None
+			None,
+			UserSpliceId(0)
 		),
 		Err(NodeError::ChannelSplicingFailed),
 	);
@@ -3605,7 +3695,14 @@ async fn splice_channel() {
 	let amount_msat = 400_000_000;
 
 	assert_eq!(
-		node_b.splice_in(&user_channel_id_b, node_b.node_id(), 5_000_000, None, None),
+		node_b.splice_in(
+			&user_channel_id_b,
+			node_b.node_id(),
+			5_000_000,
+			None,
+			None,
+			UserSpliceId(0)
+		),
 		Err(NodeError::ChannelSplicingFailed),
 	);
 	assert_eq!(
@@ -3615,7 +3712,8 @@ async fn splice_channel() {
 			&address,
 			amount_msat / 1000,
 			None,
-			None
+			None,
+			UserSpliceId(0)
 		),
 		Err(NodeError::ChannelSplicingFailed),
 	);
@@ -3625,7 +3723,9 @@ async fn splice_channel() {
 	);
 
 	// Splice-in funds for Node B so that it has outbound liquidity to make a payment
-	node_b.splice_in(&user_channel_id_b, node_a.node_id(), 4_000_000, None, None).unwrap();
+	node_b
+		.splice_in(&user_channel_id_b, node_a.node_id(), 4_000_000, None, None, UserSpliceId(0))
+		.unwrap();
 
 	let txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
 
@@ -3682,7 +3782,15 @@ async fn splice_channel() {
 	// Splice-out funds for Node A from the payment sent by Node B
 	let address = node_a.onchain_payment().new_address().unwrap();
 	node_a
-		.splice_out(&user_channel_id_a, node_b.node_id(), &address, amount_msat / 1000, None, None)
+		.splice_out(
+			&user_channel_id_a,
+			node_b.node_id(),
+			&address,
+			amount_msat / 1000,
+			None,
+			None,
+			UserSpliceId(0),
+		)
 		.unwrap();
 
 	let txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
@@ -3765,7 +3873,9 @@ async fn zero_conf_channel_second_splice_is_recorded_as_its_own_payment() {
 	node_a.sync_wallets().unwrap();
 	node_b.sync_wallets().unwrap();
 
-	node_a.splice_in(&user_channel_id_a, node_b.node_id(), 1_000_000, None, None).unwrap();
+	node_a
+		.splice_in(&user_channel_id_a, node_b.node_id(), 1_000_000, None, None, UserSpliceId(0))
+		.unwrap();
 	let first = expect_splice_negotiated_event!(node_a, node_b.node_id());
 	wait_for_classified_funding_payment(&node_a, first.txid).await;
 	// The splice locks once confirmed, re-signaled as `ChannelReady`.
@@ -3776,7 +3886,9 @@ async fn zero_conf_channel_second_splice_is_recorded_as_its_own_payment() {
 	expect_channel_ready_event!(node_a, node_b.node_id());
 	expect_channel_ready_event!(node_b, node_a.node_id());
 
-	node_a.splice_in(&user_channel_id_a, node_b.node_id(), 1_000_000, None, None).unwrap();
+	node_a
+		.splice_in(&user_channel_id_a, node_b.node_id(), 1_000_000, None, None, UserSpliceId(0))
+		.unwrap();
 	let second = expect_splice_negotiated_event!(node_a, node_b.node_id());
 	wait_for_classified_funding_payment(&node_a, second.txid).await;
 	wait_for_tx(&electrsd.client, second.txid).await;
@@ -3855,7 +3967,8 @@ async fn do_splice_out_max(is_funder: bool, fee_rate: Option<FeeRate>, bump_fee:
 			peer.node_id(),
 			&address,
 			None,
-			None
+			None,
+			UserSpliceId(0)
 		),
 		Err(NodeError::ChannelSplicingFailed)
 	);
@@ -3867,7 +3980,8 @@ async fn do_splice_out_max(is_funder: bool, fee_rate: Option<FeeRate>, bump_fee:
 			peer.node_id(),
 			&wrong_network_address,
 			None,
-			None
+			None,
+			UserSpliceId(0)
 		),
 		Err(NodeError::InvalidAddress)
 	);
@@ -3875,7 +3989,14 @@ async fn do_splice_out_max(is_funder: bool, fee_rate: Option<FeeRate>, bump_fee:
 		// The balance covers a non-dust output alone, but fees would leave the output below dust.
 		assert!(initial.next_splice_out_maximum_sat >= minimum_output_sat);
 		assert_eq!(
-			node.splice_out_max(&initial.user_channel_id, peer.node_id(), &address, None, None),
+			node.splice_out_max(
+				&initial.user_channel_id,
+				peer.node_id(),
+				&address,
+				None,
+				None,
+				UserSpliceId(0)
+			),
 			Err(NodeError::ChannelSplicingFailed)
 		);
 	}
@@ -3909,7 +4030,8 @@ async fn do_splice_out_max(is_funder: bool, fee_rate: Option<FeeRate>, bump_fee:
 			peer.node_id(),
 			&address,
 			Some(FeeRate::from_sat_per_kwu(1_000_000).into()),
-			None
+			None,
+			UserSpliceId(0)
 		),
 		Err(NodeError::ChannelSplicingFailed)
 	);
@@ -3919,6 +4041,7 @@ async fn do_splice_out_max(is_funder: bool, fee_rate: Option<FeeRate>, bump_fee:
 		&address,
 		fee_rate.map(Into::into),
 		None,
+		UserSpliceId(0),
 	)
 	.unwrap();
 	let txo = expect_splice_negotiated_event!(node, peer.node_id());
@@ -3929,7 +4052,8 @@ async fn do_splice_out_max(is_funder: bool, fee_rate: Option<FeeRate>, bump_fee:
 			peer.node_id(),
 			&address,
 			fee_rate.map(Into::into),
-			None
+			None,
+			UserSpliceId(0)
 		),
 		Err(NodeError::ChannelSplicingFailed)
 	);
@@ -4000,6 +4124,7 @@ async fn do_splice_out_max(is_funder: bool, fee_rate: Option<FeeRate>, bump_fee:
 		&before.user_channel_id,
 		peer.node_id(),
 		Some(bump_fee_rate.into()),
+		None,
 		None,
 	)
 	.unwrap();
@@ -4101,6 +4226,7 @@ async fn splice_channel_with_fee_rate() {
 			100_000,
 			Some(fee_rate.into()),
 			None,
+			UserSpliceId(0),
 		)
 		.unwrap();
 
@@ -4123,7 +4249,14 @@ async fn splice_channel_with_fee_rate() {
 	// pending splice's feerate lets the replacement reuse its inputs, paying the higher fee from
 	// their change.
 	node_a
-		.splice_in(&user_channel_id_a, node_b.node_id(), 100_000, Some(fee_rate.into()), None)
+		.splice_in(
+			&user_channel_id_a,
+			node_b.node_id(),
+			100_000,
+			Some(fee_rate.into()),
+			None,
+			UserSpliceId(0),
+		)
 		.unwrap();
 
 	let original_txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
@@ -4138,6 +4271,7 @@ async fn splice_channel_with_fee_rate() {
 			&user_channel_id_a,
 			node_b.node_id(),
 			Some(bump_fee_rate.into()),
+			None,
 			None,
 		)
 		.unwrap();
@@ -4166,6 +4300,7 @@ async fn splice_channel_with_fee_rate() {
 			Some(fee_rate.into()),
 			None,
 			Vec::new(),
+			UserSpliceId(0),
 		)
 		.unwrap();
 
@@ -4252,12 +4387,14 @@ async fn run_rbf_splice_channel_test(confirm_original: bool) {
 
 	// bump_channel_funding_fee should fail when there's no pending splice
 	assert_eq!(
-		node_b.bump_channel_funding_fee(&user_channel_id_b, node_a.node_id(), None, None),
+		node_b.bump_channel_funding_fee(&user_channel_id_b, node_a.node_id(), None, None, None),
 		Err(NodeError::ChannelSplicingFailed),
 	);
 
 	// Initiate a splice-in to create a pending splice
-	node_b.splice_in(&user_channel_id_b, node_a.node_id(), 1_000_000, None, None).unwrap();
+	node_b
+		.splice_in(&user_channel_id_b, node_a.node_id(), 1_000_000, None, None, UserSpliceId(0))
+		.unwrap();
 
 	let original_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
 
@@ -4293,12 +4430,21 @@ async fn run_rbf_splice_channel_test(confirm_original: bool) {
 	// Re-splicing the pending splice we already contributed to is rejected; the RBF guard points at
 	// bump_channel_funding_fee instead.
 	assert_eq!(
-		node_b.splice_in(&user_channel_id_b, node_a.node_id(), 1_000_000, None, None),
+		node_b.splice_in(
+			&user_channel_id_b,
+			node_a.node_id(),
+			1_000_000,
+			None,
+			None,
+			UserSpliceId(0)
+		),
 		Err(NodeError::ChannelSplicingFailed),
 	);
 
 	// bump_channel_funding_fee should succeed when there's a pending splice
-	node_b.bump_channel_funding_fee(&user_channel_id_b, node_a.node_id(), None, None).unwrap();
+	node_b
+		.bump_channel_funding_fee(&user_channel_id_b, node_a.node_id(), None, None, None)
+		.unwrap();
 
 	let rbf_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
 
@@ -4462,7 +4608,8 @@ async fn splice_in_fee_does_not_spend_anchor_reserve() {
 			node_a.node_id(),
 			splice_amount_sat,
 			Some(fee_rate.into()),
-			None
+			None,
+			UserSpliceId(0)
 		)
 	);
 
@@ -4481,7 +4628,8 @@ async fn splice_in_fee_does_not_spend_anchor_reserve() {
 			node_a.node_id(),
 			balances.spendable_onchain_balance_sats - 15_500,
 			Some(fee_rate.into()),
-			None
+			None,
+			UserSpliceId(0)
 		)
 	);
 	assert_eq!(
@@ -4490,7 +4638,16 @@ async fn splice_in_fee_does_not_spend_anchor_reserve() {
 	);
 
 	// At the ~1 sat/vB the estimator yields on regtest, the fee fits next to the reserve.
-	node_b.splice_in(&user_channel_id_b, node_a.node_id(), splice_amount_sat, None, None).unwrap();
+	node_b
+		.splice_in(
+			&user_channel_id_b,
+			node_a.node_id(),
+			splice_amount_sat,
+			None,
+			None,
+			UserSpliceId(0),
+		)
+		.unwrap();
 	let txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
 	wait_for_classified_funding_payment(&node_b, txo.txid).await;
 	wait_for_tx(&electrsd.client, txo.txid).await;
@@ -4558,6 +4715,7 @@ async fn splice_in_bump_fee_does_not_spend_anchor_reserve() {
 			splice_amount_sat,
 			Some(fee_rate.into()),
 			None,
+			UserSpliceId(0),
 		)
 		.unwrap();
 	let original_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
@@ -4596,6 +4754,7 @@ async fn splice_in_bump_fee_does_not_spend_anchor_reserve() {
 			&user_channel_id_b,
 			node_a.node_id(),
 			Some(max_fee_rate.into()),
+			None,
 			None
 		),
 		Err(NodeError::ChannelSplicingFailed)
@@ -4604,7 +4763,13 @@ async fn splice_in_bump_fee_does_not_spend_anchor_reserve() {
 	// At the original feerate, the bump is raised to the RBF minimum, which the room held back for
 	// paying up to 1.5 times the original feerate covers.
 	node_b
-		.bump_channel_funding_fee(&user_channel_id_b, node_a.node_id(), Some(fee_rate.into()), None)
+		.bump_channel_funding_fee(
+			&user_channel_id_b,
+			node_a.node_id(),
+			Some(fee_rate.into()),
+			None,
+			None,
+		)
 		.unwrap();
 	let rbf_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
 	assert_ne!(rbf_txo, original_txo, "RBF should produce a different funding txo");
@@ -4682,7 +4847,8 @@ async fn max_fee_rate_bounds_a_splice_and_its_bump() {
 			node_a.node_id(),
 			100_000,
 			None,
-			Some(below_estimate.into())
+			Some(below_estimate.into()),
+			UserSpliceId(0)
 		),
 		Err(NodeError::InvalidFeeRate)
 	);
@@ -4693,13 +4859,21 @@ async fn max_fee_rate_bounds_a_splice_and_its_bump() {
 			&address,
 			100_000,
 			None,
-			Some(below_estimate_a.into())
+			Some(below_estimate_a.into()),
+			UserSpliceId(0)
 		),
 		Err(NodeError::InvalidFeeRate)
 	);
 
 	node_b
-		.splice_in(&user_channel_id_b, node_a.node_id(), 100_000, None, Some(estimate.into()))
+		.splice_in(
+			&user_channel_id_b,
+			node_a.node_id(),
+			100_000,
+			None,
+			Some(estimate.into()),
+			UserSpliceId(0),
+		)
 		.unwrap();
 	let original_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
 	wait_for_tx(&electrsd.client, original_txo.txid).await;
@@ -4710,7 +4884,8 @@ async fn max_fee_rate_bounds_a_splice_and_its_bump() {
 			&user_channel_id_b,
 			node_a.node_id(),
 			None,
-			Some(estimate.into())
+			Some(estimate.into()),
+			None
 		),
 		Err(NodeError::ChannelSplicingFailed)
 	);
@@ -4719,13 +4894,16 @@ async fn max_fee_rate_bounds_a_splice_and_its_bump() {
 			&user_channel_id_b,
 			node_a.node_id(),
 			None,
-			Some(below_estimate.into())
+			Some(below_estimate.into()),
+			None
 		),
 		Err(NodeError::InvalidFeeRate)
 	);
 
 	// Unset, the maximum is 1.5 times the estimate, which covers the RBF minimum.
-	node_b.bump_channel_funding_fee(&user_channel_id_b, node_a.node_id(), None, None).unwrap();
+	node_b
+		.bump_channel_funding_fee(&user_channel_id_b, node_a.node_id(), None, None, None)
+		.unwrap();
 	let rbf_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
 	assert_ne!(rbf_txo, original_txo);
 
@@ -4793,7 +4971,8 @@ async fn splice_out_of_the_reported_maximum_confirms() {
 			&address,
 			maximum_sat + 1,
 			Some(fee_rate.into()),
-			None
+			None,
+			UserSpliceId(0)
 		),
 		Err(NodeError::ChannelSplicingFailed)
 	);
@@ -4806,6 +4985,7 @@ async fn splice_out_of_the_reported_maximum_confirms() {
 			maximum_sat,
 			Some(fee_rate.into()),
 			None,
+			UserSpliceId(0),
 		)
 		.unwrap();
 	let splice_txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
@@ -4878,6 +5058,7 @@ async fn splice_in_with_all_leaves_out_excluded_coins() {
 			Some(fee_rate.into()),
 			None,
 			vec![kept],
+			UserSpliceId(0),
 		)
 		.unwrap();
 	let splice_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
@@ -4903,6 +5084,7 @@ async fn splice_in_with_all_leaves_out_excluded_coins() {
 			Some(fee_rate.into()),
 			None,
 			vec![kept],
+			UserSpliceId(0),
 		),
 		Err(NodeError::InsufficientFunds)
 	);
@@ -4941,7 +5123,14 @@ async fn splice_details_report_a_pending_splice_and_its_confirmations() {
 
 	let fee_rate = FeeRate::from_sat_per_vb(2).unwrap();
 	node_b
-		.splice_in(&user_channel_id_b, node_a.node_id(), 200_000, Some(fee_rate.into()), None)
+		.splice_in(
+			&user_channel_id_b,
+			node_a.node_id(),
+			200_000,
+			Some(fee_rate.into()),
+			None,
+			UserSpliceId(0),
+		)
 		.unwrap();
 	let splice_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
 	wait_for_tx(&electrsd.client, splice_txo.txid).await;
@@ -5045,7 +5234,14 @@ async fn splice_out_bump_fee_does_not_spend_anchor_reserve() {
 	let fee_rate = FeeRate::from_sat_per_kwu(1_000);
 	let address = bitcoind.client.new_address().expect("failed to get new address");
 	node_a
-		.splice_out_max(&user_channel_id_a, node_b.node_id(), &address, Some(fee_rate.into()), None)
+		.splice_out_max(
+			&user_channel_id_a,
+			node_b.node_id(),
+			&address,
+			Some(fee_rate.into()),
+			None,
+			UserSpliceId(0),
+		)
 		.unwrap();
 	let original_txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
 	wait_for_tx(&electrsd.client, original_txo.txid).await;
@@ -5073,6 +5269,7 @@ async fn splice_out_bump_fee_does_not_spend_anchor_reserve() {
 			&user_channel_id_a,
 			node_b.node_id(),
 			Some(bump_fee_rate.into()),
+			None,
 			None
 		),
 		Err(NodeError::ChannelSplicingFailed)
@@ -5106,6 +5303,7 @@ async fn splice_out_bump_fee_does_not_spend_anchor_reserve() {
 			&user_channel_id_a,
 			node_b.node_id(),
 			Some(bump_fee_rate.into()),
+			None,
 			None,
 		)
 		.unwrap();
@@ -5205,7 +5403,14 @@ async fn run_splice_in_with_all_bump_fee_test(per_channel_reserve_sats: Option<u
 	assert_eq!(balances_before.total_onchain_balance_sats, premine_amount_sat);
 
 	node_b
-		.splice_in_with_all(&user_channel_id_b, node_a.node_id(), None, None, Vec::new())
+		.splice_in_with_all(
+			&user_channel_id_b,
+			node_a.node_id(),
+			None,
+			None,
+			Vec::new(),
+			UserSpliceId(0),
+		)
 		.unwrap();
 
 	let original_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
@@ -5225,7 +5430,9 @@ async fn run_splice_in_with_all_bump_fee_test(per_channel_reserve_sats: Option<u
 		(premine_amount_sat - anchor_reserve_sats) * 1000,
 	);
 
-	node_b.bump_channel_funding_fee(&user_channel_id_b, node_a.node_id(), None, None).unwrap();
+	node_b
+		.bump_channel_funding_fee(&user_channel_id_b, node_a.node_id(), None, None, None)
+		.unwrap();
 
 	let rbf_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
 	assert_ne!(original_txo, rbf_txo, "RBF should produce a different funding txo");
@@ -5337,6 +5544,7 @@ async fn splice_in_with_all_bump_fee_leaving_dust_adds_new_coins() {
 			Some(fee_rate.into()),
 			None,
 			Vec::new(),
+			UserSpliceId(5),
 		)
 		.unwrap();
 
@@ -5377,14 +5585,17 @@ async fn splice_in_with_all_bump_fee_leaving_dust_adds_new_coins() {
 	// At the pending splice's maximum feerate, paying the bump from the same inputs would leave
 	// less than dust to add to the channel.
 	let bump_fee_rate = FeeRate::from_sat_per_kwu(3_000);
-	node_b
+	let bump = node_b
 		.bump_channel_funding_fee(
 			&user_channel_id_b,
 			node_a.node_id(),
 			Some(bump_fee_rate.into()),
 			None,
+			None,
 		)
 		.unwrap();
+	// The rebuilt splice continues the bumped splice's id.
+	assert_eq!(bump.user_splice_id, Some(UserSpliceId(5)));
 
 	let rbf_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
 	assert_ne!(original_txo, rbf_txo, "RBF should produce a different funding txo");
@@ -5505,6 +5716,7 @@ async fn splice_in_with_all_bump_fee_leaving_dust_fails() {
 			Some(fee_rate.into()),
 			None,
 			Vec::new(),
+			UserSpliceId(0),
 		)
 		.unwrap();
 	let original_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
@@ -5530,6 +5742,7 @@ async fn splice_in_with_all_bump_fee_leaving_dust_fails() {
 			&user_channel_id_b,
 			node_a.node_id(),
 			Some(bump_fee_rate.into()),
+			None,
 			None
 		),
 		Err(NodeError::InsufficientFunds)
@@ -5646,7 +5859,9 @@ async fn splice_payment_reorged_to_unconfirmed() {
 	let user_channel_id_b = expect_channel_ready_event!(node_b, node_a.node_id());
 
 	// node_b splices in, recording a funding payment it contributed to.
-	node_b.splice_in(&user_channel_id_b, node_a.node_id(), 1_000_000, None, None).unwrap();
+	node_b
+		.splice_in(&user_channel_id_b, node_a.node_id(), 1_000_000, None, None, UserSpliceId(0))
+		.unwrap();
 	let splice_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
 	wait_for_tx(&electrsd.client, splice_txo.txid).await;
 	// node_b recorded what the splice's transaction is when signing it, so the sync below files it
@@ -5724,7 +5939,9 @@ async fn splice_in_rbf_joins_counterparty_splice() {
 
 	// node_b (which didn't fund the channel open, so holds the on-chain balance) initiates a
 	// splice-in; node_a does not contribute to this first candidate.
-	node_b.splice_in(&user_channel_id_b, node_a.node_id(), 1_000_000, None, None).unwrap();
+	node_b
+		.splice_in(&user_channel_id_b, node_a.node_id(), 1_000_000, None, None, UserSpliceId(0))
+		.unwrap();
 	let counterparty_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
 	wait_for_tx(&electrsd.client, counterparty_txo.txid).await;
 	node_a.sync_wallets().unwrap();
@@ -5733,7 +5950,9 @@ async fn splice_in_rbf_joins_counterparty_splice() {
 	// node_a contributes to the pending splice via RBF. Before honoring the funding template's RBF
 	// minimum feerate, this was rejected with FeeRateBelowRbfMinimum because node_a's funding
 	// feerate estimate sat below the minimum required to replace the in-flight transaction.
-	node_a.splice_in(&user_channel_id_a, node_b.node_id(), 100_000, None, None).unwrap();
+	node_a
+		.splice_in(&user_channel_id_a, node_b.node_id(), 100_000, None, None, UserSpliceId(0))
+		.unwrap();
 	let rbf_txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
 	expect_splice_negotiated_event!(node_b, node_a.node_id());
 	assert_ne!(counterparty_txo, rbf_txo, "node_a's RBF should produce a different funding txo");
@@ -5806,7 +6025,9 @@ async fn open_and_splice_from_counterparty(
 	let user_channel_id_a = expect_channel_ready_event!(node_a, node_b.node_id());
 	let user_channel_id_b = expect_channel_ready_event!(node_b, node_a.node_id());
 
-	node_b.splice_in(&user_channel_id_b, node_a.node_id(), 1_000_000, None, None).unwrap();
+	node_b
+		.splice_in(&user_channel_id_b, node_a.node_id(), 1_000_000, None, None, UserSpliceId(0))
+		.unwrap();
 	let counterparty_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
 	wait_for_tx(&electrsd.client, counterparty_txo.txid).await;
 	node_a.sync_wallets().unwrap();
@@ -5990,7 +6211,9 @@ async fn open_and_join_counterparty_splice(
 	let user_channel_id_a = expect_channel_ready_event!(node_a, node_b.node_id());
 	let user_channel_id_b = expect_channel_ready_event!(node_b, node_a.node_id());
 
-	node_b.splice_in(&user_channel_id_b, node_a.node_id(), 1_000_000, None, None).unwrap();
+	node_b
+		.splice_in(&user_channel_id_b, node_a.node_id(), 1_000_000, None, None, UserSpliceId(0))
+		.unwrap();
 	let first_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
 	let first_tx = wait_for_transaction(bitcoind, electrsd, first_txo.txid).await;
 	wait_for_classified_funding_payment(node_b, first_txo.txid).await;
@@ -5998,7 +6221,9 @@ async fn open_and_join_counterparty_splice(
 	node_b.sync_wallets().unwrap();
 
 	deprioritise_transaction(bitcoind, first_txo.txid);
-	node_a.splice_in(&user_channel_id_a, node_b.node_id(), 100_000, None, None).unwrap();
+	node_a
+		.splice_in(&user_channel_id_a, node_b.node_id(), 100_000, None, None, UserSpliceId(0))
+		.unwrap();
 	let rbf_txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
 	expect_splice_negotiated_event!(node_b, node_a.node_id());
 	assert_ne!(first_txo, rbf_txo, "node A's round should replace node B's");
@@ -6135,7 +6360,9 @@ async fn signed_splice_round_the_monitor_watches_is_kept_at_close() {
 	let broadcast_b = logs_b.count(BROADCAST_FUNDING);
 	let resolved_a = logs_a.count(CLOSED_CHANNEL_ROUNDS_RESOLVED);
 
-	node_a.splice_in(&user_channel_id_a, node_b.node_id(), 200_000, None, None).unwrap();
+	node_a
+		.splice_in(&user_channel_id_a, node_b.node_id(), 200_000, None, None, UserSpliceId(0))
+		.unwrap();
 	// Recording the round writes what the transaction is before the round is signed, so node A does
 	// not sign while those writes are held, and node B's `commitment_signed` is stashed until it
 	// has.
@@ -6251,7 +6478,9 @@ async fn broadcast_splice_round_lost_to_a_close_fails_its_payment() {
 		.and_then(|channel| channel.funding_txo)
 		.expect("the channel has a funding");
 
-	node_a.splice_in(&user_channel_id_a, node_b.node_id(), 500_000, None, None).unwrap();
+	node_a
+		.splice_in(&user_channel_id_a, node_b.node_id(), 500_000, None, None, UserSpliceId(0))
+		.unwrap();
 	let splice_txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
 	wait_for_tx(&electrsd.client, splice_txo.txid).await;
 	wait_for_classified_funding_payment(&node_a, splice_txo.txid).await;
@@ -6416,7 +6645,9 @@ async fn signed_splice_round_the_monitor_does_not_watch_is_dropped_at_close() {
 	let reclaimed_a = logs_a.count(RECLAIMED_ADDRESSES);
 
 	let hold_b = Arc::clone(&store_b.serializer).write_owned().await;
-	node_a.splice_in(&user_channel_id_a, node_b.node_id(), 200_000, None, None).unwrap();
+	node_a
+		.splice_in(&user_channel_id_a, node_b.node_id(), 200_000, None, None, UserSpliceId(0))
+		.unwrap();
 	assert!(logs_a.wait_for_count(SIGNED_FUNDING, signed_a + 1).await, "node A never signed");
 	let rbf_txid = only_signed_round_txid(&logs_a);
 	assert_eq!(logs_b.count(SIGNED_FUNDING), signed_b, "node B signed with its writes held");
@@ -6491,7 +6722,9 @@ async fn zero_conf_splice_from_untrusted_peer_requires_confirmations() {
 	node_a.sync_wallets().unwrap();
 	node_b.sync_wallets().unwrap();
 
-	node_b.splice_in(&user_channel_id_b, node_a.node_id(), 1_000_000, None, None).unwrap();
+	node_b
+		.splice_in(&user_channel_id_b, node_a.node_id(), 1_000_000, None, None, UserSpliceId(0))
+		.unwrap();
 	let splice = expect_splice_negotiated_event!(node_b, node_a.node_id());
 	wait_for_tx(&electrsd.client, splice.txid).await;
 
@@ -6563,7 +6796,16 @@ async fn splice_rounds_discarded_while_the_channel_is_listed_fail_at_close() {
 	// spends node A's only coin, leaving less than dust over its fee of about 220 sats, which goes
 	// to the fee rather than to change.
 	let splice_amount_sat = node_a.list_balances().spendable_onchain_balance_sats - 400;
-	node_a.splice_in(&user_channel_id_a, node_b.node_id(), splice_amount_sat, None, None).unwrap();
+	node_a
+		.splice_in(
+			&user_channel_id_a,
+			node_b.node_id(),
+			splice_amount_sat,
+			None,
+			None,
+			UserSpliceId(0),
+		)
+		.unwrap();
 	let first_txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
 	let first_round = wait_for_transaction(&bitcoind, &electrsd, first_txo.txid).await;
 	wait_for_classified_funding_payment(&node_a, first_txo.txid).await;
@@ -6589,6 +6831,7 @@ async fn splice_rounds_discarded_while_the_channel_is_listed_fail_at_close() {
 			&user_channel_id_a,
 			node_b.node_id(),
 			Some(bump_fee_rate.into()),
+			None,
 			None,
 		)
 		.unwrap();
@@ -6736,7 +6979,9 @@ async fn splice_failure_surfaced_after_disconnect_mid_negotiation() {
 	expect_channel_ready_event!(node_b, node_a.node_id());
 
 	// The 3M target forces roughly 95 of the 32k-sat UTXOs into the contribution.
-	node_a.splice_in(&user_channel_id_a, node_b.node_id(), 3_000_000, None, None).unwrap();
+	node_a
+		.splice_in(&user_channel_id_a, node_b.node_id(), 3_000_000, None, None, UserSpliceId(0))
+		.unwrap();
 
 	// Disconnect as soon as the negotiation is in flight. The negotiation keeps running while the
 	// disconnect is processed — `Node::disconnect` first persists a peer-store removal on the
@@ -6762,7 +7007,9 @@ async fn splice_failure_surfaced_after_disconnect_mid_negotiation() {
 	// The failed splice's inputs were released; the application initiates a new splice, which
 	// completes. A second copy of the failure event would pop here instead and panic: the failure
 	// is reported exactly once.
-	node_a.splice_in(&user_channel_id_a, node_b.node_id(), 3_000_000, None, None).unwrap();
+	node_a
+		.splice_in(&user_channel_id_a, node_b.node_id(), 3_000_000, None, None, UserSpliceId(0))
+		.unwrap();
 	let txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
 
 	wait_for_classified_funding_payment(&node_a, txo.txid).await;
@@ -6835,7 +7082,15 @@ async fn splice_loss_surfaced_after_restart() {
 		node_a.disconnect(node_b.node_id()).unwrap();
 		let address = node_a.onchain_payment().new_address().unwrap();
 		node_a
-			.splice_out(&user_channel_id_a, node_b.node_id(), &address, 500_000, None, None)
+			.splice_out(
+				&user_channel_id_a,
+				node_b.node_id(),
+				&address,
+				500_000,
+				None,
+				None,
+				UserSpliceId(0),
+			)
 			.unwrap();
 
 		let onchain_balance_before_sat = node_a.list_balances().total_onchain_balance_sats;
@@ -6871,7 +7126,15 @@ async fn splice_loss_surfaced_after_restart() {
 	let node_b_addr = node_b.listening_addresses().unwrap().first().unwrap().clone();
 	node_a.connect(node_b.node_id(), node_b_addr, false).unwrap();
 	node_a
-		.splice_out(&user_channel_id_a, node_b.node_id(), &splice_out_address, 500_000, None, None)
+		.splice_out(
+			&user_channel_id_a,
+			node_b.node_id(),
+			&splice_out_address,
+			500_000,
+			None,
+			None,
+			UserSpliceId(0),
+		)
 		.unwrap();
 
 	let txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
@@ -6934,7 +7197,14 @@ async fn splice_in_with_all_failure_reports_the_amount_added() {
 		let onchain_balance_sats = node_a.list_balances().total_onchain_balance_sats;
 		node_a.disconnect(node_b.node_id()).unwrap();
 		node_a
-			.splice_in_with_all(&user_channel_id_a, node_b.node_id(), None, None, Vec::new())
+			.splice_in_with_all(
+				&user_channel_id_a,
+				node_b.node_id(),
+				None,
+				None,
+				Vec::new(),
+				UserSpliceId(0),
+			)
 			.unwrap();
 		node_a.stop().unwrap();
 		onchain_balance_sats
@@ -7000,7 +7270,9 @@ async fn splice_rbf_loss_surfaced_after_restart() {
 		expect_channel_ready_event!(node_b, node_a.node_id());
 
 		// Negotiate a splice but leave its transaction unconfirmed so it can be fee-bumped.
-		node_a.splice_in(&user_channel_id_a, node_b.node_id(), 500_000, None, None).unwrap();
+		node_a
+			.splice_in(&user_channel_id_a, node_b.node_id(), 500_000, None, None, UserSpliceId(0))
+			.unwrap();
 		let original_txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
 		wait_for_tx(&electrsd.client, original_txo.txid).await;
 		node_a.sync_wallets().unwrap();
@@ -7009,7 +7281,9 @@ async fn splice_rbf_loss_surfaced_after_restart() {
 		// Bump the fee while disconnected and restart before anything could be negotiated: LDK
 		// drops the queued bump, keeping the negotiated splice at the original feerate.
 		node_a.disconnect(node_b.node_id()).unwrap();
-		node_a.bump_channel_funding_fee(&user_channel_id_a, node_b.node_id(), None, None).unwrap();
+		node_a
+			.bump_channel_funding_fee(&user_channel_id_a, node_b.node_id(), None, None, None)
+			.unwrap();
 		node_a.stop().unwrap();
 		(original_txo, user_channel_id_a)
 	};
@@ -7027,7 +7301,9 @@ async fn splice_rbf_loss_surfaced_after_restart() {
 	// The application initiates a new fee bump, which replaces the funding transaction.
 	let node_b_addr = node_b.listening_addresses().unwrap().first().unwrap().clone();
 	node_a.connect(node_b.node_id(), node_b_addr.clone(), false).unwrap();
-	node_a.bump_channel_funding_fee(&user_channel_id_a, node_b.node_id(), None, None).unwrap();
+	node_a
+		.bump_channel_funding_fee(&user_channel_id_a, node_b.node_id(), None, None, None)
+		.unwrap();
 
 	let rbf_txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
 	assert_ne!(original_txo, rbf_txo, "the new fee bump should produce a different funding txo");
@@ -7105,7 +7381,9 @@ async fn queued_splice_failure_surfaced_after_restart() {
 		let user_channel_id_a = expect_channel_ready_event!(node_a, node_b.node_id());
 		expect_channel_ready_event!(node_b, node_a.node_id());
 
-		node_a.splice_in(&user_channel_id_a, node_b.node_id(), 500_000, None, None).unwrap();
+		node_a
+			.splice_in(&user_channel_id_a, node_b.node_id(), 500_000, None, None, UserSpliceId(0))
+			.unwrap();
 		let pending = expect_splice_negotiated_event!(node_a, node_b.node_id());
 		wait_for_classified_funding_payment(&node_a, pending.txid).await;
 
@@ -7115,7 +7393,9 @@ async fn queued_splice_failure_surfaced_after_restart() {
 		wait_for_tx(&electrsd.client, pending.txid).await;
 		generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
 		node_a.sync_wallets().unwrap();
-		node_a.splice_in(&user_channel_id_a, node_b.node_id(), 300_000, None, None).unwrap();
+		node_a
+			.splice_in(&user_channel_id_a, node_b.node_id(), 300_000, None, None, UserSpliceId(0))
+			.unwrap();
 
 		// Five more confirmations graduate the pending splice's payment on node_a, removing its
 		// record, while its lock still waits on node_b.
@@ -7194,7 +7474,9 @@ async fn splice_payment_tracked_across_restart_before_lock() {
 		let user_channel_id_a = expect_channel_ready_event!(node_a, node_b.node_id());
 		expect_channel_ready_event!(node_b, node_a.node_id());
 
-		node_a.splice_in(&user_channel_id_a, node_b.node_id(), 500_000, None, None).unwrap();
+		node_a
+			.splice_in(&user_channel_id_a, node_b.node_id(), 500_000, None, None, UserSpliceId(0))
+			.unwrap();
 		let txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
 
 		// Stop node_a as soon as the splice is negotiated. node_b broadcasts the transaction
@@ -8964,19 +9246,34 @@ async fn live_node_apis_return_not_running_after_stop() {
 		Err(NodeError::NotRunning)
 	);
 	assert_eq!(
-		node_a.splice_in(&user_channel_id, node_b_id, 10_000, None, None),
+		node_a.splice_in(&user_channel_id, node_b_id, 10_000, None, None, UserSpliceId(0)),
 		Err(NodeError::NotRunning)
 	);
 	assert_eq!(
-		node_a.splice_out(&user_channel_id, node_b_id, &btc_address, 10_000, None, None),
+		node_a.splice_out(
+			&user_channel_id,
+			node_b_id,
+			&btc_address,
+			10_000,
+			None,
+			None,
+			UserSpliceId(0)
+		),
 		Err(NodeError::NotRunning)
 	);
 	assert_eq!(
-		node_a.splice_out_max(&user_channel_id, node_b_id, &btc_address, None, None),
+		node_a.splice_out_max(
+			&user_channel_id,
+			node_b_id,
+			&btc_address,
+			None,
+			None,
+			UserSpliceId(0)
+		),
 		Err(NodeError::NotRunning)
 	);
 	assert_eq!(
-		node_a.bump_channel_funding_fee(&user_channel_id, node_b_id, None, None),
+		node_a.bump_channel_funding_fee(&user_channel_id, node_b_id, None, None, None),
 		Err(NodeError::NotRunning)
 	);
 	assert_eq!(node_a.close_channel(&user_channel_id, node_b_id), Err(NodeError::NotRunning));
@@ -10320,7 +10617,9 @@ async fn lsps2_service_serves_a_buy_after_the_operators_pending_splice() {
 		.find(|channel| channel.counterparty.node_id == client_node.node_id())
 		.unwrap()
 		.user_channel_id;
-	service_node.splice_in(&user_channel_id, client_node.node_id(), 200_000, None, None).unwrap();
+	service_node
+		.splice_in(&user_channel_id, client_node.node_id(), 200_000, None, None, UserSpliceId(0))
+		.unwrap();
 	let operator_splice_txo = expect_splice_negotiated_event!(service_node, client_node.node_id());
 	let amount_msat = 30_000_000;
 	let payer_payment_id = pay_jit_invoice(&client_node, &payer_node, amount_msat);
@@ -10381,7 +10680,9 @@ async fn lsps2_service_keeps_a_buy_for_an_offline_client_until_it_reconnects() {
 		.find(|channel| channel.counterparty.node_id == client_node.node_id())
 		.unwrap()
 		.user_channel_id;
-	service_node.splice_in(&user_channel_id, client_node.node_id(), 200_000, None, None).unwrap();
+	service_node
+		.splice_in(&user_channel_id, client_node.node_id(), 200_000, None, None, UserSpliceId(0))
+		.unwrap();
 	expect_splice_negotiated_event!(service_node, client_node.node_id());
 	let amount_msat = 30_000_000;
 	let payer_payment_id = pay_jit_invoice(&client_node, &payer_node, amount_msat);
@@ -11159,7 +11460,15 @@ async fn lsps2_service_defers_buy_on_operator_splice_out_race_and_unlocks_utxo()
 		.unwrap()
 		.user_channel_id;
 	service_node
-		.splice_out(&user_channel_id, client_node.node_id(), &dest_addr, 30_000, None, None)
+		.splice_out(
+			&user_channel_id,
+			client_node.node_id(),
+			&dest_addr,
+			30_000,
+			None,
+			None,
+			UserSpliceId(0),
+		)
 		.unwrap();
 
 	// Release coin selection immediately while `splice_out` is still queued/negotiating so
@@ -11280,7 +11589,14 @@ async fn lsps2_service_queues_buy_behind_client_splice_and_executes_automaticall
 	let client_user_channel_id = client_node.list_channels().first().unwrap().user_channel_id;
 	let hold_client = Arc::clone(&client_store.serializer).write_owned().await;
 	client_node
-		.splice_in(&client_user_channel_id, service_node.node_id(), 200_000, None, None)
+		.splice_in(
+			&client_user_channel_id,
+			service_node.node_id(),
+			200_000,
+			None,
+			None,
+			UserSpliceId(0),
+		)
 		.unwrap();
 	client_store.wait_for_serialized_write().await;
 
@@ -11632,7 +11948,9 @@ async fn lsps2_service_fails_deferred_buy_past_valid_until_with_unknown_next_pee
 		.find(|channel| channel.counterparty.node_id == client_node.node_id())
 		.unwrap()
 		.user_channel_id;
-	service_node.splice_in(&user_channel_id, client_node.node_id(), 200_000, None, None).unwrap();
+	service_node
+		.splice_in(&user_channel_id, client_node.node_id(), 200_000, None, None, UserSpliceId(0))
+		.unwrap();
 	let operator_splice_txo = expect_splice_negotiated_event!(service_node, client_node.node_id());
 	wait_for_tx(&electrsd.client, operator_splice_txo.txid).await;
 
@@ -11747,7 +12065,9 @@ async fn lsps2_service_expires_channel_less_deferred_buy_after_restart() {
 		.find(|channel| channel.counterparty.node_id == client_node_id)
 		.unwrap()
 		.user_channel_id;
-	service_node.splice_in(&user_channel_id, client_node_id, 200_000, None, None).unwrap();
+	service_node
+		.splice_in(&user_channel_id, client_node_id, 200_000, None, None, UserSpliceId(0))
+		.unwrap();
 	let operator_splice_txo = expect_splice_negotiated_event!(service_node, client_node_id);
 	wait_for_tx(&electrsd.client, operator_splice_txo.txid).await;
 
@@ -11882,7 +12202,9 @@ async fn lsps2_service_retries_expired_buy_after_persistence_failure() {
 		.find(|channel| channel.counterparty.node_id == client_node.node_id())
 		.unwrap()
 		.user_channel_id;
-	service_node.splice_in(&user_channel_id, client_node.node_id(), 200_000, None, None).unwrap();
+	service_node
+		.splice_in(&user_channel_id, client_node.node_id(), 200_000, None, None, UserSpliceId(0))
+		.unwrap();
 	let operator_splice_txo = expect_splice_negotiated_event!(service_node, client_node.node_id());
 	wait_for_tx(&electrsd.client, operator_splice_txo.txid).await;
 
@@ -13518,7 +13840,14 @@ async fn lsps2_splice_min_depth_policy() {
 
 	// 1) LSP-funded splice on the restarted pre-existing channel locks at 0-conf without mining.
 	service_node
-		.splice_in(&svc_lsps2_chan.user_channel_id, client_node_id, 50_000, None, None)
+		.splice_in(
+			&svc_lsps2_chan.user_channel_id,
+			client_node_id,
+			50_000,
+			None,
+			None,
+			UserSpliceId(0),
+		)
 		.unwrap();
 	let lsp_splice = expect_splice_negotiated_event!(service_node, client_node_id);
 	expect_channel_ready_event!(service_node, client_node_id);
@@ -13531,7 +13860,9 @@ async fn lsps2_splice_min_depth_policy() {
 	client_node.sync_wallets().unwrap();
 
 	// 2) Client-contributed splice waits for LSP's inbound_splice_min_depth (2 confirmations).
-	client_node.splice_in(&cli_chan.user_channel_id, service_node_id, 50_000, None, None).unwrap();
+	client_node
+		.splice_in(&cli_chan.user_channel_id, service_node_id, 50_000, None, None, UserSpliceId(0))
+		.unwrap();
 	let client_splice = expect_splice_negotiated_event!(client_node, service_node_id);
 	wait_for_tx(&electrsd.client, client_splice.txid).await;
 
@@ -13596,7 +13927,14 @@ async fn lsps2_splice_min_depth_policy() {
 	assert_eq!(cli2_chan.config.outbound_splice_min_depth, 1);
 
 	service_node
-		.splice_in(&svc_c2_chan.user_channel_id, client2_node_id, 50_000, None, None)
+		.splice_in(
+			&svc_c2_chan.user_channel_id,
+			client2_node_id,
+			50_000,
+			None,
+			None,
+			UserSpliceId(0),
+		)
 		.unwrap();
 	expect_splice_negotiated_event!(service_node, client2_node_id);
 	expect_channel_ready_event!(service_node, client2_node_id);

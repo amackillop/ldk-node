@@ -157,6 +157,8 @@ pub enum Error {
 	InvalidPayerProof,
 	/// No route to the payee was found for the payment.
 	RouteNotFound,
+	/// The given splice ID is invalid.
+	InvalidSpliceId,
 }
 
 impl fmt::Display for Error {
@@ -260,6 +262,7 @@ impl fmt::Display for Error {
 			},
 			Self::InvalidPayerProof => write!(f, "The provided payer proof is invalid."),
 			Self::RouteNotFound => write!(f, "No route to the payee was found."),
+			Self::InvalidSpliceId => write!(f, "The given splice ID is invalid."),
 		}
 	}
 }

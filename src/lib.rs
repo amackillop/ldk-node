@@ -201,7 +201,7 @@ use types::{
 };
 pub use types::{
 	ChannelCounterparty, ChannelDetails, CustomTlvRecord, PeerDetails, ReserveType,
-	SpliceCandidate, SpliceContribution, SpliceDetails, UserChannelId,
+	SpliceCandidate, SpliceContribution, SpliceDetails, UserChannelId, UserSpliceId,
 };
 #[cfg(feature = "storage-vss")]
 pub use vss_client;
@@ -2079,7 +2079,8 @@ impl Node {
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
 		splice_amount_sats: FundingAmount, min_fee_rate: Option<bitcoin::FeeRate>,
 		max_fee_rate: Option<bitcoin::FeeRate>, excluded_outpoints: &[bitcoin::OutPoint],
-	) -> Result<(), Error> {
+		user_splice_id: UserSpliceId,
+	) -> Result<SpliceContribution, Error> {
 		let open_channels =
 			self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
 		if let Some(channel_details) =
@@ -2148,17 +2149,13 @@ impl Node {
 				)?,
 			};
 
-			self.channel_manager
-				.funding_contributed(
-					&channel_details.channel_id,
-					&counterparty_node_id,
-					contribution,
-					None,
-				)
-				.map_err(|e| {
-					log_error!(self.logger, "Failed to splice channel: {:?}", e);
-					Error::ChannelSplicingFailed
-				})
+			self.contribute_splice(
+				&channel_details.channel_id,
+				counterparty_node_id,
+				contribution,
+				Some(user_splice_id),
+				"splice",
+			)
 		} else {
 			log_error!(
 				self.logger,
@@ -2336,6 +2333,10 @@ impl Node {
 	/// with [`NodeError::InsufficientFunds`], and if the fees don't, with
 	/// [`NodeError::ChannelSplicingFailed`].
 	///
+	/// Returns our contribution as built: what it does with our funds, its estimated fee and its
+	/// feerate. It carries `user_splice_id`, as do the splice's [`Event::SpliceNegotiated`] or
+	/// [`Event::SpliceNegotiationFailed`] and its candidate in [`ChannelDetails::splice_details`].
+	///
 	/// # Experimental API
 	///
 	/// This API is experimental. Currently, a splice-in will be marked as an outbound payment, but
@@ -2343,8 +2344,8 @@ impl Node {
 	pub fn splice_in(
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
 		splice_amount_sats: u64, min_fee_rate: Option<FfiFeeRate>,
-		max_fee_rate: Option<FfiFeeRate>,
-	) -> Result<(), Error> {
+		max_fee_rate: Option<FfiFeeRate>, user_splice_id: UserSpliceId,
+	) -> Result<SpliceContribution, Error> {
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -2356,6 +2357,7 @@ impl Node {
 			maybe_map_fee_rate_opt(min_fee_rate),
 			maybe_map_fee_rate_opt(max_fee_rate),
 			&[],
+			user_splice_id,
 		)
 	}
 
@@ -2385,6 +2387,10 @@ impl Node {
 	/// wallet. A later [`Node::bump_channel_funding_fee`] that rebuilds the splice from all
 	/// confirmed funds does not leave them out.
 	///
+	/// Returns our contribution as built: what it does with our funds, its estimated fee and its
+	/// feerate. It carries `user_splice_id`, as do the splice's [`Event::SpliceNegotiated`] or
+	/// [`Event::SpliceNegotiationFailed`] and its candidate in [`ChannelDetails::splice_details`].
+	///
 	/// # Experimental API
 	///
 	/// This API is experimental. Currently, a splice-in will be marked as an outbound payment, but
@@ -2392,8 +2398,8 @@ impl Node {
 	pub fn splice_in_with_all(
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
 		min_fee_rate: Option<FfiFeeRate>, max_fee_rate: Option<FfiFeeRate>,
-		excluded_outpoints: Vec<bitcoin::OutPoint>,
-	) -> Result<(), Error> {
+		excluded_outpoints: Vec<bitcoin::OutPoint>, user_splice_id: UserSpliceId,
+	) -> Result<SpliceContribution, Error> {
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -2404,6 +2410,7 @@ impl Node {
 			maybe_map_fee_rate_opt(min_fee_rate),
 			maybe_map_fee_rate_opt(max_fee_rate),
 			&excluded_outpoints,
+			user_splice_id,
 		)
 	}
 
@@ -2425,6 +2432,10 @@ impl Node {
 	/// counterparty initiates a splice concurrently and our contribution is added to theirs. A
 	/// `max_fee_rate` below the minimum fails with [`NodeError::InvalidFeeRate`].
 	///
+	/// Returns our contribution as built: what it does with our funds, its estimated fee and its
+	/// feerate. It carries `user_splice_id`, as do the splice's [`Event::SpliceNegotiated`] or
+	/// [`Event::SpliceNegotiationFailed`] and its candidate in [`ChannelDetails::splice_details`].
+	///
 	/// # Experimental API
 	///
 	/// This API is experimental. Currently, a splice-out will be marked as an inbound payment if
@@ -2433,8 +2444,8 @@ impl Node {
 	pub fn splice_out(
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey, address: &Address,
 		splice_amount_sats: u64, min_fee_rate: Option<FfiFeeRate>,
-		max_fee_rate: Option<FfiFeeRate>,
-	) -> Result<(), Error> {
+		max_fee_rate: Option<FfiFeeRate>, user_splice_id: UserSpliceId,
+	) -> Result<SpliceContribution, Error> {
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -2446,6 +2457,7 @@ impl Node {
 			FundingAmount::Exact { amount_sats: splice_amount_sats },
 			maybe_map_fee_rate_opt(min_fee_rate),
 			maybe_map_fee_rate_opt(max_fee_rate),
+			user_splice_id,
 		)
 	}
 
@@ -2476,6 +2488,10 @@ impl Node {
 	/// [`Event::SpliceNegotiated`] or [`Event::SpliceNegotiationFailed`] for the negotiation result,
 	/// and [`Event::ChannelReady`] for the channel's transition to the new funding output.
 	///
+	/// Returns our contribution as built: what it does with our funds, its estimated fee and its
+	/// feerate. It carries `user_splice_id`, as do the splice's [`Event::SpliceNegotiated`] or
+	/// [`Event::SpliceNegotiationFailed`] and its candidate in [`ChannelDetails::splice_details`].
+	///
 	/// # Experimental API
 	///
 	/// This API is experimental. Currently, a splice-out will be marked as an inbound payment if
@@ -2484,7 +2500,8 @@ impl Node {
 	pub fn splice_out_max(
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey, address: &Address,
 		min_fee_rate: Option<FfiFeeRate>, max_fee_rate: Option<FfiFeeRate>,
-	) -> Result<(), Error> {
+		user_splice_id: UserSpliceId,
+	) -> Result<SpliceContribution, Error> {
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -2495,14 +2512,15 @@ impl Node {
 			FundingAmount::Max,
 			maybe_map_fee_rate_opt(min_fee_rate),
 			maybe_map_fee_rate_opt(max_fee_rate),
+			user_splice_id,
 		)
 	}
 
 	fn splice_out_inner(
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey, address: &Address,
 		splice_amount: FundingAmount, min_fee_rate: Option<bitcoin::FeeRate>,
-		max_fee_rate: Option<bitcoin::FeeRate>,
-	) -> Result<(), Error> {
+		max_fee_rate: Option<bitcoin::FeeRate>, user_splice_id: UserSpliceId,
+	) -> Result<SpliceContribution, Error> {
 		let channel_details = self.splice_channel_details(user_channel_id, counterparty_node_id)?;
 		let SpliceOut { funding_template, output, feerate, max_feerate } = self.build_splice_out(
 			&channel_details,
@@ -2517,17 +2535,33 @@ impl Node {
 				Error::ChannelSplicingFailed
 			})?;
 
+		self.contribute_splice(
+			&channel_details.channel_id,
+			counterparty_node_id,
+			contribution,
+			Some(user_splice_id),
+			"splice",
+		)
+	}
+
+	/// Hands `contribution` to LDK, under `user_splice_id` if one is given and otherwise under the
+	/// id it carries, and returns it as handed over. `operation` names it in the log.
+	fn contribute_splice(
+		&self, channel_id: &lightning::ln::types::ChannelId, counterparty_node_id: PublicKey,
+		contribution: FundingContribution, user_splice_id: Option<UserSpliceId>, operation: &str,
+	) -> Result<SpliceContribution, Error> {
+		let contribution = match user_splice_id {
+			Some(id) => contribution.with_user_splice_id(id.0),
+			None => contribution,
+		};
+		let reported = SpliceContribution::from(&contribution);
 		self.channel_manager
-			.funding_contributed(
-				&channel_details.channel_id,
-				&counterparty_node_id,
-				contribution,
-				None,
-			)
+			.funding_contributed(channel_id, &counterparty_node_id, contribution, None)
 			.map_err(|e| {
-				log_error!(self.logger, "Failed to splice channel: {:?}", e);
+				log_error!(self.logger, "Failed to {} channel: {:?}", operation, e);
 				Error::ChannelSplicingFailed
-			})
+			})?;
+		Ok(reported)
 	}
 
 	fn splice_channel_details(
@@ -2660,10 +2694,18 @@ impl Node {
 	/// pay the feerate required to replace the pending splice if it is higher, but no more than
 	/// `max_fee_rate` or, if unset, 1.5 times the minimum: if replacing it requires more, the bump
 	/// fails. A `max_fee_rate` below the minimum fails with [`NodeError::InvalidFeeRate`].
+	///
+	/// Returns the replacement's contribution as built. It carries `user_splice_id` in place of the
+	/// bumped splice's id, or the bumped splice's id if `user_splice_id` is `None`, as do the
+	/// replacement's [`Event::SpliceNegotiated`] or [`Event::SpliceNegotiationFailed`] and its
+	/// candidate in [`ChannelDetails::splice_details`]. Pass `None` to bump a splice the LSPS2
+	/// service started: the service follows its splices by their ids, and one it no longer
+	/// recognises is left pending.
 	pub fn bump_channel_funding_fee(
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
 		min_fee_rate: Option<FfiFeeRate>, max_fee_rate: Option<FfiFeeRate>,
-	) -> Result<(), Error> {
+		user_splice_id: Option<UserSpliceId>,
+	) -> Result<SpliceContribution, Error> {
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -2693,6 +2735,13 @@ impl Node {
 				log_error!(self.logger, "Failed to RBF channel: no pending splice it may replace");
 				return Err(Error::ChannelSplicingFailed);
 			};
+			// A rebuilt contribution starts without the prior one, and so without its id.
+			let user_splice_id = user_splice_id.or_else(|| {
+				funding_template
+					.prior_contribution()
+					.and_then(|contribution| contribution.user_splice_id())
+					.map(UserSpliceId)
+			});
 
 			let Some(target_feerate) =
 				rbf_splice_feerate(min_feerate, max_feerate, min_rbf_feerate)
@@ -2762,17 +2811,13 @@ impl Node {
 				},
 			};
 
-			self.channel_manager
-				.funding_contributed(
-					&channel_details.channel_id,
-					&counterparty_node_id,
-					contribution,
-					None,
-				)
-				.map_err(|e| {
-					log_error!(self.logger, "Failed to RBF channel: {:?}", e);
-					Error::ChannelSplicingFailed
-				})
+			self.contribute_splice(
+				&channel_details.channel_id,
+				counterparty_node_id,
+				contribution,
+				user_splice_id,
+				"RBF",
+			)
 		} else {
 			log_error!(
 				self.logger,

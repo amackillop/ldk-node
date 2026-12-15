@@ -381,6 +381,36 @@ impl fmt::Display for UserChannelId {
 	}
 }
 
+/// A caller-chosen identifier of a splice or fee bump, given to the [`Node`] call that starts it
+/// and carried by its events and by [`SpliceContribution::user_splice_id`].
+///
+/// Uniqueness is not checked. On a node running the LSPS2 service, a splice given the id of one
+/// of the service's own splices is treated by the service as that splice.
+///
+/// [`Node`]: crate::Node
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub struct UserSpliceId(pub u128);
+
+impl Writeable for UserSpliceId {
+	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), lightning::io::Error> {
+		Ok(self.0.write(writer)?)
+	}
+}
+
+impl Readable for UserSpliceId {
+	fn read<R: lightning::io::Read>(
+		reader: &mut R,
+	) -> Result<Self, lightning::ln::msgs::DecodeError> {
+		Ok(Self(Readable::read(reader)?))
+	}
+}
+
+impl fmt::Display for UserSpliceId {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(f, "UserSpliceId({})", self.0)
+	}
+}
+
 /// Channel parameters which apply to our counterparty. These are split out from [`ChannelDetails`]
 /// to better separate parameters.
 #[derive(Clone, Debug, PartialEq)]
@@ -699,6 +729,9 @@ pub struct SpliceContribution {
 	/// The minimum feerate, in satoshis per 1000 weight units, the contribution was built at; for
 	/// one with inputs, the feerate they were selected at.
 	pub feerate_sat_per_kwu: u64,
+	/// The id given to the call that made the contribution, or to the LSPS2 service's own splice.
+	/// `None` if neither gave one, as for a contribution made before LDK Node recorded ids.
+	pub user_splice_id: Option<UserSpliceId>,
 }
 
 impl From<&LdkSpliceDetails> for SpliceDetails {
@@ -726,6 +759,7 @@ impl From<&FundingContribution> for SpliceContribution {
 			parameters: SpliceParameters::from(contribution),
 			estimated_fee_sats: contribution.estimated_fee().to_sat(),
 			feerate_sat_per_kwu: contribution.feerate().to_sat_per_kwu(),
+			user_splice_id: contribution.user_splice_id().map(UserSpliceId),
 		}
 	}
 }
