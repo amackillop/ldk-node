@@ -1,5 +1,5 @@
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ldk_node::logger::{LogContext, LogLevel, LogRecord, LogWriter};
 #[cfg(not(feature = "uniffi"))]
@@ -282,5 +282,73 @@ impl LogWriter for MarkerLogWriter {
 			self.seen.notify_one();
 		}
 		LogWriter::log(&*self.inner, record);
+	}
+}
+
+/// Forwards every record to an inner [`CollectingLogWriter`] and, at the first record containing
+/// `marker`, signals `reached` and blocks the logging thread until the test releases the gate or
+/// drops it, or `timeout` passes.
+///
+/// The block parks a worker of the node's runtime: run the node on a runtime the test does not
+/// run on ([`DedicatedRuntime`]), or the test deadlocks.
+pub(crate) struct GateLogWriter {
+	inner: Arc<CollectingLogWriter>,
+	marker: &'static str,
+	reached: Arc<tokio::sync::Notify>,
+	release: Mutex<Option<mpsc::Receiver<()>>>,
+	timeout: Duration,
+}
+
+impl GateLogWriter {
+	pub(crate) fn new(
+		inner: Arc<CollectingLogWriter>, marker: &'static str, reached: Arc<tokio::sync::Notify>,
+		timeout: Duration,
+	) -> (Self, mpsc::Sender<()>) {
+		let (release_tx, release_rx) = mpsc::channel();
+		(
+			Self { inner, marker, reached, release: Mutex::new(Some(release_rx)), timeout },
+			release_tx,
+		)
+	}
+}
+
+impl LogWriter for GateLogWriter {
+	fn log(&self, record: LogRecord) {
+		let gate = if record.args.to_string().contains(self.marker) {
+			self.release.lock().unwrap().take()
+		} else {
+			None
+		};
+		LogWriter::log(&*self.inner, record);
+		if let Some(release) = gate {
+			self.reached.notify_one();
+			// A release, a dropped gate and a timeout all let the node go on.
+			let _ = release.recv_timeout(self.timeout);
+		}
+	}
+}
+
+/// A multi-threaded tokio runtime a test owns, for a node whose work the test must be able to
+/// block without blocking itself.
+pub(crate) struct DedicatedRuntime(Option<tokio::runtime::Runtime>);
+
+impl DedicatedRuntime {
+	pub(crate) fn new() -> Self {
+		Self(Some(
+			tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("runtime"),
+		))
+	}
+
+	pub(crate) fn handle(&self) -> tokio::runtime::Handle {
+		self.0.as_ref().expect("runtime").handle().clone()
+	}
+}
+
+impl Drop for DedicatedRuntime {
+	fn drop(&mut self) {
+		// Dropping a tokio Runtime inside an async context panics; shutdown_background does not.
+		if let Some(runtime) = self.0.take() {
+			runtime.shutdown_background();
+		}
 	}
 }

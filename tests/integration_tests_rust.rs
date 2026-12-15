@@ -21,8 +21,8 @@ use bitcoin::hashes::Hash;
 use bitcoin::hex::DisplayHex;
 use bitcoin::{Address, Amount, FeeRate, ScriptBuf, Transaction, Txid};
 use common::logging::{
-	init_log_logger, validate_log_entry, CollectingLogWriter, MarkerLogWriter, MultiNodeLogger,
-	TestLogWriter,
+	init_log_logger, validate_log_entry, CollectingLogWriter, DedicatedRuntime, GateLogWriter,
+	MarkerLogWriter, MultiNodeLogger, TestLogWriter,
 };
 use common::{
 	bump_fee_and_broadcast, configure_chain_source, distribute_funds_unconfirmed,
@@ -11950,7 +11950,16 @@ async fn lsps2_service_cancels_unnegotiated_splice_on_peer_disconnect_mid_negoti
 	let service_store = InMemoryStore::new();
 	let service_config = random_config();
 	let service_logs = Arc::new(CollectingLogWriter::new());
-	let splice_ack_seen = Arc::new(tokio::sync::Notify::new());
+	let tx_complete_received = Arc::new(tokio::sync::Notify::new());
+	let service_runtime = DedicatedRuntime::new();
+	// Hazard: matches LDK's log_trace!(logger, "Received message {:?}", message) in
+	// PeerManager::do_handle_message_without_peer_lock; a rewording fails the wait below.
+	let (service_log_gate, release_tx) = GateLogWriter::new(
+		Arc::clone(&service_logs),
+		"Received message TxComplete",
+		Arc::clone(&tx_complete_received),
+		Duration::from_secs(common::INTEROP_TIMEOUT_SECS),
+	);
 
 	let lsps2_service_config = LSPS2ServiceConfig {
 		require_token: None,
@@ -11978,14 +11987,14 @@ async fn lsps2_service_cancels_unnegotiated_splice_on_peer_disconnect_mid_negoti
 		&cfg,
 	);
 	service_builder.enable_liquidity_provider(lsps2_service_config);
-	service_builder.set_custom_logger(Arc::new(MarkerLogWriter::new(
-		Arc::clone(&service_logs),
-		"Received message SpliceAck",
-		Arc::clone(&splice_ack_seen),
-	)));
+	service_builder.set_custom_logger(Arc::new(service_log_gate));
+	service_builder.set_runtime(service_runtime.handle()).unwrap();
 	let service_node =
 		service_builder.build_with_store(cfg.node_entropy.into(), service_store).unwrap();
 	service_node.start().unwrap();
+	// Declared after the service, so a panic drops it first and releases the gate before stop()
+	// waits on the lock the gated thread holds.
+	let release_service = release_tx;
 	let client_node =
 		build_lsps2_client(&bitcoind, &electrsd, &service_node, false, Lsps2Channels::Spliceable);
 	let payer_config = random_config();
@@ -12027,22 +12036,6 @@ async fn lsps2_service_cancels_unnegotiated_splice_on_peer_disconnect_mid_negoti
 	)
 	.await;
 
-	// Sweep the large change UTXO out of the service wallet and replace it with many small UTXOs
-	// so interactive-tx construction spans dozens of round trips.
-	let sweep_addr = payer_node.onchain_payment().new_address().unwrap();
-	service_node.onchain_payment().send_all_to_address(&sweep_addr, false, None).unwrap();
-	let small_addrs: Vec<Address> =
-		(0..80).map(|_| service_node.onchain_payment().new_address().unwrap()).collect();
-	distribute_funds_unconfirmed(
-		&bitcoind.client,
-		&electrsd.client,
-		small_addrs,
-		Amount::from_sat(15_000),
-	)
-	.await;
-	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
-	service_node.sync_wallets().unwrap();
-
 	let amount_msat = 400_000_000;
 	let invoice_description =
 		Bolt11InvoiceDescription::Direct(Description::new(String::from("mid-neg-disc")).unwrap());
@@ -12051,15 +12044,22 @@ async fn lsps2_service_cancels_unnegotiated_splice_on_peer_disconnect_mid_negoti
 		.receive_via_jit_channel(amount_msat, &invoice_description.into(), 1024)
 		.unwrap();
 
-	let notified = splice_ack_seen.notified();
+	let gate_reached = tx_complete_received.notified();
 	payer_node.bolt11_payment().send(&jit_invoice, None).unwrap();
-	tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), notified)
+	tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), gate_reached)
 		.await
-		.expect("service never received SpliceAck");
+		.expect("service never logged \"Received message TxComplete\"; did LDK reword the log?");
 	client_node.disconnect(service_node.node_id()).unwrap();
+	assert!(!client_node
+		.list_peers()
+		.iter()
+		.any(|peer| peer.node_id == service_node.node_id() && peer.is_connected));
+	release_service.send(()).expect("the gate timed out before the disconnect");
 
 	expect_splice_negotiation_failed_event!(service_node, client_node.node_id());
 	expect_event!(payer_node, PaymentFailed);
+	assert_eq!(service_logs.count("Received message TxComplete"), 1);
+	assert_eq!(service_logs.count("Received message TxAdd"), 0);
 }
 
 #[cfg(feature = "chain-bitcoind")]
