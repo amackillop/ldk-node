@@ -1234,7 +1234,7 @@ pub async fn open_channel_with_all(
 pub async fn splice_in_with_all(
 	node_a: &TestNode, node_b: &TestNode, user_channel_id: &UserChannelId, electrsd: &ElectrsD,
 ) {
-	node_a.splice_in_with_all(user_channel_id, node_b.node_id(), None, None).unwrap();
+	node_a.splice_in_with_all(user_channel_id, node_b.node_id(), None, None, Vec::new()).unwrap();
 
 	let splice_txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
 	wait_for_tx(&electrsd.client, splice_txo.txid).await;

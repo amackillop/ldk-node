@@ -2077,7 +2077,7 @@ impl Node {
 	fn splice_in_inner(
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
 		splice_amount_sats: FundingAmount, min_fee_rate: Option<bitcoin::FeeRate>,
-		max_fee_rate: Option<bitcoin::FeeRate>,
+		max_fee_rate: Option<bitcoin::FeeRate>, excluded_outpoints: &[bitcoin::OutPoint],
 	) -> Result<(), Error> {
 		let open_channels =
 			self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
@@ -2141,6 +2141,7 @@ impl Node {
 				FundingAmount::Max => self.splice_in_with_all_contribution(
 					funding_template,
 					Vec::new(),
+					excluded_outpoints,
 					feerate,
 					max_feerate,
 				)?,
@@ -2171,10 +2172,12 @@ impl Node {
 	/// Builds a contribution splicing in all confirmed on-chain funds, consumed in full, with any
 	/// anchor reserve retained as an output to one of our own addresses. `pending_inputs` are the
 	/// inputs of a pending splice round to spend as well, which the wallet may already count as
-	/// spent by that round's transaction. The contribution replaces any prior one of the template.
+	/// spent by that round's transaction. Wallet coins at `excluded_outpoints` are not added. The
+	/// contribution replaces any prior one of the template.
 	fn splice_in_with_all_contribution(
 		&self, funding_template: FundingTemplate, pending_inputs: Vec<ConfirmedUtxo>,
-		feerate: bitcoin::FeeRate, max_feerate: bitcoin::FeeRate,
+		excluded_outpoints: &[bitcoin::OutPoint], feerate: bitcoin::FeeRate,
+		max_feerate: bitcoin::FeeRate,
 	) -> Result<FundingContribution, Error> {
 		let cur_anchor_reserve_sats =
 			total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
@@ -2196,7 +2199,9 @@ impl Node {
 			log_error!(self.logger, "Failed to list confirmed UTXOs: {e:?}");
 			Error::ChannelSplicingFailed
 		})? {
-			if !inputs.iter().any(|pending| pending.outpoint() == input.outpoint()) {
+			if !excluded_outpoints.contains(&input.outpoint())
+				&& !inputs.iter().any(|pending| pending.outpoint() == input.outpoint())
+			{
 				inputs.push(input);
 			}
 		}
@@ -2349,6 +2354,7 @@ impl Node {
 			FundingAmount::Exact { amount_sats: splice_amount_sats },
 			maybe_map_fee_rate_opt(min_fee_rate),
 			maybe_map_fee_rate_opt(max_fee_rate),
+			&[],
 		)
 	}
 
@@ -2374,6 +2380,10 @@ impl Node {
 	/// [`Node::bump_channel_funding_fee`] pays its higher fee from the same funds and so reduces
 	/// the amount spliced in.
 	///
+	/// Confirmed funds at `excluded_outpoints` are left out of the splice and stay in the on-chain
+	/// wallet. A later [`Node::bump_channel_funding_fee`] that rebuilds the splice from all
+	/// confirmed funds does not leave them out.
+	///
 	/// # Experimental API
 	///
 	/// This API is experimental. Currently, a splice-in will be marked as an outbound payment, but
@@ -2381,6 +2391,7 @@ impl Node {
 	pub fn splice_in_with_all(
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
 		min_fee_rate: Option<FfiFeeRate>, max_fee_rate: Option<FfiFeeRate>,
+		excluded_outpoints: Vec<bitcoin::OutPoint>,
 	) -> Result<(), Error> {
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
@@ -2391,6 +2402,7 @@ impl Node {
 			FundingAmount::Max,
 			maybe_map_fee_rate_opt(min_fee_rate),
 			maybe_map_fee_rate_opt(max_fee_rate),
+			&excluded_outpoints,
 		)
 	}
 
@@ -2742,6 +2754,7 @@ impl Node {
 					self.splice_in_with_all_contribution(
 						funding_template,
 						pending_inputs,
+						&[],
 						target_feerate,
 						max_feerate,
 					)?

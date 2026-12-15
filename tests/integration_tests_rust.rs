@@ -4160,7 +4160,13 @@ async fn splice_channel_with_fee_rate() {
 	// The amount spliced in is determined at the requested feerate, so the splice would fail to
 	// fund its fee if it were determined at our estimate instead.
 	node_a
-		.splice_in_with_all(&user_channel_id_a, node_b.node_id(), Some(fee_rate.into()), None)
+		.splice_in_with_all(
+			&user_channel_id_a,
+			node_b.node_id(),
+			Some(fee_rate.into()),
+			None,
+			Vec::new(),
+		)
 		.unwrap();
 
 	let txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
@@ -4826,6 +4832,86 @@ async fn splice_out_of_the_reported_maximum_confirms() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_in_with_all_leaves_out_excluded_coins() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, true);
+
+	let coin_sat = 1_000_000;
+	let kept_address = node_b.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![
+			node_a.onchain_payment().new_address().unwrap(),
+			node_b.onchain_payment().new_address().unwrap(),
+			kept_address.clone(),
+		],
+		Amount::from_sat(coin_sat),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	open_channel(&node_a, &node_b, 500_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	let user_channel_id_b = expect_channel_ready_event!(node_b, node_a.node_id());
+	assert_eq!(node_b.list_balances().total_anchor_channels_reserve_sats, 0);
+	assert_eq!(node_b.list_balances().spendable_onchain_balance_sats, 2 * coin_sat);
+
+	let coin_outpoint = |address: &Address| {
+		let unspent = electrsd.client.script_list_unspent(&address.script_pubkey()).unwrap();
+		assert_eq!(unspent.len(), 1);
+		bitcoin::OutPoint { txid: unspent[0].tx_hash, vout: unspent[0].tx_pos as u32 }
+	};
+	let kept = coin_outpoint(&kept_address);
+
+	let fee_rate = FeeRate::from_sat_per_vb(2).unwrap();
+	node_b
+		.splice_in_with_all(
+			&user_channel_id_b,
+			node_a.node_id(),
+			Some(fee_rate.into()),
+			None,
+			vec![kept],
+		)
+		.unwrap();
+	let splice_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
+	wait_for_tx(&electrsd.client, splice_txo.txid).await;
+
+	let splice_tx = electrsd.client.transaction_get(&splice_txo.txid).unwrap();
+	assert!(splice_tx.input.iter().all(|input| input.previous_output != kept));
+	// node_a contributes nothing to the splice.
+	assert_eq!(splice_tx.input.len(), 2);
+	assert_eq!(splice_tx.output.len(), 1);
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+	assert_eq!(node_b.list_balances().spendable_onchain_balance_sats, coin_sat);
+
+	assert_eq!(
+		node_b.splice_in_with_all(
+			&user_channel_id_b,
+			node_a.node_id(),
+			Some(fee_rate.into()),
+			None,
+			vec![kept],
+		),
+		Err(NodeError::InsufficientFunds)
+	);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn splice_out_bump_fee_does_not_spend_anchor_reserve() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd_for_splice_rbf();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -5039,7 +5125,9 @@ async fn run_splice_in_with_all_bump_fee_test(per_channel_reserve_sats: Option<u
 	assert_eq!(anchor_reserve_sats, per_channel_reserve_sats.unwrap_or(0));
 	assert_eq!(balances_before.total_onchain_balance_sats, premine_amount_sat);
 
-	node_b.splice_in_with_all(&user_channel_id_b, node_a.node_id(), None, None).unwrap();
+	node_b
+		.splice_in_with_all(&user_channel_id_b, node_a.node_id(), None, None, Vec::new())
+		.unwrap();
 
 	let original_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
 	wait_for_tx(&electrsd.client, original_txo.txid).await;
@@ -5164,7 +5252,13 @@ async fn splice_in_with_all_bump_fee_leaving_dust_adds_new_coins() {
 	assert_eq!(balances.total_anchor_channels_reserve_sats, anchor_reserve_sats);
 
 	node_b
-		.splice_in_with_all(&user_channel_id_b, node_a.node_id(), Some(fee_rate.into()), None)
+		.splice_in_with_all(
+			&user_channel_id_b,
+			node_a.node_id(),
+			Some(fee_rate.into()),
+			None,
+			Vec::new(),
+		)
 		.unwrap();
 
 	let original_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
@@ -5326,7 +5420,13 @@ async fn splice_in_with_all_bump_fee_leaving_dust_fails() {
 	assert_eq!(balances.total_anchor_channels_reserve_sats, anchor_reserve_sats);
 
 	node_b
-		.splice_in_with_all(&user_channel_id_b, node_a.node_id(), Some(fee_rate.into()), None)
+		.splice_in_with_all(
+			&user_channel_id_b,
+			node_a.node_id(),
+			Some(fee_rate.into()),
+			None,
+			Vec::new(),
+		)
 		.unwrap();
 	let original_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
 	wait_for_tx(&electrsd.client, original_txo.txid).await;
@@ -6754,7 +6854,9 @@ async fn splice_in_with_all_failure_reports_the_amount_added() {
 		// the contribution and replays the failure it persisted for it at shutdown.
 		let onchain_balance_sats = node_a.list_balances().total_onchain_balance_sats;
 		node_a.disconnect(node_b.node_id()).unwrap();
-		node_a.splice_in_with_all(&user_channel_id_a, node_b.node_id(), None, None).unwrap();
+		node_a
+			.splice_in_with_all(&user_channel_id_a, node_b.node_id(), None, None, Vec::new())
+			.unwrap();
 		node_a.stop().unwrap();
 		onchain_balance_sats
 	};
