@@ -177,27 +177,43 @@ pub(crate) fn apply_post_estimation_adjustments(
 	}
 }
 
-/// The most we are willing to pay for a channel funding transaction: `1.5x` our funding feerate
-/// estimate. Used as the `max_feerate` ceiling for splices and their RBF fee bumps.
+/// 1.5 times `estimate`: the most a channel funding transaction may pay when the caller sets no
+/// maximum.
 pub(crate) fn max_funding_feerate(estimate: FeeRate) -> FeeRate {
 	let sats_per_kwu = estimate.to_sat_per_kwu();
 	FeeRate::from_sat_per_kwu(sats_per_kwu.saturating_add(sats_per_kwu / 2))
 }
 
-/// Picks the `(target, max)` feerates for replacing a pending splice's in-flight funding
-/// transaction via RBF, or `None` if the RBF can't be done within our fee ceiling.
+/// The most a splice may pay: `max_feerate`, or [`max_funding_feerate`] of `min_feerate` if unset.
+/// `None` if `max_feerate` is below `min_feerate`.
+pub(crate) fn splice_max_feerate(
+	min_feerate: FeeRate, max_feerate: Option<FeeRate>,
+) -> Option<FeeRate> {
+	let max = max_feerate.unwrap_or_else(|| max_funding_feerate(min_feerate));
+	(max >= min_feerate).then_some(max)
+}
+
+/// The feerate a new splice contribution bids: `min_feerate`, or the template's RBF minimum when
+/// that is higher and within `max_feerate`.
+pub(crate) fn splice_bid_feerate(
+	min_feerate: FeeRate, max_feerate: FeeRate, min_rbf_feerate: Option<FeeRate>,
+) -> FeeRate {
+	match min_rbf_feerate {
+		Some(min_rbf_feerate) if min_rbf_feerate <= max_feerate => min_feerate.max(min_rbf_feerate),
+		_ => min_feerate,
+	}
+}
+
+/// The feerate to pay for replacing a pending splice's in-flight funding transaction via RBF, or
+/// `None` if the RBF can't be done within `max_feerate`.
 ///
-/// `max` is the most we are willing to pay (see [`max_funding_feerate`]), which tracks our current
-/// estimate and so may have risen or fallen since the original splice; it is never inflated to meet
-/// the RBF minimum. `target` is what we actually pay — our current estimate, or the template's RBF
-/// minimum if that is higher (required to replace the transaction). If that minimum exceeds `max`,
-/// we can't RBF.
-pub(crate) fn rbf_splice_feerates(
-	estimate: FeeRate, min_rbf_feerate: FeeRate,
-) -> Option<(FeeRate, FeeRate)> {
-	let max = max_funding_feerate(estimate);
-	let target = estimate.max(min_rbf_feerate);
-	(target <= max).then_some((target, max))
+/// It is `min_feerate`, or the template's RBF minimum if that is higher (required to replace the
+/// transaction).
+pub(crate) fn rbf_splice_feerate(
+	min_feerate: FeeRate, max_feerate: FeeRate, min_rbf_feerate: FeeRate,
+) -> Option<FeeRate> {
+	let target = min_feerate.max(min_rbf_feerate);
+	(target <= max_feerate).then_some(target)
 }
 
 #[cfg(test)]
@@ -205,14 +221,34 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn rbf_splice_feerates_target_and_max() {
+	fn splice_max_feerate_defaults_to_one_and_a_half_times_the_minimum() {
 		let kwu = FeeRate::from_sat_per_kwu;
-		// Estimate below the RBF minimum but within our ceiling: pay the minimum to replace the
-		// transaction; the max stays 1.5x the estimate (never inflated) and already clears it.
-		assert_eq!(rbf_splice_feerates(kwu(253), kwu(278)), Some((kwu(278), kwu(253 * 3 / 2))));
+		assert_eq!(splice_max_feerate(kwu(253), None), Some(kwu(253 * 3 / 2)));
+		assert_eq!(splice_max_feerate(kwu(253), Some(kwu(253))), Some(kwu(253)));
+		assert_eq!(splice_max_feerate(kwu(253), Some(kwu(1000))), Some(kwu(1000)));
+		assert_eq!(splice_max_feerate(kwu(253), Some(kwu(252))), None);
+	}
+
+	#[test]
+	fn splice_bid_feerate_takes_the_rbf_minimum_only_within_the_max() {
+		let kwu = FeeRate::from_sat_per_kwu;
+		assert_eq!(splice_bid_feerate(kwu(253), kwu(379), None), kwu(253));
+		assert_eq!(splice_bid_feerate(kwu(253), kwu(379), Some(kwu(278))), kwu(278));
+		assert_eq!(splice_bid_feerate(kwu(500), kwu(750), Some(kwu(278))), kwu(500));
+		assert_eq!(splice_bid_feerate(kwu(253), kwu(253), Some(kwu(278))), kwu(253));
+	}
+
+	#[test]
+	fn rbf_splice_feerate_target() {
+		let kwu = FeeRate::from_sat_per_kwu;
+		// Estimate below the RBF minimum but within the max: pay the minimum to replace the
+		// transaction.
+		assert_eq!(rbf_splice_feerate(kwu(253), kwu(253 * 3 / 2), kwu(278)), Some(kwu(278)));
 		// Estimate risen above the RBF minimum: pay the higher estimate, not the stale minimum.
-		assert_eq!(rbf_splice_feerates(kwu(500), kwu(278)), Some((kwu(500), kwu(500 * 3 / 2))));
-		// RBF minimum above our max (1.5x a fallen estimate): we can't RBF within our ceiling.
-		assert_eq!(rbf_splice_feerates(kwu(100), kwu(278)), None);
+		assert_eq!(rbf_splice_feerate(kwu(500), kwu(500 * 3 / 2), kwu(278)), Some(kwu(500)));
+		// RBF minimum above the max (1.5x a fallen estimate): we can't RBF within it.
+		assert_eq!(rbf_splice_feerate(kwu(100), kwu(150), kwu(278)), None);
+		// A caller's max below the estimate: we can't RBF within it either.
+		assert_eq!(rbf_splice_feerate(kwu(500), kwu(400), kwu(278)), None);
 	}
 }

@@ -142,7 +142,8 @@ pub use event::{
 };
 use event::{EventHandler, EventQueue};
 use fee_estimator::{
-	max_funding_feerate, rbf_splice_feerates, ConfirmationTarget, FeeEstimator, OnchainFeeEstimator,
+	rbf_splice_feerate, splice_bid_feerate, splice_max_feerate, ConfirmationTarget, FeeEstimator,
+	OnchainFeeEstimator,
 };
 #[cfg(feature = "uniffi")]
 use ffi::*;
@@ -2059,9 +2060,24 @@ impl Node {
 		)
 	}
 
+	fn checked_splice_max_feerate(
+		&self, min_feerate: bitcoin::FeeRate, max_fee_rate: Option<bitcoin::FeeRate>,
+	) -> Result<bitcoin::FeeRate, Error> {
+		splice_max_feerate(min_feerate, max_fee_rate).ok_or_else(|| {
+			log_error!(
+				self.logger,
+				"Maximum feerate {:?} sat/kw is below the minimum {} sat/kw",
+				max_fee_rate.map(|rate| rate.to_sat_per_kwu()),
+				min_feerate.to_sat_per_kwu(),
+			);
+			Error::InvalidFeeRate
+		})
+	}
+
 	fn splice_in_inner(
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
 		splice_amount_sats: FundingAmount, min_fee_rate: Option<bitcoin::FeeRate>,
+		max_fee_rate: Option<bitcoin::FeeRate>,
 	) -> Result<(), Error> {
 		let open_channels =
 			self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
@@ -2071,7 +2087,7 @@ impl Node {
 			let min_feerate = min_fee_rate.unwrap_or_else(|| {
 				self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding)
 			});
-			let max_feerate = max_funding_feerate(min_feerate);
+			let max_feerate = self.checked_splice_max_feerate(min_feerate, max_fee_rate)?;
 
 			let funding_template = self
 				.channel_manager
@@ -2089,15 +2105,8 @@ impl Node {
 				return Err(Error::ChannelSplicingFailed);
 			}
 
-			// When contributing to a pending splice, the funding template requires at least the RBF
-			// minimum feerate to replace the in-flight transaction. Use it in place of our funding
-			// feerate estimate when it's higher, as long as it stays within our max.
-			let feerate = match funding_template.min_rbf_feerate() {
-				Some(min_rbf_feerate) if min_rbf_feerate <= max_feerate => {
-					min_feerate.max(min_rbf_feerate)
-				},
-				_ => min_feerate,
-			};
+			let feerate =
+				splice_bid_feerate(min_feerate, max_feerate, funding_template.min_rbf_feerate());
 
 			let contribution = match splice_amount_sats {
 				FundingAmount::Exact { amount_sats } => {
@@ -2296,6 +2305,12 @@ impl Node {
 		Ok(contribution)
 	}
 
+	/// Returns our feerate estimate for channel funding transactions, which splices and their fee
+	/// bumps use when no `min_fee_rate` is given.
+	pub fn funding_fee_rate(&self) -> FfiFeeRate {
+		maybe_wrap(self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding))
+	}
+
 	/// Add funds to an existing channel from a transaction output you control.
 	///
 	/// This provides for increasing a channel's outbound liquidity without re-balancing or closing
@@ -2304,9 +2319,10 @@ impl Node {
 	///
 	/// If `min_fee_rate` is set, it will be used as the minimum feerate for our contribution to the
 	/// splice transaction instead of a feerate estimate retrieved from the configured chain source.
-	/// As with the estimate, we may pay up to 1.5 times this feerate: when the channel already has a
-	/// pending splice that requires a higher feerate to be replaced, or when the counterparty
-	/// initiates a splice concurrently and our contribution is added to theirs.
+	/// We may pay more, up to `max_fee_rate` or, if unset, 1.5 times the minimum: when the channel
+	/// already has a pending splice that requires a higher feerate to be replaced, or when the
+	/// counterparty initiates a splice concurrently and our contribution is added to theirs. A
+	/// `max_fee_rate` below the minimum fails with [`NodeError::InvalidFeeRate`].
 	///
 	/// The fee for our contribution is paid from the same on-chain funds as `splice_amount_sats`.
 	/// Together with the most we may pay in fees, as described above, the amount must fit within our
@@ -2321,6 +2337,7 @@ impl Node {
 	pub fn splice_in(
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
 		splice_amount_sats: u64, min_fee_rate: Option<FfiFeeRate>,
+		max_fee_rate: Option<FfiFeeRate>,
 	) -> Result<(), Error> {
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
@@ -2331,6 +2348,7 @@ impl Node {
 			counterparty_node_id,
 			FundingAmount::Exact { amount_sats: splice_amount_sats },
 			maybe_map_fee_rate_opt(min_fee_rate),
+			maybe_map_fee_rate_opt(max_fee_rate),
 		)
 	}
 
@@ -2345,14 +2363,16 @@ impl Node {
 	///
 	/// If `min_fee_rate` is set, it will be used as the minimum feerate for our contribution to the
 	/// splice transaction instead of a feerate estimate retrieved from the configured chain source.
-	/// As with the estimate, we may pay up to 1.5 times this feerate: when the channel already has a
-	/// pending splice that requires a higher feerate to be replaced, or when the counterparty
-	/// initiates a splice concurrently and our contribution is added to theirs.
+	/// We may pay more, up to `max_fee_rate` or, if unset, 1.5 times the minimum: when the channel
+	/// already has a pending splice that requires a higher feerate to be replaced, or when the
+	/// counterparty initiates a splice concurrently and our contribution is added to theirs. A
+	/// `max_fee_rate` below the minimum fails with [`NodeError::InvalidFeeRate`].
 	///
 	/// The amount spliced in is what the confirmed on-chain funds leave after the anchor reserve
 	/// and the transaction fee at the feerate used: `min_fee_rate`, or the estimate if unset, or a
-	/// pending splice's RBF minimum if that is higher. A later [`Node::bump_channel_funding_fee`]
-	/// pays its higher fee from the same funds and so reduces the amount spliced in.
+	/// pending splice's RBF minimum if that is higher and within the maximum. A later
+	/// [`Node::bump_channel_funding_fee`] pays its higher fee from the same funds and so reduces
+	/// the amount spliced in.
 	///
 	/// # Experimental API
 	///
@@ -2360,7 +2380,7 @@ impl Node {
 	/// this classification may change in the future.
 	pub fn splice_in_with_all(
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
-		min_fee_rate: Option<FfiFeeRate>,
+		min_fee_rate: Option<FfiFeeRate>, max_fee_rate: Option<FfiFeeRate>,
 	) -> Result<(), Error> {
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
@@ -2370,6 +2390,7 @@ impl Node {
 			counterparty_node_id,
 			FundingAmount::Max,
 			maybe_map_fee_rate_opt(min_fee_rate),
+			maybe_map_fee_rate_opt(max_fee_rate),
 		)
 	}
 
@@ -2386,9 +2407,10 @@ impl Node {
 	///
 	/// If `min_fee_rate` is set, it will be used as the minimum feerate for our contribution to the
 	/// splice transaction instead of a feerate estimate retrieved from the configured chain source.
-	/// As with the estimate, we may pay up to 1.5 times this feerate: when the channel already has a
-	/// pending splice that requires a higher feerate to be replaced, or when the counterparty
-	/// initiates a splice concurrently and our contribution is added to theirs.
+	/// We may pay more, up to `max_fee_rate` or, if unset, 1.5 times the minimum: when the channel
+	/// already has a pending splice that requires a higher feerate to be replaced, or when the
+	/// counterparty initiates a splice concurrently and our contribution is added to theirs. A
+	/// `max_fee_rate` below the minimum fails with [`NodeError::InvalidFeeRate`].
 	///
 	/// # Experimental API
 	///
@@ -2398,6 +2420,7 @@ impl Node {
 	pub fn splice_out(
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey, address: &Address,
 		splice_amount_sats: u64, min_fee_rate: Option<FfiFeeRate>,
+		max_fee_rate: Option<FfiFeeRate>,
 	) -> Result<(), Error> {
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
@@ -2409,6 +2432,7 @@ impl Node {
 			address,
 			FundingAmount::Exact { amount_sats: splice_amount_sats },
 			maybe_map_fee_rate_opt(min_fee_rate),
+			maybe_map_fee_rate_opt(max_fee_rate),
 		)
 	}
 
@@ -2420,9 +2444,9 @@ impl Node {
 	/// Returns [`NodeError::ChannelSplicingFailed`] if the available amount cannot cover fees and
 	/// a non-dust output.
 	///
-	/// `min_fee_rate` has the same meaning as in [`Node::splice_out`]. The output is calculated
-	/// using that rate, or the chain source estimate if unset, raised to the minimum RBF feerate
-	/// when required and within our fee-rate ceiling.
+	/// `min_fee_rate` and `max_fee_rate` have the same meaning as in [`Node::splice_out`]. The
+	/// output is calculated using `min_fee_rate`, or the chain source estimate if unset, raised to
+	/// the minimum RBF feerate when required and within the maximum.
 	///
 	/// The maximum is read when this call constructs the contribution. Changes to channel state
 	/// or fees can cause negotiation to fail. A concurrent peer-initiated splice can change our
@@ -2446,7 +2470,7 @@ impl Node {
 	/// in the future.
 	pub fn splice_out_max(
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey, address: &Address,
-		min_fee_rate: Option<FfiFeeRate>,
+		min_fee_rate: Option<FfiFeeRate>, max_fee_rate: Option<FfiFeeRate>,
 	) -> Result<(), Error> {
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
@@ -2457,12 +2481,14 @@ impl Node {
 			address,
 			FundingAmount::Max,
 			maybe_map_fee_rate_opt(min_fee_rate),
+			maybe_map_fee_rate_opt(max_fee_rate),
 		)
 	}
 
 	fn splice_out_inner(
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey, address: &Address,
 		splice_amount: FundingAmount, min_fee_rate: Option<bitcoin::FeeRate>,
+		max_fee_rate: Option<bitcoin::FeeRate>,
 	) -> Result<(), Error> {
 		let open_channels =
 			self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
@@ -2480,7 +2506,7 @@ impl Node {
 			let min_feerate = min_fee_rate.unwrap_or_else(|| {
 				self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding)
 			});
-			let max_feerate = max_funding_feerate(min_feerate);
+			let max_feerate = self.checked_splice_max_feerate(min_feerate, max_fee_rate)?;
 
 			let funding_template = self
 				.channel_manager
@@ -2498,15 +2524,8 @@ impl Node {
 				return Err(Error::ChannelSplicingFailed);
 			}
 
-			// When contributing to a pending splice, the funding template requires at least the RBF
-			// minimum feerate to replace the in-flight transaction. Use it in place of our funding
-			// feerate estimate when it's higher, as long as it stays within our max.
-			let feerate = match funding_template.min_rbf_feerate() {
-				Some(min_rbf_feerate) if min_rbf_feerate <= max_feerate => {
-					min_feerate.max(min_rbf_feerate)
-				},
-				_ => min_feerate,
-			};
+			let feerate =
+				splice_bid_feerate(min_feerate, max_feerate, funding_template.min_rbf_feerate());
 
 			let script_pubkey = address.script_pubkey();
 			let output = match splice_amount {
@@ -2573,17 +2592,19 @@ impl Node {
 	///
 	/// If `min_fee_rate` is set, it will be used as the minimum feerate for the replacement instead
 	/// of a feerate estimate retrieved from the configured chain source. As with the estimate, we
-	/// pay the feerate required to replace the pending splice if it is higher, but no more than 1.5
-	/// times this feerate: if replacing it requires more, the bump fails.
+	/// pay the feerate required to replace the pending splice if it is higher, but no more than
+	/// `max_fee_rate` or, if unset, 1.5 times the minimum: if replacing it requires more, the bump
+	/// fails. A `max_fee_rate` below the minimum fails with [`NodeError::InvalidFeeRate`].
 	pub fn bump_channel_funding_fee(
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
-		min_fee_rate: Option<FfiFeeRate>,
+		min_fee_rate: Option<FfiFeeRate>, max_fee_rate: Option<FfiFeeRate>,
 	) -> Result<(), Error> {
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
 
 		let min_fee_rate = maybe_map_fee_rate_opt(min_fee_rate);
+		let max_fee_rate = maybe_map_fee_rate_opt(max_fee_rate);
 
 		let open_channels =
 			self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
@@ -2593,6 +2614,7 @@ impl Node {
 			let min_feerate = min_fee_rate.unwrap_or_else(|| {
 				self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding)
 			});
+			let max_feerate = self.checked_splice_max_feerate(min_feerate, max_fee_rate)?;
 
 			let funding_template = self
 				.channel_manager
@@ -2607,8 +2629,8 @@ impl Node {
 				return Err(Error::ChannelSplicingFailed);
 			};
 
-			let Some((target_feerate, max_feerate)) =
-				rbf_splice_feerates(min_feerate, min_rbf_feerate)
+			let Some(target_feerate) =
+				rbf_splice_feerate(min_feerate, max_feerate, min_rbf_feerate)
 			else {
 				log_error!(
 					self.logger,
