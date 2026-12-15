@@ -537,6 +537,26 @@ pub enum Event {
 		/// and for events serialized by versions that did not record it.
 		user_splice_id: Option<UserSpliceId>,
 	},
+	/// An on-chain wallet sync changed the wallet's transactions or its chain tip.
+	///
+	/// Raised once per sync that changed either: an Esplora sync, or on a Bitcoin Core source each
+	/// connected block and each mempool poll. It is raised after the payment store reflects the
+	/// change and before the wallet persists it, so a crash in between raises it again on the next
+	/// sync. It is not raised for a sync that changed nothing, nor unless
+	/// [`Config::emit_onchain_wallet_synced_events`] is enabled.
+	///
+	/// Transactions this node broadcasts enter the wallet when broadcast, not by a sync, so their
+	/// appearance and their replacement by a fee bump are not reported; their confirmation,
+	/// unconfirmation or drop is.
+	///
+	/// [`Config::emit_onchain_wallet_synced_events`]: crate::config::Config::emit_onchain_wallet_synced_events
+	OnchainWalletSynced {
+		/// The wallet transactions the sync saw appear, confirm, unconfirm, be replaced or be
+		/// dropped, each once. Empty if only the chain tip moved.
+		txids: Vec<Txid>,
+		/// The height of the wallet's chain tip after the sync.
+		tip_height: u32,
+	},
 }
 
 impl_writeable_tlv_based_enum!(Event,
@@ -629,6 +649,11 @@ impl_writeable_tlv_based_enum!(Event,
 	(255, PaymentReceiveFailed) => {
 		(0, payment_hash, required),
 		(2, reason, required),
+	},
+	// The fork's own variant, kept clear of upstream's next numbers until it is renumbered upstream.
+	(253, OnchainWalletSynced) => {
+		(0, txids, required_vec),
+		(2, tip_height, required),
 	},
 );
 

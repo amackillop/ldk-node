@@ -1842,6 +1842,65 @@ async fn inputs_of_a_pending_splice_stay_locked_across_restart() {
 	node_b.stop().unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn onchain_wallet_synced_reports_a_deposit_and_each_new_tip() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let mut config = random_config();
+	config.node_config.emit_onchain_wallet_synced_events = true;
+	let node = setup_node(&chain_source, config);
+	premine_blocks(&bitcoind.client, &electrsd.client).await;
+
+	// Background syncs may report a change first, so events are read until one matches, and the
+	// one that matches may come from a background or a manual sync.
+	async fn synced_until(
+		node: &TestNode, matches: impl Fn(&[Txid], u32) -> bool,
+	) -> (Vec<Txid>, u32) {
+		loop {
+			node.sync_wallets().unwrap();
+			let event = tokio::time::timeout(Duration::from_secs(60), node.next_event_async())
+				.await
+				.expect("OnchainWalletSynced within 60s");
+			node.event_handled().unwrap();
+			match event {
+				Event::OnchainWalletSynced { txids, tip_height } => {
+					if matches(&txids, tip_height) {
+						return (txids, tip_height);
+					}
+				},
+				event => panic!("unexpected event {event:?}"),
+			}
+		}
+	}
+
+	let address = node.onchain_payment().new_address().unwrap();
+	let deposit_txid = distribute_funds_unconfirmed(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![address],
+		Amount::from_sat(100_000),
+	)
+	.await;
+	let height = bitcoind.client.get_blockchain_info().unwrap().blocks as u32;
+
+	// A bitcoind chain source can apply the mempool before the wallet's blocks have caught up.
+	let (txids, tip_height) = synced_until(&node, |txids, _| txids.contains(&deposit_txid)).await;
+	assert_eq!(txids, vec![deposit_txid]);
+	assert!(tip_height <= height);
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	let (txids, tip_height) =
+		synced_until(&node, |txids, tip| txids.contains(&deposit_txid) && tip == height + 1).await;
+	assert_eq!(txids, vec![deposit_txid]);
+	assert_eq!(tip_height, height + 1);
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	let (txids, tip_height) = synced_until(&node, |_, tip| tip == height + 2).await;
+	assert_eq!((txids, tip_height), (vec![], height + 2));
+
+	node.stop().unwrap();
+}
+
 #[cfg(feature = "chain-esplora")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn user_splice_id_is_carried_by_the_splice_and_its_events_across_restart() {

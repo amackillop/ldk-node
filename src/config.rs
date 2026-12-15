@@ -280,6 +280,7 @@ impl Default for ForwardedPaymentTrackingMode {
 /// | `outbound_splice_min_depth`            | None                                |
 /// | `contribute_only_to_own_splices`       | None                                |
 /// | `our_to_self_delay`                    | None                                |
+/// | `emit_onchain_wallet_synced_events`    | false                               |
 ///
 /// See [`AnchorChannelsConfig`], [`RouteParametersConfig`], and
 /// [`ForwardedPaymentTrackingMode`] for more information regarding their respective default values.
@@ -409,6 +410,11 @@ pub struct Config {
 	/// than it allows (an LDK peer, anything above 2016 blocks), and an LSPS2 offer or cached
 	/// lease is used only if its `max_client_to_self_delay` allows this delay.
 	pub our_to_self_delay: Option<u16>,
+	/// Whether to raise [`Event::OnchainWalletSynced`] for each on-chain wallet sync that changed
+	/// the wallet's transactions or its chain tip.
+	///
+	/// [`Event::OnchainWalletSynced`]: crate::Event::OnchainWalletSynced
+	pub emit_onchain_wallet_synced_events: bool,
 }
 
 impl Default for Config {
@@ -437,6 +443,7 @@ impl Default for Config {
 			outbound_splice_min_depth: None,
 			contribute_only_to_own_splices: None,
 			our_to_self_delay: None,
+			emit_onchain_wallet_synced_events: false,
 		}
 	}
 }

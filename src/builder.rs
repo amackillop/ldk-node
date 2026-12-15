@@ -2629,6 +2629,9 @@ fn build_with_store_internal(
 			}
 		},
 	};
+	if config.emit_onchain_wallet_synced_events {
+		wallet.set_event_queue(Arc::clone(&event_queue));
+	}
 
 	let peer_store = match peer_info_res {
 		Ok(peer_store) => Arc::new(peer_store),

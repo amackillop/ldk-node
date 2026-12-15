@@ -66,6 +66,7 @@ use crate::config::{
 #[cfg(test)]
 use crate::data_store::{KeepAllEntries, KeepLeastRecentlyUsed};
 use crate::data_store::{StorableObject, UpdatableObject};
+use crate::event::{Event, EventQueue};
 use crate::fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator};
 use crate::logger::{log_debug, log_error, log_info, log_trace, log_warn, LdkLogger, Logger};
 use crate::payment::store::{Channel, ConfirmationStatus, PaymentDetailsUpdate};
@@ -198,6 +199,8 @@ pub(crate) struct Wallet {
 	// Where to ask which channels the node still has on-chain state for, set once that state
 	// exists. Recorded facts are kept while it is unset.
 	channel_liveness: OnceLock<Arc<dyn ChannelLiveness>>,
+	// Where on-chain syncs that changed the wallet are reported. Unreported while unset.
+	event_queue: OnceLock<Arc<EventQueue<Arc<Logger>>>>,
 	// How far the dropping of recorded facts has walked the store, and how many records the
 	// store contains.
 	facts_retention: FactsRetention,
@@ -232,6 +235,7 @@ impl Wallet {
 			payment_stores: PaymentStores::new(payment_store, payment_tracker),
 			channel_tx_facts_store,
 			channel_liveness: OnceLock::new(),
+			event_queue: OnceLock::new(),
 			facts_retention: FactsRetention::new(),
 		}
 	}
@@ -244,6 +248,21 @@ impl Wallet {
 	pub(crate) fn set_channel_liveness(&self, liveness: Arc<dyn ChannelLiveness>) {
 		if self.channel_liveness.set(liveness).is_err() {
 			debug_assert!(false, "The wallet is told where to find the node's channels once");
+		}
+	}
+
+	/// Hands the wallet the node's event queue, where [`Event::OnchainWalletSynced`] is raised.
+	pub(crate) fn set_event_queue(&self, event_queue: Arc<EventQueue<Arc<Logger>>>) {
+		if self.event_queue.set(event_queue).is_err() {
+			debug_assert!(false, "The wallet is handed the event queue once");
+		}
+	}
+
+	/// Raises `event`, if any. Callers must have updated the payment store for the sync first.
+	async fn report_sync(&self, event: Option<Event>) -> Result<(), Error> {
+		match (event, self.event_queue.get()) {
+			(Some(event), Some(event_queue)) => event_queue.add_event(event).await,
+			_ => Ok(()),
 		}
 	}
 
@@ -530,7 +549,7 @@ impl Wallet {
 	pub(crate) async fn apply_update(&self, update: impl Into<Update>) -> Result<(), Error> {
 		let mut locked_persister = self.persister.lock().await;
 		let pending_sends = self.pending_send_txids().await;
-		let events = {
+		let (events, tip_height) = {
 			let mut locked_wallet = self.inner.lock().expect("lock");
 			let applied = locked_wallet.events_helper(|wallet| {
 				wallet.apply_update(update)?;
@@ -538,15 +557,20 @@ impl Wallet {
 				Ok::<_, bdk_chain::local_chain::CannotConnectError>(())
 			});
 			match applied {
-				Ok(events) => events,
+				Ok(events) => (events, locked_wallet.latest_checkpoint().height()),
 				Err(e) => {
 					log_error!(self.logger, "Sync failed due to chain connection error: {}", e);
 					return Err(Error::WalletOperationFailed);
 				},
 			}
 		};
+		let synced = onchain_wallet_synced(&events, tip_height);
 		self.update_payment_store(events).await.map_err(|e| {
 			log_error!(self.logger, "Failed to update payment store: {}", e);
+			Error::PersistenceFailed
+		})?;
+		self.report_sync(synced).await.map_err(|e| {
+			log_error!(self.logger, "Failed to raise the on-chain sync event: {}", e);
 			Error::PersistenceFailed
 		})?;
 
@@ -725,20 +749,26 @@ impl Wallet {
 
 		let mut locked_persister = self.persister.lock().await;
 		let pending_sends = self.pending_send_txids().await;
-		let events = {
+		let (events, tip_height) = {
 			let mut locked_wallet = self.inner.lock().expect("lock");
-			locked_wallet
+			let events = locked_wallet
 				.events_helper(|wallet| -> Result<(), std::convert::Infallible> {
 					wallet.apply_unconfirmed_txs(unconfirmed_txs);
 					wallet.apply_evicted_txs(evicted_txids);
 					Self::restore_evicted_sends(wallet, &pending_sends);
 					Ok(())
 				})
-				.expect("applying mempool updates cannot fail")
+				.expect("applying mempool updates cannot fail");
+			(events, locked_wallet.latest_checkpoint().height())
 		};
 
+		let synced = onchain_wallet_synced(&events, tip_height);
 		self.update_payment_store(events).await.map_err(|e| {
 			log_error!(self.logger, "Failed to update payment store: {}", e);
+			Error::PersistenceFailed
+		})?;
+		self.report_sync(synced).await.map_err(|e| {
+			log_error!(self.logger, "Failed to raise the on-chain sync event: {}", e);
 			Error::PersistenceFailed
 		})?;
 
@@ -4494,6 +4524,27 @@ pub(crate) fn funding_candidates(
 		.collect()
 }
 
+/// The [`Event::OnchainWalletSynced`] for a sync that produced `events` and left the wallet's tip at
+/// `tip_height`, or `None` if the sync changed nothing.
+fn onchain_wallet_synced(events: &[WalletEvent], tip_height: u32) -> Option<Event> {
+	if events.is_empty() {
+		return None;
+	}
+	let mut txids: Vec<Txid> = events
+		.iter()
+		.filter_map(|event| match event {
+			WalletEvent::TxConfirmed { txid, .. }
+			| WalletEvent::TxDropped { txid, .. }
+			| WalletEvent::TxReplaced { txid, .. }
+			| WalletEvent::TxUnconfirmed { txid, .. } => Some(*txid),
+			_ => None,
+		})
+		.collect();
+	txids.sort_unstable();
+	txids.dedup();
+	Some(Event::OnchainWalletSynced { txids, tip_height })
+}
+
 /// The transaction of a pending splice round, once it has one: a negotiated round's, or the
 /// round awaiting signatures'.
 fn round_txid(candidate: &SpliceCandidateDetails) -> Option<Txid> {
@@ -4614,7 +4665,7 @@ impl Listen for Wallet {
 	fn block_connected(&self, block: &bitcoin::Block, height: u32) {
 		self.runtime.block_on(async {
 			let mut locked_persister = self.persister.lock().await;
-			let events = {
+			let (events, tip_height) = {
 				let mut locked_wallet = self.inner.lock().expect("lock");
 
 				let pre_checkpoint = locked_wallet.latest_checkpoint();
@@ -4649,7 +4700,7 @@ impl Listen for Wallet {
 				}
 
 				match locked_wallet.apply_block_events(block, height) {
-					Ok(events) => events,
+					Ok(events) => (events, locked_wallet.latest_checkpoint().height()),
 					Err(e) => {
 						log_error!(
 							self.logger,
@@ -4661,8 +4712,13 @@ impl Listen for Wallet {
 				}
 			};
 
+			let synced = onchain_wallet_synced(&events, tip_height);
 			if let Err(e) = self.update_payment_store(events).await {
 				log_error!(self.logger, "Failed to update payment store: {}", e);
+				return;
+			}
+			if let Err(e) = self.report_sync(synced).await {
+				log_error!(self.logger, "Failed to raise the on-chain sync event: {}", e);
 				return;
 			}
 
@@ -8177,6 +8233,60 @@ mod tests {
 		assert_eq!(payment.amount_msat, Some(500_300_000));
 		assert_eq!(entry.txid, Some(onchain_txid(&payment)));
 		assert!(entry.candidate(bump_txid).is_none());
+	}
+
+	fn tx_paying(sats: u64) -> Arc<Transaction> {
+		Arc::new(Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: bitcoin::absolute::LockTime::ZERO,
+			input: vec![],
+			output: vec![TxOut { value: Amount::from_sat(sats), script_pubkey: ScriptBuf::new() }],
+		})
+	}
+
+	fn tip(height: u32) -> BlockId {
+		BlockId { height, hash: bitcoin::BlockHash::from_byte_array([height as u8; 32]) }
+	}
+
+	#[test]
+	fn a_sync_that_changed_nothing_raises_no_event() {
+		assert_eq!(onchain_wallet_synced(&[], 7), None);
+	}
+
+	#[test]
+	fn a_sync_reports_its_changed_txids_in_order_once_each_with_the_tip() {
+		let (first, second) = (tx_paying(1), tx_paying(2));
+		let (first_txid, second_txid) = (first.compute_txid(), second.compute_txid());
+		let events = vec![
+			WalletEvent::ChainTipChanged { old_tip: tip(6), new_tip: tip(7) },
+			WalletEvent::TxUnconfirmed {
+				txid: second_txid,
+				tx: Arc::clone(&second),
+				old_block_time: None,
+			},
+			WalletEvent::TxConfirmed {
+				txid: first_txid,
+				tx: Arc::clone(&first),
+				block_time: ConfirmationBlockTime { block_id: tip(7), confirmation_time: 100 },
+				old_block_time: None,
+			},
+			WalletEvent::TxDropped { txid: second_txid, tx: second },
+		];
+		let mut txids = vec![first_txid, second_txid];
+		txids.sort_unstable();
+		assert_eq!(
+			onchain_wallet_synced(&events, 7),
+			Some(Event::OnchainWalletSynced { txids, tip_height: 7 })
+		);
+	}
+
+	#[test]
+	fn a_sync_that_only_moved_the_tip_reports_no_txids() {
+		let events = vec![WalletEvent::ChainTipChanged { old_tip: tip(6), new_tip: tip(7) }];
+		assert_eq!(
+			onchain_wallet_synced(&events, 7),
+			Some(Event::OnchainWalletSynced { txids: vec![], tip_height: 7 })
+		);
 	}
 
 	/// The rounds LDK tracks for a channel are its pending rounds with a transaction and its
