@@ -243,3 +243,12 @@ harness = false
 lightning = { git = "https://github.com/amackillop/rust-lightning", rev = "8653ce2e17a32b679326e2e181c2318968190385" }
 lightning-invoice = { git = "https://github.com/amackillop/rust-lightning", rev = "8653ce2e17a32b679326e2e181c2318968190385" }
 lightning-types = { git = "https://github.com/amackillop/rust-lightning", rev = "8653ce2e17a32b679326e2e181c2318968190385" }
+
+# `EsploraSyncConfig`'s response limits and raw walk call these forks' APIs: a crate that builds
+# LDK Node with chain-esplora needs these patches too.
+[patch.crates-io]
+bdk_chain = { git = "https://github.com/amackillop/bdk", rev = "1028b3fa89c6c5386065a56ca3c2ad7700a3d767" }
+bdk_core = { git = "https://github.com/amackillop/bdk", rev = "1028b3fa89c6c5386065a56ca3c2ad7700a3d767" }
+bdk_esplora = { git = "https://github.com/amackillop/bdk", rev = "1028b3fa89c6c5386065a56ca3c2ad7700a3d767" }
+esplora-client = { git = "https://github.com/amackillop/rust-esplora-client", rev = "1dcd91d090ebe2ac8c4194bdb3cbbab66b6ddcf6" }
+esplora-client-0-13 = { package = "esplora-client", git = "https://github.com/amackillop/rust-esplora-client", rev = "6ad227829479b675c4cbdb3e21909e2858da2a65" }

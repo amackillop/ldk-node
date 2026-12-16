@@ -41,7 +41,7 @@ use electrsd::{corepc_node, ElectrsD};
 use ldk_node::bip39::{Mnemonic, WordCount};
 #[cfg(feature = "chain-esplora")]
 use ldk_node::config::EsploraSyncConfig;
-use ldk_node::config::{AsyncPaymentsRole, Config};
+use ldk_node::config::{AsyncPaymentsRole, Config, EsploraResponseLimits, EsploraTxSource};
 #[cfg(hrn_tests)]
 use ldk_node::config::{HRNResolverConfig, HumanReadableNamesConfig};
 use ldk_node::entropy::NodeEntropy;
@@ -683,6 +683,8 @@ pub(crate) struct TestConfig {
 	pub wallet_rescan_from_height: Option<u32>,
 	pub force_wallet_full_scan: bool,
 	pub full_scan_stop_gap: Option<u32>,
+	pub esplora_tx_source: EsploraTxSource,
+	pub esplora_response_limits: EsploraResponseLimits,
 	pub probing: Option<ProbingConfig>,
 }
 
@@ -710,6 +712,8 @@ impl Default for TestConfig {
 			wallet_rescan_from_height,
 			force_wallet_full_scan,
 			full_scan_stop_gap,
+			esplora_tx_source: EsploraTxSource::default(),
+			esplora_response_limits: EsploraResponseLimits::default(),
 			probing: None,
 		}
 	}
@@ -739,6 +743,8 @@ pub(crate) fn configure_chain_source(
 			if let Some(full_scan_stop_gap) = config.full_scan_stop_gap {
 				sync_config.full_scan_stop_gap = full_scan_stop_gap;
 			}
+			sync_config.onchain_wallet_tx_source = config.esplora_tx_source;
+			sync_config.response_limits = config.esplora_response_limits;
 			builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
 		},
 		#[cfg(feature = "chain-bitcoind")]

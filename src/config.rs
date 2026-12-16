@@ -171,8 +171,21 @@ pub const MAX_FULL_SCAN_STOP_GAP: u32 = 1000;
 /// visibility: the reveals keep the scripts watched and the scan discovers any prior use.
 pub const ADDRESS_POOL_SIZE: u32 = 16;
 
-// The number of concurrent requests made against the API provider.
-pub(crate) const BDK_CLIENT_CONCURRENCY: usize = 4;
+/// The default number of requests the on-chain wallet's Esplora sync keeps in flight.
+///
+/// The current default is 4.
+pub const DEFAULT_ONCHAIN_WALLET_SYNC_CONCURRENCY: u32 = 4;
+
+/// The minimum allowed number of requests the on-chain wallet's Esplora sync keeps in flight.
+///
+/// Values below 1 are clamped to 1 when the chain source is built.
+pub const MIN_ONCHAIN_WALLET_SYNC_CONCURRENCY: u32 = 1;
+
+/// The maximum allowed number of requests the on-chain wallet's Esplora sync keeps in flight.
+///
+/// Values above 64 are clamped to 64 when the chain source is built: a full scan derives that
+/// many scripts per batch, past the stop gap too.
+pub const MAX_ONCHAIN_WALLET_SYNC_CONCURRENCY: u32 = 64;
 
 // The time in-between peer reconnection attempts.
 pub(crate) const PEER_RECONNECTION_INTERVAL: Duration = Duration::from_secs(60);
@@ -791,6 +804,90 @@ pub struct EsploraSyncConfig {
 	/// This can be useful when restoring a wallet from seed on a node that has already synced
 	/// before, but may be missing funds sent to previously-unknown addresses.
 	pub force_wallet_full_scan: bool,
+	/// Where the on-chain wallet's sync takes each transaction of a script's history from.
+	///
+	/// **Default:** [`EsploraTxSource::Json`]
+	pub onchain_wallet_tx_source: EsploraTxSource,
+	/// The number of requests the on-chain wallet's sync keeps in flight.
+	///
+	/// **Default:** 4 ([`DEFAULT_ONCHAIN_WALLET_SYNC_CONCURRENCY`])
+	///
+	/// **Allowed values:** 1 ([`MIN_ONCHAIN_WALLET_SYNC_CONCURRENCY`]) to 64
+	/// ([`MAX_ONCHAIN_WALLET_SYNC_CONCURRENCY`]), inclusive. Values outside this range are
+	/// clamped to the nearest bound and a warning is logged when the chain source is built.
+	pub onchain_wallet_sync_concurrency: u32,
+	/// The limits on what the Esplora clients of both wallets read from the server.
+	///
+	/// **Default:** none but the HTTP libraries' own; see [`EsploraResponseLimits`].
+	pub response_limits: EsploraResponseLimits,
+}
+
+/// Where the on-chain wallet's Esplora sync takes each transaction of a script's history from.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum EsploraTxSource {
+	/// From the script's history pages, which hold each transaction as JSON.
+	///
+	/// A page's JSON has no bound on its size: Esplora prints a P2WSH witness script as assembly
+	/// as well as hex, so one valid transaction can take tens of megabytes. A
+	/// [`EsploraResponseLimits::max_response_size`] therefore lets anyone who pays one of the
+	/// wallet's scripts with such a transaction fail every on-chain wallet sync.
+	#[default]
+	Json,
+	/// From `/tx/:txid/raw`, one request per transaction the sync request does not expect for
+	/// its script, with the history pages streamed for each transaction's txid, status and
+	/// prevouts only. A full scan expects none, so it fetches every transaction it finds.
+	///
+	/// A raw transaction is at most 4,000,000 bytes by consensus, which
+	/// [`EsploraResponseLimits::max_raw_response_size`] can enforce. Set
+	/// [`EsploraResponseLimits::max_history_prevout_bytes`] and
+	/// [`EsploraResponseLimits::max_history_page_prevout_bytes`] too, as the server says what a
+	/// page's prevouts take.
+	Raw,
+}
+
+/// Limits on what the Esplora clients read from the server.
+///
+/// Each is `None` by default, which leaves the HTTP library's own limit, if any: the Lightning
+/// wallet's client, on bitreq, reads a body of up to 1 GiB and follows up to 100 redirects, and
+/// the on-chain wallet's, on reqwest, reads a body of any size and follows up to 10.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct EsploraResponseLimits {
+	/// The number of redirects followed for a request, or `None` for the HTTP library's default.
+	///
+	/// With 0 a redirect fails the request. A redirect can lead to another host, so a node that
+	/// trusts only its configured server should set 0.
+	pub max_redirects: Option<u32>,
+	/// The bytes read of a `/tx/:txid/raw` or `/block/:hash/raw` body before the request fails.
+	///
+	/// A transaction or block is at most 4,000,000 bytes by consensus, so a lower limit can make
+	/// a valid one unfetchable.
+	pub max_raw_response_size: Option<u32>,
+	/// The bytes read of any other successful body, JSON, hex or text, before the request fails.
+	///
+	/// These bodies have no consensus bound; see [`EsploraTxSource::Json`]. Under
+	/// [`EsploraTxSource::Raw`] the on-chain wallet streams its history pages past this limit,
+	/// but still reads block hashes and summaries, and both clients read fee estimates, under it,
+	/// so a small limit still fails the sync.
+	pub max_response_size: Option<u32>,
+	/// The bytes of an error response's body kept in the error, and so in the node's logs.
+	pub max_error_message_len: Option<u32>,
+	/// The bytes of prevouts kept for one transaction of a history page under
+	/// [`EsploraTxSource::Raw`], counting 36 bytes of outpoint, 8 of value and the scriptPubKey's
+	/// length for each input.
+	///
+	/// A transaction whose prevouts take more fails the page, and so the on-chain wallet's sync.
+	/// A standard transaction's prevouts count at most about 0.25 MB here, as it can spend no
+	/// more than about 2,400 inputs and no standard output's script is over 201 bytes; only a
+	/// transaction a miner took outside standardness can count more.
+	pub max_history_prevout_bytes: Option<u32>,
+	/// The bytes the prevouts of one history page hold under [`EsploraTxSource::Raw`].
+	///
+	/// A transaction whose prevouts would take the page past it keeps its txid and status but
+	/// loses its prevouts, so the on-chain wallet cannot tell its fee; the sync goes on and logs
+	/// each such transaction.
+	pub max_history_page_prevout_bytes: Option<u32>,
 }
 
 impl Default for EsploraSyncConfig {
@@ -800,12 +897,19 @@ impl Default for EsploraSyncConfig {
 			timeouts_config: SyncTimeoutsConfig::default(),
 			full_scan_stop_gap: DEFAULT_FULL_SCAN_STOP_GAP,
 			force_wallet_full_scan: false,
+			onchain_wallet_tx_source: EsploraTxSource::default(),
+			onchain_wallet_sync_concurrency: DEFAULT_ONCHAIN_WALLET_SYNC_CONCURRENCY,
+			response_limits: EsploraResponseLimits::default(),
 		}
 	}
 }
 
 pub(crate) fn clamp_full_scan_stop_gap(full_scan_stop_gap: u32) -> u32 {
 	full_scan_stop_gap.clamp(MIN_FULL_SCAN_STOP_GAP, MAX_FULL_SCAN_STOP_GAP)
+}
+
+pub(crate) fn clamp_onchain_wallet_sync_concurrency(concurrency: u32) -> u32 {
+	concurrency.clamp(MIN_ONCHAIN_WALLET_SYNC_CONCURRENCY, MAX_ONCHAIN_WALLET_SYNC_CONCURRENCY)
 }
 
 pub(crate) fn apply_route_parameters_config(
@@ -1101,10 +1205,13 @@ mod tests {
 	use std::str::FromStr;
 
 	use super::{
-		clamp_full_scan_stop_gap, default_user_config, may_announce_channel, splice_config_update,
-		zero_conf_splice_min_depth_update, AnnounceError, ChannelConfig, ChannelConfigUpdate,
-		Config, EsploraSyncConfig, LdkChannelConfig, NodeAlias, SocketAddress, SpliceSettings,
-		DEFAULT_FULL_SCAN_STOP_GAP, MAX_FULL_SCAN_STOP_GAP, MIN_FULL_SCAN_STOP_GAP,
+		clamp_full_scan_stop_gap, clamp_onchain_wallet_sync_concurrency, default_user_config,
+		may_announce_channel, splice_config_update, zero_conf_splice_min_depth_update,
+		AnnounceError, ChannelConfig, ChannelConfigUpdate, Config, EsploraResponseLimits,
+		EsploraSyncConfig, EsploraTxSource, LdkChannelConfig, NodeAlias, SocketAddress,
+		SpliceSettings, DEFAULT_FULL_SCAN_STOP_GAP, DEFAULT_ONCHAIN_WALLET_SYNC_CONCURRENCY,
+		MAX_FULL_SCAN_STOP_GAP, MAX_ONCHAIN_WALLET_SYNC_CONCURRENCY, MIN_FULL_SCAN_STOP_GAP,
+		MIN_ONCHAIN_WALLET_SYNC_CONCURRENCY,
 	};
 
 	#[test]
@@ -1185,6 +1292,25 @@ mod tests {
 	}
 
 	#[test]
+	fn esplora_sync_defaults_keep_json_four_requests_and_no_limits() {
+		let config = EsploraSyncConfig::default();
+		assert_eq!(config.onchain_wallet_tx_source, EsploraTxSource::Json);
+		assert_eq!(config.onchain_wallet_sync_concurrency, DEFAULT_ONCHAIN_WALLET_SYNC_CONCURRENCY);
+		assert_eq!(DEFAULT_ONCHAIN_WALLET_SYNC_CONCURRENCY, 4);
+		assert_eq!(
+			config.response_limits,
+			EsploraResponseLimits {
+				max_redirects: None,
+				max_raw_response_size: None,
+				max_response_size: None,
+				max_error_message_len: None,
+				max_history_prevout_bytes: None,
+				max_history_page_prevout_bytes: None,
+			}
+		);
+	}
+
+	#[test]
 	fn full_scan_stop_gap_defaults() {
 		assert_eq!(EsploraSyncConfig::default().full_scan_stop_gap, DEFAULT_FULL_SCAN_STOP_GAP);
 	}
@@ -1199,6 +1325,24 @@ mod tests {
 		assert_eq!(clamp_full_scan_stop_gap(MAX_FULL_SCAN_STOP_GAP), MAX_FULL_SCAN_STOP_GAP);
 		assert_eq!(clamp_full_scan_stop_gap(0), MIN_FULL_SCAN_STOP_GAP);
 		assert_eq!(clamp_full_scan_stop_gap(MAX_FULL_SCAN_STOP_GAP + 1), MAX_FULL_SCAN_STOP_GAP);
+	}
+
+	#[test]
+	fn onchain_wallet_sync_concurrency_is_clamped_to_valid_range() {
+		assert_eq!(clamp_onchain_wallet_sync_concurrency(0), MIN_ONCHAIN_WALLET_SYNC_CONCURRENCY);
+		assert_eq!(MIN_ONCHAIN_WALLET_SYNC_CONCURRENCY, 1);
+		assert_eq!(
+			clamp_onchain_wallet_sync_concurrency(DEFAULT_ONCHAIN_WALLET_SYNC_CONCURRENCY),
+			DEFAULT_ONCHAIN_WALLET_SYNC_CONCURRENCY
+		);
+		assert_eq!(
+			clamp_onchain_wallet_sync_concurrency(MAX_ONCHAIN_WALLET_SYNC_CONCURRENCY),
+			MAX_ONCHAIN_WALLET_SYNC_CONCURRENCY
+		);
+		assert_eq!(
+			clamp_onchain_wallet_sync_concurrency(u32::MAX),
+			MAX_ONCHAIN_WALLET_SYNC_CONCURRENCY
+		);
 	}
 
 	#[test]

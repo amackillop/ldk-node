@@ -41,8 +41,8 @@ use electrsd::corepc_node::Node as BitcoinD;
 use electrsd::electrum_client::ElectrumApi;
 use electrsd::ElectrsD;
 use ldk_node::config::{
-	AnchorChannelsConfig, AsyncPaymentsRole, EsploraSyncConfig, ForwardedPaymentTrackingMode,
-	ADDRESS_POOL_SIZE, DEFAULT_FULL_SCAN_STOP_GAP,
+	AnchorChannelsConfig, AsyncPaymentsRole, EsploraResponseLimits, EsploraSyncConfig,
+	EsploraTxSource, ForwardedPaymentTrackingMode, ADDRESS_POOL_SIZE, DEFAULT_FULL_SCAN_STOP_GAP,
 };
 use ldk_node::entropy::NodeEntropy;
 use ldk_node::liquidity::{LSPS2ExistingClientBuys, LSPS2ServiceConfig};
@@ -2596,6 +2596,142 @@ async fn sync_rgs_reports_its_outcome() {
 	assert_eq!(served.status().latest_rgs_snapshot_timestamp, Some(seen as u64));
 	assert_eq!(requests.load(Ordering::SeqCst), 1);
 	served.stop().unwrap();
+}
+
+#[cfg(feature = "chain-esplora")]
+fn raw_esplora_config(response_limits: EsploraResponseLimits) -> TestConfig {
+	let mut config = random_config();
+	config.esplora_tx_source = EsploraTxSource::Raw;
+	config.esplora_response_limits = response_limits;
+	config
+}
+
+#[cfg(feature = "chain-esplora")]
+fn bounded_esplora_limits() -> EsploraResponseLimits {
+	EsploraResponseLimits {
+		max_redirects: Some(0),
+		max_raw_response_size: Some(4 * 1024 * 1024),
+		max_response_size: None,
+		max_error_message_len: Some(512),
+		max_history_prevout_bytes: Some(4 * 1024 * 1024),
+		max_history_page_prevout_bytes: Some(16 * 1024 * 1024),
+	}
+}
+
+#[cfg(feature = "chain-esplora")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn raw_esplora_sync_under_limits_sees_receives_sends_and_a_channel() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let node_a = setup_node(&chain_source, raw_esplora_config(bounded_esplora_limits()));
+	let node_b = setup_node(&chain_source, random_config());
+
+	let addr_a = node_a.onchain_payment().new_address().unwrap();
+	let addr_b = node_b.onchain_payment().new_address().unwrap();
+	let premine_amount_sat = 1_100_000;
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![addr_a, addr_b.clone()],
+		Amount::from_sat(premine_amount_sat),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	assert_eq!(node_a.list_balances().spendable_onchain_balance_sats, premine_amount_sat);
+	let received = node_a.list_payments_matching(|p| p.direction == PaymentDirection::Inbound);
+	assert_eq!(received.len(), 1);
+	assert!(received[0].fee_paid_msat > Some(0));
+
+	let txid = node_a.onchain_payment().send_to_address(&addr_b, 100_000, None).unwrap();
+	wait_for_tx(&electrsd.client, txid).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	assert_eq!(node_b.list_balances().spendable_onchain_balance_sats, premine_amount_sat + 100_000);
+	let sent = node_a.list_payments_matching(|p| {
+		p.direction == PaymentDirection::Outbound
+			&& matches!(p.kind, PaymentKind::Onchain { txid: t, .. } if t == txid)
+	});
+	assert_eq!(sent.len(), 1);
+	let fee_sat = sent[0].fee_paid_msat.unwrap() / 1000;
+	assert!(fee_sat > 0);
+	assert_eq!(
+		node_a.list_balances().spendable_onchain_balance_sats,
+		premine_amount_sat - 100_000 - fee_sat
+	);
+
+	let before_open_sat = node_a.list_balances().total_onchain_balance_sats;
+	let funding_txo = open_channel(&node_a, &node_b, 200_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+	let funding = node_a.list_payments_matching(
+		|p| matches!(p.kind, PaymentKind::Onchain { txid, .. } if txid == funding_txo.txid),
+	);
+	assert_eq!(funding.len(), 1);
+	let funding_fee_sat = funding[0].fee_paid_msat.unwrap() / 1000;
+	assert!(funding_fee_sat > 0);
+	assert_eq!(
+		node_a.list_balances().total_onchain_balance_sats,
+		before_open_sat - 200_000 - funding_fee_sat
+	);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[cfg(feature = "chain-esplora")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn raw_esplora_sync_goes_on_past_a_page_prevout_budget() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let limits = EsploraResponseLimits {
+		max_history_page_prevout_bytes: Some(1),
+		..bounded_esplora_limits()
+	};
+	let node = setup_node(&chain_source, raw_esplora_config(limits));
+
+	let address = node.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![address],
+		Amount::from_sat(250_000),
+	)
+	.await;
+	node.sync_wallets().unwrap();
+	assert_eq!(node.list_balances().spendable_onchain_balance_sats, 250_000);
+	// Without the payer's prevouts the wallet cannot tell the fee, which LDK Node records as 0.
+	let received = node.list_payments_matching(|p| p.direction == PaymentDirection::Inbound);
+	assert_eq!(received.len(), 1);
+	assert_eq!(received[0].fee_paid_msat, Some(0));
+
+	node.stop().unwrap();
+}
+
+#[cfg(feature = "chain-esplora")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn raw_esplora_sync_fails_on_a_transaction_over_the_prevout_limit() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let limits =
+		EsploraResponseLimits { max_history_prevout_bytes: Some(1), ..bounded_esplora_limits() };
+	let node = setup_node(&chain_source, raw_esplora_config(limits));
+
+	let address = node.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![address],
+		Amount::from_sat(250_000),
+	)
+	.await;
+	assert_eq!(node.sync_wallets(), Err(NodeError::WalletOperationFailed));
+	assert_eq!(node.list_balances().spendable_onchain_balance_sats, 0);
+
+	node.stop().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

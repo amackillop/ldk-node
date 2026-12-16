@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bdk_esplora::EsploraAsyncExt;
+use bdk_esplora::{EsploraAsyncExt, TxSource};
 use bitcoin::transaction::Version;
 use bitcoin::{FeeRate, Network, Script, Txid};
 use esplora_client::AsyncClient as EsploraAsyncClient;
@@ -20,8 +20,10 @@ use lightning_transaction_sync::EsploraSyncClient;
 
 use super::{WalletSyncGuard, WalletSyncStatus};
 use crate::config::{
-	clamp_full_scan_stop_gap, Config, EsploraSyncConfig, BDK_CLIENT_CONCURRENCY,
-	MAX_FULL_SCAN_STOP_GAP, MIN_FULL_SCAN_STOP_GAP,
+	clamp_full_scan_stop_gap, clamp_onchain_wallet_sync_concurrency, Config, EsploraResponseLimits,
+	EsploraSyncConfig, EsploraTxSource, MAX_FULL_SCAN_STOP_GAP,
+	MAX_ONCHAIN_WALLET_SYNC_CONCURRENCY, MIN_FULL_SCAN_STOP_GAP,
+	MIN_ONCHAIN_WALLET_SYNC_CONCURRENCY,
 };
 use crate::fee_estimator::{
 	apply_post_estimation_adjustments, get_all_conf_targets, get_num_block_defaults_for_target,
@@ -47,6 +49,7 @@ pub(super) struct EsploraChainSource {
 	logger: Arc<Logger>,
 	node_metrics: Arc<PersistedNodeMetrics>,
 	force_wallet_full_scan: AtomicBool,
+	onchain_wallet_sync_concurrency: usize,
 }
 
 impl EsploraChainSource {
@@ -55,31 +58,33 @@ impl EsploraChainSource {
 		fee_estimator: Arc<OnchainFeeEstimator>, kv_store: Arc<DynStore>, config: Arc<Config>,
 		logger: Arc<Logger>, node_metrics: Arc<PersistedNodeMetrics>,
 	) -> Result<Self, ()> {
-		let mut client_builder = esplora_client::Builder::new(&server_url);
-		client_builder =
-			client_builder.timeout(sync_config.timeouts_config.per_request_timeout_secs as u64);
-		let mut ldk_client_builder = ldk_esplora_client::Builder::new(&server_url);
-		ldk_client_builder = ldk_client_builder.timeout(Duration::from_secs(
-			sync_config.timeouts_config.per_request_timeout_secs as u64,
-		));
-
-		for (header_name, header_value) in &headers {
-			client_builder = client_builder.header(header_name, header_value);
-			ldk_client_builder = ldk_client_builder.header(header_name, header_value);
-		}
-
-		let esplora_client = client_builder.build_async().map_err(|e| {
-			log_error!(logger, "Failed to build Esplora client: {}", e);
-		})?;
-		let ldk_esplora_client = ldk_client_builder.build_async().map_err(|e| {
-			log_error!(logger, "Failed to build LDK Esplora client: {}", e);
-		})?;
+		let esplora_client =
+			bdk_client_builder(&server_url, &headers, &sync_config).build_async().map_err(|e| {
+				log_error!(logger, "Failed to build Esplora client: {}", e);
+			})?;
+		let ldk_esplora_client =
+			ldk_client_builder(&server_url, &headers, &sync_config).build_async().map_err(|e| {
+				log_error!(logger, "Failed to build LDK Esplora client: {}", e);
+			})?;
 		let tx_sync =
 			Arc::new(EsploraSyncClient::from_client(ldk_esplora_client, Arc::clone(&logger)));
 
 		let onchain_wallet_sync_status = Mutex::new(WalletSyncStatus::Completed);
 		let lightning_wallet_sync_status = Mutex::new(WalletSyncStatus::Completed);
 		let force_wallet_full_scan = AtomicBool::new(sync_config.force_wallet_full_scan);
+		let configured = sync_config.onchain_wallet_sync_concurrency;
+		let bounded = clamp_onchain_wallet_sync_concurrency(configured);
+		if bounded != configured {
+			log_warn!(
+				logger,
+				"Configured Esplora on-chain wallet sync concurrency {} is outside the allowed range {}..={}; using {}.",
+				configured,
+				MIN_ONCHAIN_WALLET_SYNC_CONCURRENCY,
+				MAX_ONCHAIN_WALLET_SYNC_CONCURRENCY,
+				bounded
+			);
+		}
+		let onchain_wallet_sync_concurrency = usize::try_from(bounded).unwrap_or(usize::MAX);
 		Ok(Self {
 			sync_config,
 			esplora_client,
@@ -92,6 +97,7 @@ impl EsploraChainSource {
 			logger,
 			node_metrics,
 			force_wallet_full_scan,
+			onchain_wallet_sync_concurrency,
 		})
 	}
 
@@ -157,7 +163,18 @@ impl EsploraChainSource {
 			($sync_future: expr) => {{
 				let now = Instant::now();
 				match $sync_future.await {
-					Ok(res) => match res {
+					Ok(res) => match res.map(|scan| {
+						if !scan.prevouts_dropped.is_empty() {
+							log_warn!(
+								self.logger,
+								"{} of on-chain wallet left out the prevouts of {} transactions over the page's prevout budget, so their fees are unknown: {:?}",
+								if incremental_sync { "Incremental sync" } else { "Sync" },
+								scan.prevouts_dropped.len(),
+								scan.prevouts_dropped,
+							);
+						}
+						scan.response
+					}) {
 						Ok(update) => match onchain_wallet.apply_update(update).await {
 							Ok(()) => {
 								log_debug!(
@@ -225,13 +242,18 @@ impl EsploraChainSource {
 			}}
 		}
 
+		let concurrency = self.onchain_wallet_sync_concurrency;
+		let source = match self.sync_config.onchain_wallet_tx_source {
+			EsploraTxSource::Json => TxSource::Json,
+			EsploraTxSource::Raw => TxSource::Raw,
+		};
 		let res = if incremental_sync {
 			let sync_request = onchain_wallet.get_incremental_sync_request();
 			let wallet_sync_timeout_fut = tokio::time::timeout(
 				Duration::from_secs(
 					self.sync_config.timeouts_config.onchain_wallet_sync_timeout_secs,
 				),
-				self.esplora_client.sync(sync_request, BDK_CLIENT_CONCURRENCY),
+				self.esplora_client.sync_with_source(sync_request, concurrency, source),
 			);
 			get_and_apply_wallet_update!(wallet_sync_timeout_fut)
 		} else {
@@ -241,10 +263,11 @@ impl EsploraChainSource {
 				Duration::from_secs(
 					self.sync_config.timeouts_config.onchain_wallet_sync_timeout_secs,
 				),
-				self.esplora_client.full_scan(
+				self.esplora_client.full_scan_with_source(
 					full_scan_request,
 					full_scan_stop_gap,
-					BDK_CLIENT_CONCURRENCY,
+					concurrency,
+					source,
 				),
 			);
 			get_and_apply_wallet_update!(wallet_sync_timeout_fut)
@@ -550,5 +573,146 @@ impl Filter for EsploraChainSource {
 	}
 	fn register_output(&self, output: WatchedOutput) {
 		self.tx_sync.register_output(output);
+	}
+}
+
+fn limit(bytes: Option<u32>) -> Option<usize> {
+	bytes.map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX))
+}
+
+/// The builder of the client BDK syncs the on-chain wallet through.
+fn bdk_client_builder(
+	server_url: &str, headers: &HashMap<String, String>, sync_config: &EsploraSyncConfig,
+) -> esplora_client::Builder {
+	let EsploraResponseLimits {
+		max_redirects,
+		max_raw_response_size,
+		max_response_size,
+		max_error_message_len,
+		max_history_prevout_bytes,
+		max_history_page_prevout_bytes,
+	} = sync_config.response_limits;
+	let mut builder = esplora_client::Builder::new(server_url)
+		.timeout(sync_config.timeouts_config.per_request_timeout_secs as u64);
+	for (header_name, header_value) in headers {
+		builder = builder.header(header_name, header_value);
+	}
+	builder.max_redirects = limit(max_redirects);
+	builder.max_raw_response_size = limit(max_raw_response_size);
+	builder.max_response_size = limit(max_response_size);
+	builder.max_error_message_len = limit(max_error_message_len);
+	builder.max_history_prevout_bytes = limit(max_history_prevout_bytes);
+	builder.max_history_page_prevout_bytes = limit(max_history_page_prevout_bytes);
+	builder
+}
+
+/// The builder of the client LDK syncs the Lightning wallet through, which reads no history page.
+fn ldk_client_builder(
+	server_url: &str, headers: &HashMap<String, String>, sync_config: &EsploraSyncConfig,
+) -> ldk_esplora_client::Builder {
+	let EsploraResponseLimits {
+		max_redirects,
+		max_raw_response_size,
+		max_response_size,
+		max_error_message_len,
+		max_history_prevout_bytes: _,
+		max_history_page_prevout_bytes: _,
+	} = sync_config.response_limits;
+	let mut builder = ldk_esplora_client::Builder::new(server_url)
+		.timeout(Duration::from_secs(sync_config.timeouts_config.per_request_timeout_secs as u64));
+	for (header_name, header_value) in headers {
+		builder = builder.header(header_name, header_value);
+	}
+	builder.max_redirects = limit(max_redirects);
+	builder.max_raw_response_size = limit(max_raw_response_size);
+	builder.max_response_size = limit(max_response_size);
+	builder.max_error_message_len = limit(max_error_message_len);
+	builder
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn limited() -> EsploraSyncConfig {
+		EsploraSyncConfig {
+			response_limits: EsploraResponseLimits {
+				max_redirects: Some(0),
+				max_raw_response_size: Some(4_000_001),
+				max_response_size: Some(8_000_002),
+				max_error_message_len: Some(512),
+				max_history_prevout_bytes: Some(1_000_003),
+				max_history_page_prevout_bytes: Some(16_000_004),
+			},
+			..EsploraSyncConfig::default()
+		}
+	}
+
+	#[test]
+	fn default_limits_leave_both_clients_unbounded() {
+		let config = EsploraSyncConfig::default();
+		let headers = HashMap::new();
+		let bdk = bdk_client_builder("http://esplora", &headers, &config);
+		let ldk = ldk_client_builder("http://esplora", &headers, &config);
+		assert_eq!(
+			(
+				bdk.max_redirects,
+				bdk.max_raw_response_size,
+				bdk.max_response_size,
+				bdk.max_error_message_len,
+				bdk.max_history_prevout_bytes,
+				bdk.max_history_page_prevout_bytes,
+			),
+			(None, None, None, None, None, None)
+		);
+		assert_eq!(
+			(
+				ldk.max_redirects,
+				ldk.max_raw_response_size,
+				ldk.max_response_size,
+				ldk.max_error_message_len,
+			),
+			(None, None, None, None)
+		);
+	}
+
+	#[test]
+	fn limits_reach_both_clients() {
+		let config = limited();
+		let headers = HashMap::from([("Authorization".to_string(), "Bearer t".to_string())]);
+		let bdk = bdk_client_builder("http://esplora", &headers, &config);
+		let ldk = ldk_client_builder("http://esplora", &headers, &config);
+		assert_eq!(
+			(
+				bdk.max_redirects,
+				bdk.max_raw_response_size,
+				bdk.max_response_size,
+				bdk.max_error_message_len,
+				bdk.max_history_prevout_bytes,
+				bdk.max_history_page_prevout_bytes,
+			),
+			(
+				Some(0),
+				Some(4_000_001),
+				Some(8_000_002),
+				Some(512),
+				Some(1_000_003),
+				Some(16_000_004)
+			)
+		);
+		assert_eq!(
+			(
+				ldk.max_redirects,
+				ldk.max_raw_response_size,
+				ldk.max_response_size,
+				ldk.max_error_message_len,
+			),
+			(Some(0), Some(4_000_001), Some(8_000_002), Some(512))
+		);
+		assert_eq!(bdk.headers, headers);
+		assert_eq!(ldk.headers, headers);
+		let timeout_secs = config.timeouts_config.per_request_timeout_secs as u64;
+		assert_eq!(bdk.timeout, Some(timeout_secs));
+		assert_eq!(ldk.timeout, Some(Duration::from_secs(timeout_secs)));
 	}
 }
