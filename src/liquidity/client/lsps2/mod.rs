@@ -120,6 +120,32 @@ fn should_retry_lease_negotiation(error: &LeaseNegotiationError, attempt: usize)
 	error.is_retryable() && attempt < LEASE_NEGOTIATION_MAX_ATTEMPTS
 }
 
+/// The offers the LSPs answered a fee query with.
+struct GatheredOffers {
+	offers: Vec<(LspConfig, LSPS2FeeResponse)>,
+	/// Whether every LSP answered the fee query.
+	all_lsps_answered: bool,
+}
+
+impl GatheredOffers {
+	/// Whether every LSP answered, at least one offer came back, and no offer, expired or not,
+	/// covers `amount_msat`. A retry would then be refused the same way unless an LSP changed its
+	/// payment size limits in between.
+	fn amount_outside_every_offer(&self, amount_msat: u64) -> bool {
+		let mut params = self
+			.offers
+			.iter()
+			.flat_map(|(_, response)| response.opening_fee_params_menu.iter())
+			.peekable();
+		self.all_lsps_answered
+			&& params.peek().is_some()
+			&& params.all(|params| {
+				amount_msat < params.min_payment_size_msat
+					|| amount_msat > params.max_payment_size_msat
+			})
+	}
+}
+
 fn record_negotiation_failure(
 	previous: &mut Option<LeaseNegotiationError>, error: LeaseNegotiationError,
 ) {
@@ -507,8 +533,17 @@ where
 		self: &Arc<Self>, amount_msat: u64, min_remaining_secs: u64,
 		connection_manager: &Arc<ConnectionManager<L>>,
 	) -> Result<(PaymentLease, u64, LspConfig), LeaseNegotiationError> {
-		let all_offers = self.gather_lsps2_offers(connection_manager).await?;
-		let mut candidates = all_offers
+		let gathered = self.gather_lsps2_offers(connection_manager).await?;
+		if gathered.amount_outside_every_offer(amount_msat) {
+			log_error!(
+				self.logger,
+				"Failed to request inbound JIT channel as the payment of {}msat is outside every LSP offer's payment size limits",
+				amount_msat
+			);
+			return Err(Error::LiquidityAmountOutsideLimits.into());
+		}
+		let mut candidates = gathered
+			.offers
 			.into_iter()
 			.flat_map(|(lsp, resp)| {
 				resp.opening_fee_params_menu
@@ -651,9 +686,20 @@ where
 		self: &Arc<Self>, amount_msat: Option<u64>, min_remaining_secs: u64,
 		connection_manager: &Arc<ConnectionManager<L>>,
 	) -> Result<(PaymentLease, u64, LspConfig), LeaseNegotiationError> {
-		let all_offers = self.gather_lsps2_offers(connection_manager).await?;
+		let gathered = self.gather_lsps2_offers(connection_manager).await?;
+		if let Some(amount_msat) =
+			amount_msat.filter(|amount_msat| gathered.amount_outside_every_offer(*amount_msat))
+		{
+			log_error!(
+				self.logger,
+				"Failed to request inbound JIT channel as the payment of {}msat is outside every LSP offer's payment size limits",
+				amount_msat
+			);
+			return Err(Error::LiquidityAmountOutsideLimits.into());
+		}
 		let mut rejected_for_fee = false;
-		let mut candidates = all_offers
+		let mut candidates = gathered
+			.offers
 			.into_iter()
 			.flat_map(|(lsp, resp)| {
 				resp.opening_fee_params_menu.into_iter().map(move |params| (lsp.clone(), params))
@@ -818,7 +864,7 @@ where
 
 	async fn gather_lsps2_offers(
 		self: &Arc<Self>, connection_manager: &Arc<ConnectionManager<L>>,
-	) -> Result<Vec<(LspConfig, LSPS2FeeResponse)>, LeaseNegotiationError> {
+	) -> Result<GatheredOffers, LeaseNegotiationError> {
 		let lsps2_nodes = self.get_lsps2_nodes().await?;
 
 		// Connect to all candidate LSPs in parallel.
@@ -867,7 +913,7 @@ where
 				return Err(error);
 			}
 		}
-		Ok(all_offers)
+		Ok(GatheredOffers { offers: all_offers, all_lsps_answered: failure.is_none() })
 	}
 }
 
@@ -1874,6 +1920,57 @@ mod tests {
 		assert!(!should_retry_lease_negotiation(&Error::LiquidityRequestFailed.into(), 3));
 		assert!(!should_retry_lease_negotiation(&Error::LiquidityFeeTooHigh.into(), 1));
 		assert!(!should_retry_lease_negotiation(&Error::LiquiditySourceUnavailable.into(), 1));
+		assert!(!should_retry_lease_negotiation(&Error::LiquidityAmountOutsideLimits.into(), 1));
+	}
+
+	fn gathered_offers(sizes: &[(u64, u64, Duration)], all_lsps_answered: bool) -> GatheredOffers {
+		let lsp = LspConfig {
+			node_id: "0276607124ebe6a6c9338517b6f485825b27c2dcc0b9fc2aa6a4c0df91194e5993"
+				.parse()
+				.unwrap(),
+			address: lightning::ln::msgs::SocketAddress::OnionV2([0; 12]),
+			token: None,
+			trust_peer_0conf: false,
+		};
+		let opening_fee_params_menu = sizes
+			.iter()
+			.map(|&(min_payment_size_msat, max_payment_size_msat, valid_for)| {
+				LSPS2OpeningFeeParams {
+					min_fee_msat: 0,
+					proportional: 10_000,
+					valid_until: datetime_from_now(valid_for),
+					min_lifetime: 1,
+					max_client_to_self_delay: 2016,
+					min_payment_size_msat,
+					max_payment_size_msat,
+					promise: String::new(),
+				}
+			})
+			.collect();
+		GatheredOffers {
+			offers: vec![(lsp, LSPS2FeeResponse { opening_fee_params_menu })],
+			all_lsps_answered,
+		}
+	}
+
+	#[test]
+	fn an_amount_outside_every_offer_is_known_only_when_every_lsp_answered() {
+		let day = Duration::from_secs(24 * 60 * 60);
+		let offers = gathered_offers(&[(1_000, 2_000, day), (5_000, 6_000, day)], true);
+		assert!(offers.amount_outside_every_offer(999));
+		assert!(offers.amount_outside_every_offer(3_000));
+		assert!(offers.amount_outside_every_offer(6_001));
+		assert!(!offers.amount_outside_every_offer(1_000));
+		assert!(!offers.amount_outside_every_offer(2_000));
+		assert!(!offers.amount_outside_every_offer(5_500));
+
+		// An LSP that did not answer may offer the amount on a retry.
+		assert!(!gathered_offers(&[(1_000, 2_000, day)], false).amount_outside_every_offer(999));
+		// No offer at all says nothing of the limits.
+		assert!(!gathered_offers(&[], true).amount_outside_every_offer(999));
+		// An expired offer's fresh parameters may cover the amount.
+		let expired_covers = [(1_000, 2_000, Duration::ZERO), (5_000, 6_000, day)];
+		assert!(!gathered_offers(&expired_covers, true).amount_outside_every_offer(1_500));
 	}
 
 	#[tokio::test]

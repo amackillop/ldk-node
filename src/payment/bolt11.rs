@@ -619,6 +619,8 @@ impl Bolt11Payment {
 	///
 	/// We choose the cheapest offer and return [`Error::LiquidityFeeTooHigh`] if its opening fee
 	/// exceeds `amount_msat` or the configured [`Config::lsps2_max_total_lsp_fee_limit_msat`].
+	/// We return [`Error::LiquidityAmountOutsideLimits`] if every LSP answered and no offer's payment
+	/// size limits cover `amount_msat`.
 	///
 	/// [LSPS2]: https://github.com/BitcoinAndLightningLayerSpecs/lsp/blob/main/LSPS2/README.md
 	pub fn receive_via_jit_channel(
@@ -645,6 +647,8 @@ impl Bolt11Payment {
 	///
 	/// We choose the cheapest offer and return [`Error::LiquidityFeeTooHigh`] if its opening fee
 	/// exceeds `amount_msat` or the configured [`Config::lsps2_max_total_lsp_fee_limit_msat`].
+	/// We return [`Error::LiquidityAmountOutsideLimits`] if every LSP answered and no offer's payment
+	/// size limits cover `amount_msat`.
 	///
 	/// The inbound payment will only be accepted if
 	/// [`Config::manually_handle_unknown_bolt11_payments`] is enabled. We will then emit a

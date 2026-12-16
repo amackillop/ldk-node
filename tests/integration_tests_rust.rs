@@ -7771,10 +7771,12 @@ async fn do_lsps2_client_service_integration(client_trusts_lsp: bool) {
 	let fee_test_description =
 		Bolt11InvoiceDescription::Direct(Description::new(String::from("fee limit")).unwrap())
 			.into();
-	// Distinguish client fee rejection from the LSP's LiquidityRequestFailed.
+	// Distinguish client fee rejection from the LSP's LiquidityRequestFailed, and an amount above
+	// the LSP's payment size limits from both.
 	for (amount, expected) in [
 		(999, Err(NodeError::LiquidityFeeTooHigh)),
 		(1_000, Err(NodeError::LiquidityRequestFailed)),
+		(1_000_000_001, Err(NodeError::LiquidityAmountOutsideLimits)),
 		(1_001, Ok(())),
 	] {
 		assert_eq!(

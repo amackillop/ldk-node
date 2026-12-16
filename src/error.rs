@@ -152,6 +152,8 @@ pub enum Error {
 	ChainSourceNotSupported,
 	/// The provided payer proof is invalid.
 	InvalidPayerProof,
+	/// The given operation failed as the amount is outside every LSP offer's payment size limits.
+	LiquidityAmountOutsideLimits,
 }
 
 impl fmt::Display for Error {
@@ -251,6 +253,9 @@ impl fmt::Display for Error {
 				write!(f, "The configured chain source is not supported.")
 			},
 			Self::InvalidPayerProof => write!(f, "The provided payer proof is invalid."),
+			Self::LiquidityAmountOutsideLimits => {
+				write!(f, "The given operation failed as the amount is outside every LSP offer's payment size limits.")
+			},
 		}
 	}
 }
