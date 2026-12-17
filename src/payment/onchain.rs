@@ -86,12 +86,13 @@ impl OnchainPayment {
 
 	pub(crate) async fn send_to_address_inner(
 		&self, address: &bitcoin::Address, amount_sats: u64, fee_rate: Option<bitcoin::FeeRate>,
+		min_confirmations: Option<u32>,
 	) -> Result<Txid, Error> {
 		let cur_anchor_reserve_sats =
 			crate::total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
 		let send_amount =
 			OnchainSendAmount::ExactRetainingReserve { amount_sats, cur_anchor_reserve_sats };
-		self.wallet.send_to_address(address, send_amount, fee_rate).await
+		self.wallet.send_to_address(address, send_amount, fee_rate, min_confirmations).await
 	}
 }
 
@@ -129,16 +130,26 @@ impl OnchainPayment {
 	/// If `fee_rate` is set it will be used on the resulting transaction. Otherwise we'll retrieve
 	/// a reasonable estimate from the configured chain source.
 	///
+	/// If `min_confirmations` is set and greater than `0`, only outputs with at least that many
+	/// confirmations are eligible to be spent (pass `Some(1)` to exclude unconfirmed outputs).
+	/// `None` or `Some(0)` imposes no confirmation minimum.
+	///
 	/// [`BalanceDetails::total_anchor_channels_reserve_sats`]: crate::BalanceDetails::total_anchor_channels_reserve_sats
 	pub fn send_to_address(
 		&self, address: &bitcoin::Address, amount_sats: u64, fee_rate: Option<FfiFeeRate>,
+		min_confirmations: Option<u32>,
 	) -> Result<Txid, Error> {
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
 
 		let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
-		self.runtime.block_on(self.send_to_address_inner(address, amount_sats, fee_rate_opt))
+		self.runtime.block_on(self.send_to_address_inner(
+			address,
+			amount_sats,
+			fee_rate_opt,
+			min_confirmations,
+		))
 	}
 
 	/// Send an on-chain payment to the given address, draining the available funds.
@@ -155,9 +166,14 @@ impl OnchainPayment {
 	/// If `fee_rate` is set it will be used on the resulting transaction. Otherwise a reasonable
 	/// we'll retrieve an estimate from the configured chain source.
 	///
+	/// If `min_confirmations` is set and greater than `0`, only outputs with at least that many
+	/// confirmations are drained (pass `Some(1)` to exclude unconfirmed outputs). `None` or
+	/// `Some(0)` imposes no confirmation minimum.
+	///
 	/// [`BalanceDetails::spendable_onchain_balance_sats`]: crate::balance::BalanceDetails::spendable_onchain_balance_sats
 	pub fn send_all_to_address(
 		&self, address: &bitcoin::Address, retain_reserves: bool, fee_rate: Option<FfiFeeRate>,
+		min_confirmations: Option<u32>,
 	) -> Result<Txid, Error> {
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
@@ -172,7 +188,12 @@ impl OnchainPayment {
 		};
 
 		let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
-		self.runtime.block_on(self.wallet.send_to_address(address, send_amount, fee_rate_opt))
+		self.runtime.block_on(self.wallet.send_to_address(
+			address,
+			send_amount,
+			fee_rate_opt,
+			min_confirmations,
+		))
 	}
 
 	/// Returns the value, in satoshis, [`OnchainPayment::send_all_to_address`] would send to
@@ -188,6 +209,7 @@ impl OnchainPayment {
 	/// [`NodeError::InsufficientFunds`]: crate::NodeError::InsufficientFunds
 	pub fn max_send_amount(
 		&self, address: &bitcoin::Address, retain_reserves: bool, fee_rate: Option<FfiFeeRate>,
+		min_confirmations: Option<u32>,
 	) -> Result<u64, Error> {
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
@@ -199,7 +221,13 @@ impl OnchainPayment {
 			0
 		};
 		let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
-		self.wallet.max_send_amount(address, retain_reserves, cur_anchor_reserve_sats, fee_rate_opt)
+		self.wallet.max_send_amount(
+			address,
+			retain_reserves,
+			cur_anchor_reserve_sats,
+			fee_rate_opt,
+			min_confirmations,
+		)
 	}
 
 	/// Attempt to bump the fee of an unconfirmed transaction using Replace-by-Fee (RBF).

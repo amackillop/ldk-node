@@ -405,7 +405,7 @@ impl UnifiedPayment {
 
 					let txid = self
 						.onchain_payment
-						.send_to_address_inner(&address, amt_sats, None)
+						.send_to_address_inner(&address, amt_sats, None, None)
 						.await?;
 					return Ok(UnifiedPaymentResult::Onchain { txid });
 				},

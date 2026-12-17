@@ -2349,6 +2349,7 @@ impl Wallet {
 	fn build_drain_psbt(
 		&self, locked_wallet: &mut PersistedWallet<KVStoreWalletPersister>,
 		drain_script: ScriptBuf, cur_anchor_reserve_sats: u64, fee_rate: FeeRate,
+		min_confirmations: Option<u32>,
 	) -> Result<Psbt, Error> {
 		let anchor_address = if cur_anchor_reserve_sats > DUST_LIMIT_SATS {
 			Some(locked_wallet.peek_address(KeychainKind::Internal, 0))
@@ -2358,6 +2359,9 @@ impl Wallet {
 
 		let mut tx_builder = locked_wallet.build_tx();
 		tx_builder.drain_wallet().drain_to(drain_script).fee_rate(fee_rate);
+		if let Some(min_confirms) = min_confirmations.filter(|&n| n > 0) {
+			tx_builder.exclude_below_confirmations(min_confirms);
+		}
 
 		if let Some(address_info) = anchor_address {
 			tx_builder.add_recipient(
@@ -2384,6 +2388,7 @@ impl Wallet {
 	fn get_max_drain_amount(
 		&self, locked_wallet: &mut PersistedWallet<KVStoreWalletPersister>,
 		drain_script: ScriptBuf, cur_anchor_reserve_sats: u64, fee_rate: FeeRate,
+		min_confirmations: Option<u32>,
 	) -> Result<(u64, Psbt), Error> {
 		let spendable_amount_sats = self
 			.get_balances_inner(&locked_wallet, cur_anchor_reserve_sats)
@@ -2403,6 +2408,7 @@ impl Wallet {
 			drain_script.clone(),
 			cur_anchor_reserve_sats,
 			fee_rate,
+			min_confirmations,
 		)?;
 
 		let drain_output_value = tmp_psbt
@@ -2446,6 +2452,7 @@ impl Wallet {
 			dummy_p2wsh_script,
 			cur_anchor_reserve_sats,
 			fee_rate,
+			None,
 		)?;
 
 		Ok(max_amount)
@@ -2453,7 +2460,7 @@ impl Wallet {
 
 	pub(crate) fn max_send_amount(
 		&self, address: &bitcoin::Address, retain_reserves: bool, cur_anchor_reserve_sats: u64,
-		fee_rate: Option<FeeRate>,
+		fee_rate: Option<FeeRate>, min_confirmations: Option<u32>,
 	) -> Result<u64, Error> {
 		self.parse_and_validate_address(address)?;
 
@@ -2470,10 +2477,16 @@ impl Wallet {
 				drain_script,
 				cur_anchor_reserve_sats,
 				fee_rate,
+				min_confirmations,
 			)?
 		} else {
-			let tmp_psbt =
-				self.build_drain_psbt(&mut locked_wallet, drain_script.clone(), 0, fee_rate)?;
+			let tmp_psbt = self.build_drain_psbt(
+				&mut locked_wallet,
+				drain_script.clone(),
+				0,
+				fee_rate,
+				min_confirmations,
+			)?;
 			let drain_output_value = tmp_psbt
 				.unsigned_tx
 				.output
@@ -2654,7 +2667,7 @@ impl Wallet {
 
 	pub(crate) async fn send_to_address(
 		&self, address: &bitcoin::Address, send_amount: OnchainSendAmount,
-		fee_rate: Option<FeeRate>,
+		fee_rate: Option<FeeRate>, min_confirmations: Option<u32>,
 	) -> Result<Txid, Error> {
 		self.parse_and_validate_address(&address)?;
 
@@ -2668,7 +2681,7 @@ impl Wallet {
 			let mut locked_wallet = self.inner.lock().expect("lock");
 
 			// Prepare the tx_builder. We properly check the reserve requirements (again) further down.
-			let tx_builder = match send_amount {
+			let mut tx_builder = match send_amount {
 				OnchainSendAmount::ExactRetainingReserve { amount_sats, .. } => {
 					let mut tx_builder = locked_wallet.build_tx();
 					let amount = Amount::from_sat(amount_sats);
@@ -2683,6 +2696,7 @@ impl Wallet {
 						address.script_pubkey(),
 						cur_anchor_reserve_sats,
 						fee_rate,
+						min_confirmations,
 					)?;
 
 					let estimated_tx_fee =
@@ -2708,6 +2722,9 @@ impl Wallet {
 					tx_builder
 				},
 			};
+			if let Some(min_confirms) = min_confirmations.filter(|&n| n > 0) {
+				tx_builder.exclude_below_confirmations(min_confirms);
+			}
 
 			let mut psbt = match tx_builder.finish() {
 				Ok(psbt) => {
@@ -13445,7 +13462,7 @@ mod tests {
 			cur_anchor_reserve_sats: 0,
 		};
 		let fee_rate = Some(FeeRate::from_sat_per_kwu(500));
-		let txid = wallet.send_to_address(&address, amount, fee_rate).await.unwrap();
+		let txid = wallet.send_to_address(&address, amount, fee_rate, None).await.unwrap();
 
 		let snapshots = snapshot_store.snapshots.lock().unwrap().clone();
 		assert!(snapshots.len() > baseline);
@@ -14165,35 +14182,36 @@ mod tests {
 		let high_rate = FeeRate::from_sat_per_vb(20).unwrap();
 
 		assert_eq!(
-			wallet.max_send_amount(&dest, true, 0, Some(low_rate)),
+			wallet.max_send_amount(&dest, true, 0, Some(low_rate), None),
 			Err(Error::InsufficientFunds)
 		);
 		assert_eq!(
-			wallet.max_send_amount(&mainnet_dest, true, 0, Some(low_rate)),
+			wallet.max_send_amount(&mainnet_dest, true, 0, Some(low_rate), None),
 			Err(Error::InvalidAddress)
 		);
 
 		insert_confirmed_tx(&wallet, wallet_paying_tx(&wallet, 1), 1);
 		let _ = wallet.inner.lock().unwrap().take_staged();
 
-		let max_low = wallet.max_send_amount(&dest, true, 0, Some(low_rate)).unwrap();
-		let max_high = wallet.max_send_amount(&dest, true, 0, Some(high_rate)).unwrap();
+		let max_low = wallet.max_send_amount(&dest, true, 0, Some(low_rate), None).unwrap();
+		let max_high = wallet.max_send_amount(&dest, true, 0, Some(high_rate), None).unwrap();
 		assert!(max_low < 90_000);
 		assert!(max_high < max_low);
 
-		let max_with_reserve = wallet.max_send_amount(&dest, true, 25_000, Some(low_rate)).unwrap();
+		let max_with_reserve =
+			wallet.max_send_amount(&dest, true, 25_000, Some(low_rate), None).unwrap();
 		let max_ignoring_reserve =
-			wallet.max_send_amount(&dest, false, 25_000, Some(low_rate)).unwrap();
+			wallet.max_send_amount(&dest, false, 25_000, Some(low_rate), None).unwrap();
 		assert!(max_with_reserve < 90_000 - 25_000);
 		assert_eq!(max_ignoring_reserve, max_low);
 		assert_eq!(
-			wallet.max_send_amount(&dest, true, DUST_LIMIT_SATS, Some(low_rate)),
+			wallet.max_send_amount(&dest, true, DUST_LIMIT_SATS, Some(low_rate), None),
 			Err(Error::InsufficientFunds)
 		);
 
 		let huge_rate = FeeRate::from_sat_per_vb(10_000).unwrap();
 		assert_eq!(
-			wallet.max_send_amount(&dest, true, 0, Some(huge_rate)),
+			wallet.max_send_amount(&dest, true, 0, Some(huge_rate), None),
 			Err(Error::InsufficientFunds)
 		);
 		assert!(wallet.inner.lock().unwrap().staged().is_none());
@@ -14201,11 +14219,157 @@ mod tests {
 		insert_unconfirmed_tx(&wallet, wallet_paying_tx(&wallet, 2));
 		let _ = wallet.inner.lock().unwrap().take_staged();
 		assert_eq!(
-			wallet.max_send_amount(&dest, true, 0, Some(low_rate)),
+			wallet.max_send_amount(&dest, true, 0, Some(low_rate), None),
 			Err(Error::InsufficientFunds)
 		);
-		let max_with_unconfirmed = wallet.max_send_amount(&dest, false, 0, Some(low_rate)).unwrap();
+		let max_with_unconfirmed =
+			wallet.max_send_amount(&dest, false, 0, Some(low_rate), None).unwrap();
 		assert!(max_with_unconfirmed > max_low);
 		assert!(wallet.inner.lock().unwrap().staged().is_none());
+	}
+
+	#[tokio::test]
+	async fn send_and_max_send_with_min_confirmations_exclude_unconfirmed_coins() {
+		let dest_script = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([3; 20]));
+		let dest = Address::from_script(&dest_script, bitcoin::Network::Regtest).unwrap();
+		let low_rate = FeeRate::from_sat_per_vb(2).unwrap();
+
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		let unconf_coin = wallet_paying_tx(&wallet, 1);
+		let unconf_outpoint = OutPoint::new(unconf_coin.compute_txid(), 0);
+		insert_unconfirmed_tx(&wallet, unconf_coin);
+		let _ = wallet.inner.lock().unwrap().take_staged();
+
+		assert_eq!(
+			wallet.max_send_amount(&dest, true, 0, Some(low_rate), Some(1)),
+			Err(Error::InsufficientFunds)
+		);
+		assert_eq!(
+			wallet.max_send_amount(&dest, false, 0, Some(low_rate), Some(1)),
+			Err(Error::InsufficientFunds)
+		);
+		assert_eq!(
+			wallet
+				.send_to_address(
+					&dest,
+					OnchainSendAmount::ExactRetainingReserve {
+						amount_sats: 10_000,
+						cur_anchor_reserve_sats: 0,
+					},
+					Some(low_rate),
+					Some(1),
+				)
+				.await,
+			Err(Error::InsufficientFunds)
+		);
+		assert_eq!(
+			wallet
+				.send_to_address(
+					&dest,
+					OnchainSendAmount::AllRetainingReserve { cur_anchor_reserve_sats: 0 },
+					Some(low_rate),
+					Some(1),
+				)
+				.await,
+			Err(Error::InsufficientFunds)
+		);
+		assert_eq!(
+			wallet
+				.send_to_address(
+					&dest,
+					OnchainSendAmount::AllDrainingReserve,
+					Some(low_rate),
+					Some(1),
+				)
+				.await,
+			Err(Error::InsufficientFunds)
+		);
+
+		let conf_coin = wallet_paying_tx(&wallet, 2);
+		let conf_outpoint = OutPoint::new(conf_coin.compute_txid(), 0);
+		insert_confirmed_tx(&wallet, conf_coin, 1);
+		let _ = wallet.inner.lock().unwrap().take_staged();
+
+		let max_confirmed =
+			wallet.max_send_amount(&dest, true, 0, Some(low_rate), Some(1)).unwrap();
+		assert!(max_confirmed < 90_000);
+		assert_eq!(
+			wallet.max_send_amount(&dest, false, 0, Some(low_rate), Some(1)).unwrap(),
+			max_confirmed
+		);
+		assert_eq!(
+			wallet.max_send_amount(&dest, false, 0, Some(low_rate), Some(0)).unwrap(),
+			wallet.max_send_amount(&dest, false, 0, Some(low_rate), None).unwrap()
+		);
+		let max_with_reserve =
+			wallet.max_send_amount(&dest, true, 25_000, Some(low_rate), Some(1)).unwrap();
+		assert!(max_with_reserve < 90_000 - 25_000);
+		assert_eq!(
+			wallet.max_send_amount(&dest, true, 0, Some(low_rate), Some(2)),
+			Err(Error::InsufficientFunds)
+		);
+		assert_eq!(
+			wallet
+				.send_to_address(
+					&dest,
+					OnchainSendAmount::ExactRetainingReserve {
+						amount_sats: max_confirmed + 1,
+						cur_anchor_reserve_sats: 0,
+					},
+					Some(low_rate),
+					Some(1),
+				)
+				.await,
+			Err(Error::InsufficientFunds)
+		);
+
+		let drain_txid = wallet
+			.send_to_address(
+				&dest,
+				OnchainSendAmount::AllRetainingReserve { cur_anchor_reserve_sats: 0 },
+				Some(low_rate),
+				Some(1),
+			)
+			.await
+			.unwrap();
+		let drain_tx = wallet.inner.lock().unwrap().tx_graph().get_tx(drain_txid).unwrap();
+		assert_eq!(
+			drain_tx.input.iter().map(|i| i.previous_output).collect::<Vec<_>>(),
+			vec![conf_outpoint]
+		);
+		assert_eq!(drain_tx.output.len(), 1);
+		assert_eq!(drain_tx.output[0].value.to_sat(), max_confirmed);
+		assert_eq!(
+			wallet.list_unspent().iter().map(|u| u.outpoint).collect::<Vec<_>>(),
+			vec![unconf_outpoint]
+		);
+
+		for send_amount in [
+			OnchainSendAmount::AllRetainingReserve { cur_anchor_reserve_sats: 25_000 },
+			OnchainSendAmount::AllDrainingReserve,
+			OnchainSendAmount::ExactRetainingReserve {
+				amount_sats: 50_000,
+				cur_anchor_reserve_sats: 0,
+			},
+		] {
+			let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+			let wallet = new_test_wallet(store, false).await;
+			let unconf = wallet_paying_tx(&wallet, 1);
+			let unconf_op = OutPoint::new(unconf.compute_txid(), 0);
+			insert_unconfirmed_tx(&wallet, unconf);
+			let conf = wallet_paying_tx(&wallet, 2);
+			let conf_op = OutPoint::new(conf.compute_txid(), 0);
+			insert_confirmed_tx(&wallet, conf, 1);
+
+			let txid =
+				wallet.send_to_address(&dest, send_amount, Some(low_rate), Some(1)).await.unwrap();
+			let tx = wallet.inner.lock().unwrap().tx_graph().get_tx(txid).unwrap();
+			assert_eq!(
+				tx.input.iter().map(|i| i.previous_output).collect::<Vec<_>>(),
+				vec![conf_op]
+			);
+			assert!(wallet.list_unspent().iter().any(|u| u.outpoint == unconf_op));
+		}
 	}
 }

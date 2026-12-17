@@ -1726,9 +1726,10 @@ async fn back_to_back_onchain_sends_before_sync() {
 
 	let first_address = bitcoind.client.new_address().unwrap();
 	let second_address = bitcoind.client.new_address().unwrap();
-	let first_txid = node.onchain_payment().send_to_address(&first_address, 100_000, None).unwrap();
+	let first_txid =
+		node.onchain_payment().send_to_address(&first_address, 100_000, None, None).unwrap();
 	let second_txid =
-		node.onchain_payment().send_to_address(&second_address, 100_000, None).unwrap();
+		node.onchain_payment().send_to_address(&second_address, 100_000, None, None).unwrap();
 
 	wait_for_tx(&electrsd.client, first_txid).await;
 	wait_for_tx(&electrsd.client, second_txid).await;
@@ -2643,7 +2644,7 @@ async fn raw_esplora_sync_under_limits_sees_receives_sends_and_a_channel() {
 	assert_eq!(received.len(), 1);
 	assert!(received[0].fee_paid_msat > Some(0));
 
-	let txid = node_a.onchain_payment().send_to_address(&addr_b, 100_000, None).unwrap();
+	let txid = node_a.onchain_payment().send_to_address(&addr_b, 100_000, None, None).unwrap();
 	wait_for_tx(&electrsd.client, txid).await;
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
 	node_a.sync_wallets().unwrap();
@@ -2809,22 +2810,22 @@ async fn onchain_send_receive() {
 
 	assert_eq!(
 		Err(NodeError::InsufficientFunds),
-		node_a.onchain_payment().send_to_address(&addr_b, expected_node_a_balance + 1, None)
+		node_a.onchain_payment().send_to_address(&addr_b, expected_node_a_balance + 1, None, None)
 	);
 
 	assert_eq!(
 		Err(NodeError::InvalidAddress),
-		node_a.onchain_payment().send_to_address(&addr_c, expected_node_a_balance + 1, None)
+		node_a.onchain_payment().send_to_address(&addr_c, expected_node_a_balance + 1, None, None)
 	);
 
 	assert_eq!(
 		Err(NodeError::InvalidAddress),
-		node_a.onchain_payment().send_all_to_address(&addr_c, true, None)
+		node_a.onchain_payment().send_all_to_address(&addr_c, true, None, None)
 	);
 
 	let amount_to_send_sats = 54321;
 	let txid =
-		node_b.onchain_payment().send_to_address(&addr_a, amount_to_send_sats, None).unwrap();
+		node_b.onchain_payment().send_to_address(&addr_a, amount_to_send_sats, None, None).unwrap();
 	wait_for_tx(&electrsd.client, txid).await;
 	node_a.sync_wallets().unwrap();
 	node_b.sync_wallets().unwrap();
@@ -2893,7 +2894,7 @@ async fn onchain_send_receive() {
 	}
 
 	let addr_b = node_b.onchain_payment().new_address().unwrap();
-	let txid = node_a.onchain_payment().send_all_to_address(&addr_b, true, None).unwrap();
+	let txid = node_a.onchain_payment().send_all_to_address(&addr_b, true, None, None).unwrap();
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
 	wait_for_tx(&electrsd.client, txid).await;
 
@@ -2916,7 +2917,7 @@ async fn onchain_send_receive() {
 	assert_eq!(node_b_payments.len(), 4);
 
 	let addr_b = node_b.onchain_payment().new_address().unwrap();
-	let txid = node_a.onchain_payment().send_all_to_address(&addr_b, false, None).unwrap();
+	let txid = node_a.onchain_payment().send_all_to_address(&addr_b, false, None, None).unwrap();
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
 	wait_for_tx(&electrsd.client, txid).await;
 
@@ -2962,7 +2963,7 @@ async fn reorged_onchain_payment_returns_to_unconfirmed() {
 
 	let amount_to_send_sats = 100_000;
 	let txid =
-		node_b.onchain_payment().send_to_address(&addr_a, amount_to_send_sats, None).unwrap();
+		node_b.onchain_payment().send_to_address(&addr_a, amount_to_send_sats, None, None).unwrap();
 	wait_for_tx(&electrsd.client, txid).await;
 
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
@@ -3035,7 +3036,7 @@ async fn onchain_send_all_retains_reserve() {
 	assert_eq!(node_b.list_balances().spendable_onchain_balance_sats, premine_amount_sat);
 
 	// Send all over, with 0 reserve as we don't have any channels open.
-	let txid = node_a.onchain_payment().send_all_to_address(&addr_b, true, None).unwrap();
+	let txid = node_a.onchain_payment().send_all_to_address(&addr_b, true, None, None).unwrap();
 
 	wait_for_tx(&electrsd.client, txid).await;
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
@@ -3076,7 +3077,7 @@ async fn onchain_send_all_retains_reserve() {
 		.contains(&node_b.list_balances().spendable_onchain_balance_sats));
 
 	// Send all over again, this time ensuring the reserve is accounted for
-	let txid = node_b.onchain_payment().send_all_to_address(&addr_a, true, None).unwrap();
+	let txid = node_b.onchain_payment().send_all_to_address(&addr_a, true, None, None).unwrap();
 
 	wait_for_tx(&electrsd.client, txid).await;
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
@@ -3740,7 +3741,7 @@ async fn run_rbf_test(is_insert_block: bool) {
 	let mut txids = Vec::new();
 	let addr = bitcoind.new_address().unwrap();
 	nodes.iter().for_each(|node| {
-		let txid = node.onchain_payment().send_all_to_address(&addr, true, None).unwrap();
+		let txid = node.onchain_payment().send_all_to_address(&addr, true, None, None).unwrap();
 		txids.push(txid);
 	});
 	for txid in txids {
@@ -9702,11 +9703,11 @@ async fn live_node_apis_return_not_running_after_stop() {
 
 	// On-chain.
 	assert_eq!(
-		node_a.onchain_payment().send_to_address(&btc_address, 10_000, None),
+		node_a.onchain_payment().send_to_address(&btc_address, 10_000, None, None),
 		Err(NodeError::NotRunning)
 	);
 	assert_eq!(
-		node_a.onchain_payment().send_all_to_address(&btc_address, true, None),
+		node_a.onchain_payment().send_all_to_address(&btc_address, true, None, None),
 		Err(NodeError::NotRunning)
 	);
 	assert_eq!(node_a.onchain_payment().bump_fee_rbf(payment_id, None), Err(NodeError::NotRunning));
@@ -9788,7 +9789,7 @@ async fn live_node_apis_return_not_running_after_stop() {
 	// The node is fully functional again after a restart.
 	node_a.start().unwrap();
 	node_a.sync_wallets().unwrap();
-	assert!(node_a.onchain_payment().send_to_address(&btc_address, 10_000, None).is_ok());
+	assert!(node_a.onchain_payment().send_to_address(&btc_address, 10_000, None, None).is_ok());
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();
@@ -13103,7 +13104,7 @@ async fn do_persistence_backwards_compatibility(version: OldLdkVersion) {
 	// keys derived by the upgraded node.
 	let sweep_addr = bitcoind.client.new_address().unwrap();
 	let sweep_txid =
-		node_new.onchain_payment().send_all_to_address(&sweep_addr, false, None).unwrap();
+		node_new.onchain_payment().send_all_to_address(&sweep_addr, false, None, None).unwrap();
 	wait_for_tx(&electrsd.client, sweep_txid).await;
 	let sweep_tx = electrsd.client.transaction_get(&sweep_txid).unwrap();
 	let mut spent_vouts: Vec<u32> = sweep_tx
@@ -13190,7 +13191,7 @@ async fn onchain_fee_bump_rbf_twice_before_sync() {
 	)
 	.await;
 	node_b.sync_wallets().unwrap();
-	let txid = node_b.onchain_payment().send_to_address(&addr_a, 100_000, None).unwrap();
+	let txid = node_b.onchain_payment().send_to_address(&addr_a, 100_000, None, None).unwrap();
 	wait_for_tx(&electrsd.client, txid).await;
 	node_b.sync_wallets().unwrap();
 	let payment_id = PaymentId(txid.to_byte_array());
@@ -13236,7 +13237,7 @@ async fn onchain_fee_bump_rbf() {
 	// Send a transaction from node_b to node_a that we'll later bump
 	let amount_to_send_sats = 100_000;
 	let txid =
-		node_b.onchain_payment().send_to_address(&addr_a, amount_to_send_sats, None).unwrap();
+		node_b.onchain_payment().send_to_address(&addr_a, amount_to_send_sats, None, None).unwrap();
 	let payment_id = PaymentId(txid.to_byte_array());
 	let original_payment = node_b
 		.payment(&payment_id)
@@ -13377,7 +13378,7 @@ async fn onchain_tx_status_reports_a_direct_send_its_bump_conflict_and_reorg() {
 
 	let first_txid = node_b
 		.onchain_payment()
-		.send_to_address(&addr_a, 100_000, Some(FeeRate::from_sat_per_vb(2).unwrap()))
+		.send_to_address(&addr_a, 100_000, Some(FeeRate::from_sat_per_vb(2).unwrap()), None)
 		.unwrap();
 	assert_eq!(node_b.onchain_payment().tx_status(&first_txid), Some(OnchainTxStatus::Unconfirmed));
 	wait_for_tx(&electrsd.client, first_txid).await;
@@ -13455,7 +13456,7 @@ async fn onchain_max_send_amount_matches_send_all_and_exact_send_bound() {
 	let higher_rate = FeeRate::from_sat_per_vb(20).unwrap();
 
 	assert_eq!(
-		node_b.onchain_payment().max_send_amount(&addr_a, true, Some(fee_rate)),
+		node_b.onchain_payment().max_send_amount(&addr_a, true, Some(fee_rate), None),
 		Err(NodeError::InsufficientFunds)
 	);
 
@@ -13471,22 +13472,24 @@ async fn onchain_max_send_amount_matches_send_all_and_exact_send_bound() {
 	let mainnet_addr =
 		Address::from_script(&addr_a.script_pubkey(), bitcoin::Network::Bitcoin).unwrap();
 	assert_eq!(
-		node_b.onchain_payment().max_send_amount(&mainnet_addr, true, Some(fee_rate)),
+		node_b.onchain_payment().max_send_amount(&mainnet_addr, true, Some(fee_rate), None),
 		Err(NodeError::InvalidAddress)
 	);
 
-	let max_sats = node_b.onchain_payment().max_send_amount(&addr_a, true, Some(fee_rate)).unwrap();
+	let max_sats =
+		node_b.onchain_payment().max_send_amount(&addr_a, true, Some(fee_rate), None).unwrap();
 	let max_at_higher_rate =
-		node_b.onchain_payment().max_send_amount(&addr_a, true, Some(higher_rate)).unwrap();
+		node_b.onchain_payment().max_send_amount(&addr_a, true, Some(higher_rate), None).unwrap();
 	assert!(max_sats < 200_000);
 	assert!(max_at_higher_rate < max_sats);
 
 	assert_eq!(
-		node_b.onchain_payment().send_to_address(&addr_a, max_sats + 1, Some(fee_rate)),
+		node_b.onchain_payment().send_to_address(&addr_a, max_sats + 1, Some(fee_rate), None),
 		Err(NodeError::InsufficientFunds)
 	);
 
-	let txid = node_b.onchain_payment().send_all_to_address(&addr_a, true, Some(fee_rate)).unwrap();
+	let txid =
+		node_b.onchain_payment().send_all_to_address(&addr_a, true, Some(fee_rate), None).unwrap();
 	wait_for_tx(&electrsd.client, txid).await;
 	let tx = electrsd.client.transaction_get(&txid).unwrap();
 	let paid_sats: Vec<u64> = tx
@@ -13501,19 +13504,26 @@ async fn onchain_max_send_amount_matches_send_all_and_exact_send_bound() {
 	node_a.sync_wallets().unwrap();
 	node_b.sync_wallets().unwrap();
 	assert_eq!(
-		node_b.onchain_payment().max_send_amount(&addr_a, true, Some(fee_rate)),
+		node_b.onchain_payment().max_send_amount(&addr_a, true, Some(fee_rate), None),
 		Err(NodeError::InsufficientFunds)
 	);
 
 	let return_addr = node_b.onchain_payment().new_address().unwrap();
 	let return_max =
-		node_a.onchain_payment().max_send_amount(&return_addr, true, Some(fee_rate)).unwrap();
+		node_a.onchain_payment().max_send_amount(&return_addr, true, Some(fee_rate), None).unwrap();
 	assert_eq!(
-		node_a.onchain_payment().send_to_address(&return_addr, return_max + 1, Some(fee_rate)),
+		node_a.onchain_payment().send_to_address(
+			&return_addr,
+			return_max + 1,
+			Some(fee_rate),
+			None
+		),
 		Err(NodeError::InsufficientFunds)
 	);
-	let return_txid =
-		node_a.onchain_payment().send_to_address(&return_addr, return_max, Some(fee_rate)).unwrap();
+	let return_txid = node_a
+		.onchain_payment()
+		.send_to_address(&return_addr, return_max, Some(fee_rate), None)
+		.unwrap();
 	wait_for_tx(&electrsd.client, return_txid).await;
 	let return_tx = electrsd.client.transaction_get(&return_txid).unwrap();
 	let returned_sats: Vec<u64> = return_tx
@@ -13527,9 +13537,82 @@ async fn onchain_max_send_amount_matches_send_all_and_exact_send_bound() {
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();
 	assert_eq!(
-		node_b.onchain_payment().max_send_amount(&addr_a, true, Some(fee_rate)),
+		node_b.onchain_payment().max_send_amount(&addr_a, true, Some(fee_rate), None),
 		Err(NodeError::NotRunning)
 	);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn onchain_send_with_min_confirmations_skips_unconfirmed_coins() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
+
+	let addr_a = node_a.onchain_payment().new_address().unwrap();
+	let conf_addr_b = node_b.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![conf_addr_b],
+		Amount::from_sat(200_000),
+	)
+	.await;
+	node_b.sync_wallets().unwrap();
+
+	let unconf_addr_b = node_b.onchain_payment().new_address().unwrap();
+	let unconf_txid = distribute_funds_unconfirmed(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![unconf_addr_b],
+		Amount::from_sat(150_000),
+	)
+	.await;
+	node_b.sync_wallets().unwrap();
+
+	let fee_rate = FeeRate::from_sat_per_vb(2).unwrap();
+	assert_eq!(
+		node_b.onchain_payment().max_send_amount(&addr_a, true, Some(fee_rate), None),
+		Err(NodeError::InsufficientFunds)
+	);
+
+	let confirmed_max =
+		node_b.onchain_payment().max_send_amount(&addr_a, true, Some(fee_rate), Some(1)).unwrap();
+	assert!(confirmed_max < 200_000);
+	assert_eq!(
+		node_b.onchain_payment().max_send_amount(&addr_a, false, Some(fee_rate), Some(1)).unwrap(),
+		confirmed_max
+	);
+	assert_eq!(
+		node_b.onchain_payment().send_to_address(
+			&addr_a,
+			confirmed_max + 1,
+			Some(fee_rate),
+			Some(1)
+		),
+		Err(NodeError::InsufficientFunds)
+	);
+
+	let txid = node_b
+		.onchain_payment()
+		.send_all_to_address(&addr_a, true, Some(fee_rate), Some(1))
+		.unwrap();
+	wait_for_tx(&electrsd.client, txid).await;
+	let tx = electrsd.client.transaction_get(&txid).unwrap();
+	let paid_sats: Vec<u64> = tx
+		.output
+		.iter()
+		.filter(|output| output.script_pubkey == addr_a.script_pubkey())
+		.map(|output| output.value.to_sat())
+		.collect();
+	assert_eq!(paid_sats, vec![confirmed_max]);
+
+	let remaining = node_b.onchain_payment().list_unspent();
+	assert_eq!(remaining.len(), 1);
+	assert_eq!(remaining[0].outpoint.txid, unconf_txid);
+	assert_eq!(remaining[0].value_sats, 150_000);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -13568,7 +13651,7 @@ async fn onchain_fee_bump_rbf_respects_anchor_reserve() {
 	assert!(spendable_before > buffer_sats);
 	let amount_to_send_sats = spendable_before - buffer_sats;
 	let txid =
-		node_b.onchain_payment().send_to_address(&addr_a, amount_to_send_sats, None).unwrap();
+		node_b.onchain_payment().send_to_address(&addr_a, amount_to_send_sats, None, None).unwrap();
 	wait_for_tx(&electrsd.client, txid).await;
 	tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 	node_b.sync_wallets().unwrap();
