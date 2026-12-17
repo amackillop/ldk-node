@@ -9,16 +9,31 @@
 
 use std::sync::{Arc, RwLock};
 
-use bitcoin::{Address, Txid};
+use bitcoin::{Address, OutPoint, Txid};
 use lightning::ln::channelmanager::PaymentId;
 
 use crate::config::Config;
 use crate::error::Error;
 use crate::ffi::{maybe_map_fee_rate_opt, FfiFeeRate};
 use crate::logger::{log_info, LdkLogger, Logger};
+use crate::payment::ConfirmationStatus;
 use crate::runtime::Runtime;
 use crate::types::{ChannelManager, Wallet};
 use crate::wallet::OnchainSendAmount;
+
+/// An unspent output of the on-chain wallet, as returned by [`OnchainPayment::list_unspent`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct UnspentOutput {
+	/// The outpoint identifying this output.
+	pub outpoint: OutPoint,
+	/// The output's value, in satoshis.
+	pub value_sats: u64,
+	/// Whether and where the transaction creating this output has confirmed.
+	pub confirmation_status: ConfirmationStatus,
+	/// Whether this output is locked for an in-flight funding or splice transaction.
+	pub is_locked: bool,
+}
 
 /// A payment handler allowing to send and receive on-chain payments.
 ///
@@ -61,6 +76,12 @@ impl OnchainPayment {
 		let funding_address = self.runtime.block_on(self.wallet.get_new_address())?;
 		log_info!(self.logger, "Generated new funding address: {}", funding_address);
 		Ok(funding_address)
+	}
+
+	/// Returns the unspent outputs of the on-chain wallet, confirmed and unconfirmed, including
+	/// those currently locked for an in-flight funding or splice transaction.
+	pub fn list_unspent(&self) -> Vec<UnspentOutput> {
+		self.wallet.list_unspent()
 	}
 
 	/// Send an on-chain payment to the given address.

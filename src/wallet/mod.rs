@@ -71,7 +71,7 @@ use crate::fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator
 use crate::logger::{log_debug, log_error, log_info, log_trace, log_warn, LdkLogger, Logger};
 use crate::payment::store::{Channel, ConfirmationStatus, PaymentDetailsUpdate};
 use crate::payment::{
-	PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus, TransactionType,
+	PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus, TransactionType, UnspentOutput,
 };
 use crate::runtime::Runtime;
 use crate::types::{Broadcaster, ChannelTxFactsStore, OnchainPaymentTracker, PaymentStore};
@@ -2448,6 +2448,30 @@ impl Wallet {
 		)?;
 
 		Ok(max_amount)
+	}
+
+	pub(crate) fn list_unspent(&self) -> Vec<UnspentOutput> {
+		let locked_wallet = self.inner.lock().expect("lock");
+		locked_wallet
+			.list_unspent()
+			.map(|utxo| {
+				let confirmation_status = match utxo.chain_position {
+					ChainPosition::Confirmed { anchor, .. } => ConfirmationStatus::Confirmed {
+						block_hash: anchor.block_id.hash,
+						height: anchor.block_id.height,
+						timestamp: anchor.confirmation_time,
+					},
+					ChainPosition::Unconfirmed { .. } => ConfirmationStatus::Unconfirmed,
+				};
+				let is_locked = locked_wallet.is_outpoint_locked(utxo.outpoint);
+				UnspentOutput {
+					outpoint: utxo.outpoint,
+					value_sats: utxo.txout.value.to_sat(),
+					confirmation_status,
+					is_locked,
+				}
+			})
+			.collect()
 	}
 
 	/// Returns the wallet's confirmed UTXOs as inputs for a funding contribution that spends them
@@ -13869,5 +13893,67 @@ mod tests {
 		assert!(Wallet::select_confirmed_utxos(&wallet, Vec::new(), &[payment], fee_rate)
 			.await
 			.is_ok());
+	}
+
+	#[tokio::test]
+	async fn list_unspent_reports_confirmation_and_lock_state() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		assert!(wallet.list_unspent().is_empty());
+
+		let coin = wallet_paying_tx(&wallet, 1);
+		let outpoint = OutPoint::new(coin.compute_txid(), 0);
+		insert_unconfirmed_tx(&wallet, coin.clone());
+		assert_eq!(
+			wallet.list_unspent(),
+			vec![UnspentOutput {
+				outpoint,
+				value_sats: 90_000,
+				confirmation_status: ConfirmationStatus::Unconfirmed,
+				is_locked: false,
+			}]
+		);
+
+		insert_confirmed_tx(&wallet, coin, 7);
+		assert_eq!(
+			wallet.list_unspent(),
+			vec![UnspentOutput {
+				outpoint,
+				value_sats: 90_000,
+				confirmation_status: ConfirmationStatus::Confirmed {
+					block_hash: bitcoin::BlockHash::from_byte_array([7; 32]),
+					height: 7,
+					timestamp: 100,
+				},
+				is_locked: false,
+			}]
+		);
+
+		wallet.lock_outpoints(vec![outpoint]).await.unwrap();
+		assert_eq!(
+			wallet.list_unspent(),
+			vec![UnspentOutput {
+				outpoint,
+				value_sats: 90_000,
+				confirmation_status: ConfirmationStatus::Confirmed {
+					block_hash: bitcoin::BlockHash::from_byte_array([7; 32]),
+					height: 7,
+					timestamp: 100,
+				},
+				is_locked: true,
+			}]
+		);
+
+		let external_spend = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![bitcoin::TxIn { previous_output: outpoint, ..Default::default() }],
+			output: vec![TxOut {
+				value: Amount::from_sat(89_000),
+				script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([1; 20])),
+			}],
+		};
+		insert_unconfirmed_tx(&wallet, external_spend);
+		assert!(wallet.list_unspent().is_empty());
 	}
 }

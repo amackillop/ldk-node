@@ -48,7 +48,7 @@ use ldk_node::entropy::NodeEntropy;
 use ldk_node::liquidity::{LSPS2ExistingClientBuys, LSPS2ServiceConfig};
 use ldk_node::payment::{
 	ConfirmationStatus, ForwardedPaymentId, PayerProofOptions, PaymentDetails, PaymentDirection,
-	PaymentKind, PaymentStatus, TransactionType, UnifiedPaymentResult,
+	PaymentKind, PaymentStatus, TransactionType, UnifiedPaymentResult, UnspentOutput,
 };
 use ldk_node::{
 	BuildError, Builder, Event, Node, NodeError, ReserveType, SpliceCandidateStatus,
@@ -5464,6 +5464,102 @@ async fn splice_in_with_all_leaves_out_excluded_coins() {
 		),
 		Err(NodeError::InsufficientFunds)
 	);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn onchain_list_unspent_follows_a_coin_through_confirmation_and_splice_in() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, true);
+
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![node_a.onchain_payment().new_address().unwrap()],
+		Amount::from_sat(1_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	open_channel(&node_a, &node_b, 500_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	let user_channel_id_b = expect_channel_ready_event!(node_b, node_a.node_id());
+	assert!(node_b.onchain_payment().list_unspent().is_empty());
+
+	let deposit_sats = 250_000;
+	let deposit_addr = node_b.onchain_payment().new_address().unwrap();
+	let deposit_txid = distribute_funds_unconfirmed(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![deposit_addr],
+		Amount::from_sat(deposit_sats),
+	)
+	.await;
+	node_b.sync_wallets().unwrap();
+
+	let unspent = node_b.onchain_payment().list_unspent();
+	assert_eq!(unspent.len(), 1);
+	let outpoint = unspent[0].outpoint;
+	assert_eq!(outpoint.txid, deposit_txid);
+	assert_eq!(
+		unspent[0],
+		UnspentOutput {
+			outpoint,
+			value_sats: deposit_sats,
+			confirmation_status: ConfirmationStatus::Unconfirmed,
+			is_locked: false,
+		}
+	);
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_b.sync_wallets().unwrap();
+
+	let tip_height = node_b.status().current_best_block.height;
+	let confirmed = node_b.onchain_payment().list_unspent();
+	assert_eq!(confirmed.len(), 1);
+	assert_eq!(confirmed[0].outpoint, outpoint);
+	assert_eq!(confirmed[0].value_sats, deposit_sats);
+	assert!(!confirmed[0].is_locked);
+	assert!(matches!(
+		confirmed[0].confirmation_status,
+		ConfirmationStatus::Confirmed { height, .. } if height == tip_height
+	));
+
+	let fee_rate = FeeRate::from_sat_per_vb(2).unwrap();
+	node_b
+		.splice_in_with_all(
+			&user_channel_id_b,
+			node_a.node_id(),
+			Some(fee_rate.into()),
+			None,
+			Vec::new(),
+			UserSpliceId(0),
+		)
+		.unwrap();
+
+	// Must run before wallet sync observes the splice transaction and drops the spent coin.
+	let locked = node_b.onchain_payment().list_unspent();
+	assert_eq!(locked.len(), 1);
+	assert_eq!(locked[0].outpoint, outpoint);
+	assert!(locked[0].is_locked);
+
+	let splice_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
+	wait_for_tx(&electrsd.client, splice_txo.txid).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	assert!(node_b.onchain_payment().list_unspent().is_empty());
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();
