@@ -175,6 +175,33 @@ impl OnchainPayment {
 		self.runtime.block_on(self.wallet.send_to_address(address, send_amount, fee_rate_opt))
 	}
 
+	/// Returns the value, in satoshis, [`OnchainPayment::send_all_to_address`] would send to
+	/// `address` with the same arguments, without broadcasting or modifying wallet state.
+	///
+	/// Fails with [`NodeError::NotRunning`] if the node is not running,
+	/// [`NodeError::InvalidAddress`] if `address` is for another network, and
+	/// [`NodeError::InsufficientFunds`] if available funds cannot cover the reserve, fees and a
+	/// non-dust output.
+	///
+	/// [`NodeError::NotRunning`]: crate::NodeError::NotRunning
+	/// [`NodeError::InvalidAddress`]: crate::NodeError::InvalidAddress
+	/// [`NodeError::InsufficientFunds`]: crate::NodeError::InsufficientFunds
+	pub fn max_send_amount(
+		&self, address: &bitcoin::Address, retain_reserves: bool, fee_rate: Option<FfiFeeRate>,
+	) -> Result<u64, Error> {
+		if !*self.is_running.read().expect("lock") {
+			return Err(Error::NotRunning);
+		}
+
+		let cur_anchor_reserve_sats = if retain_reserves {
+			crate::total_anchor_channels_reserve_sats(&self.channel_manager, &self.config)
+		} else {
+			0
+		};
+		let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
+		self.wallet.max_send_amount(address, retain_reserves, cur_anchor_reserve_sats, fee_rate_opt)
+	}
+
 	/// Attempt to bump the fee of an unconfirmed transaction using Replace-by-Fee (RBF).
 	///
 	/// This creates a new transaction that replaces the original one, increasing the fee by the

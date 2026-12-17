@@ -13444,6 +13444,95 @@ async fn onchain_tx_status_reports_a_direct_send_its_bump_conflict_and_reorg() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn onchain_max_send_amount_matches_send_all_and_exact_send_bound() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
+
+	let addr_a = node_a.onchain_payment().new_address().unwrap();
+	let addr_b = node_b.onchain_payment().new_address().unwrap();
+	let fee_rate = FeeRate::from_sat_per_vb(2).unwrap();
+	let higher_rate = FeeRate::from_sat_per_vb(20).unwrap();
+
+	assert_eq!(
+		node_b.onchain_payment().max_send_amount(&addr_a, true, Some(fee_rate)),
+		Err(NodeError::InsufficientFunds)
+	);
+
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![addr_b],
+		Amount::from_sat(200_000),
+	)
+	.await;
+	node_b.sync_wallets().unwrap();
+
+	let mainnet_addr =
+		Address::from_script(&addr_a.script_pubkey(), bitcoin::Network::Bitcoin).unwrap();
+	assert_eq!(
+		node_b.onchain_payment().max_send_amount(&mainnet_addr, true, Some(fee_rate)),
+		Err(NodeError::InvalidAddress)
+	);
+
+	let max_sats = node_b.onchain_payment().max_send_amount(&addr_a, true, Some(fee_rate)).unwrap();
+	let max_at_higher_rate =
+		node_b.onchain_payment().max_send_amount(&addr_a, true, Some(higher_rate)).unwrap();
+	assert!(max_sats < 200_000);
+	assert!(max_at_higher_rate < max_sats);
+
+	assert_eq!(
+		node_b.onchain_payment().send_to_address(&addr_a, max_sats + 1, Some(fee_rate)),
+		Err(NodeError::InsufficientFunds)
+	);
+
+	let txid = node_b.onchain_payment().send_all_to_address(&addr_a, true, Some(fee_rate)).unwrap();
+	wait_for_tx(&electrsd.client, txid).await;
+	let tx = electrsd.client.transaction_get(&txid).unwrap();
+	let paid_sats: Vec<u64> = tx
+		.output
+		.iter()
+		.filter(|output| output.script_pubkey == addr_a.script_pubkey())
+		.map(|output| output.value.to_sat())
+		.collect();
+	assert_eq!(paid_sats, vec![max_sats]);
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	assert_eq!(
+		node_b.onchain_payment().max_send_amount(&addr_a, true, Some(fee_rate)),
+		Err(NodeError::InsufficientFunds)
+	);
+
+	let return_addr = node_b.onchain_payment().new_address().unwrap();
+	let return_max =
+		node_a.onchain_payment().max_send_amount(&return_addr, true, Some(fee_rate)).unwrap();
+	assert_eq!(
+		node_a.onchain_payment().send_to_address(&return_addr, return_max + 1, Some(fee_rate)),
+		Err(NodeError::InsufficientFunds)
+	);
+	let return_txid =
+		node_a.onchain_payment().send_to_address(&return_addr, return_max, Some(fee_rate)).unwrap();
+	wait_for_tx(&electrsd.client, return_txid).await;
+	let return_tx = electrsd.client.transaction_get(&return_txid).unwrap();
+	let returned_sats: Vec<u64> = return_tx
+		.output
+		.iter()
+		.filter(|output| output.script_pubkey == return_addr.script_pubkey())
+		.map(|output| output.value.to_sat())
+		.collect();
+	assert_eq!(returned_sats, vec![return_max]);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+	assert_eq!(
+		node_b.onchain_payment().max_send_amount(&addr_a, true, Some(fee_rate)),
+		Err(NodeError::NotRunning)
+	);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn onchain_fee_bump_rbf_respects_anchor_reserve() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
