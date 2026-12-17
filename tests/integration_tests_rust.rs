@@ -47,8 +47,9 @@ use ldk_node::config::{
 use ldk_node::entropy::NodeEntropy;
 use ldk_node::liquidity::{LSPS2ExistingClientBuys, LSPS2ServiceConfig};
 use ldk_node::payment::{
-	ConfirmationStatus, ForwardedPaymentId, PayerProofOptions, PaymentDetails, PaymentDirection,
-	PaymentKind, PaymentStatus, TransactionType, UnifiedPaymentResult, UnspentOutput,
+	ConfirmationStatus, ForwardedPaymentId, OnchainTxStatus, PayerProofOptions, PaymentDetails,
+	PaymentDirection, PaymentKind, PaymentStatus, TransactionType, UnifiedPaymentResult,
+	UnspentOutput,
 };
 use ldk_node::{
 	BuildError, Builder, Event, Node, NodeError, ReserveType, SpliceCandidateStatus,
@@ -13352,6 +13353,94 @@ async fn onchain_fee_bump_rbf() {
 	}
 	assert_eq!(node_a_received_payment[0].amount_msat, Some(amount_to_send_sats * 1000));
 	assert_eq!(node_a_received_payment[0].status, PaymentStatus::Succeeded);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn onchain_tx_status_reports_a_direct_send_its_bump_conflict_and_reorg() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
+
+	let addr_a = node_a.onchain_payment().new_address().unwrap();
+	let addr_b = node_b.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![addr_b],
+		Amount::from_sat(500_000),
+	)
+	.await;
+	node_b.sync_wallets().unwrap();
+
+	let unknown_txid = Txid::from_byte_array([7; 32]);
+	assert_eq!(node_b.onchain_payment().tx_status(&unknown_txid), None);
+
+	let first_txid = node_b
+		.onchain_payment()
+		.send_to_address(&addr_a, 100_000, Some(FeeRate::from_sat_per_vb(2).unwrap()))
+		.unwrap();
+	assert_eq!(node_b.onchain_payment().tx_status(&first_txid), Some(OnchainTxStatus::Unconfirmed));
+	wait_for_tx(&electrsd.client, first_txid).await;
+
+	let payment_id = PaymentId(first_txid.to_byte_array());
+	let bump_txid = node_b
+		.onchain_payment()
+		.bump_fee_rbf(payment_id, Some(FeeRate::from_sat_per_vb(10).unwrap()))
+		.unwrap();
+	assert_ne!(bump_txid, first_txid);
+	assert_eq!(node_b.onchain_payment().tx_status(&first_txid), Some(OnchainTxStatus::Unconfirmed));
+	assert_eq!(node_b.onchain_payment().tx_status(&bump_txid), Some(OnchainTxStatus::Unconfirmed));
+	wait_for_tx(&electrsd.client, bump_txid).await;
+
+	let height = bitcoind.client.get_blockchain_info().unwrap().blocks as u32 + 1;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_b.sync_wallets().unwrap();
+
+	let block_hash = bitcoind.client.get_block_hash(height as u64).unwrap().block_hash().unwrap();
+	assert_eq!(
+		node_b.onchain_payment().tx_status(&bump_txid),
+		Some(OnchainTxStatus::Confirmed { height, block_hash, confirmations: 1 })
+	);
+	assert_eq!(
+		node_b.onchain_payment().tx_status(&first_txid),
+		Some(OnchainTxStatus::Conflicted { by: bump_txid, height })
+	);
+
+	invalidate_blocks(&bitcoind.client, 1);
+	let replacement_address = bitcoind.client.new_address().unwrap();
+	for _ in 0..2 {
+		let _: serde_json::Value = bitcoind
+			.client
+			.call("generateblock", &[json!(replacement_address.to_string()), json!([])])
+			.expect("failed to generate an empty block");
+	}
+	wait_for_block(&bitcoind.client, &electrsd.client, height as usize + 1).await;
+	node_b.sync_wallets().unwrap();
+
+	assert_eq!(node_b.onchain_payment().tx_status(&bump_txid), Some(OnchainTxStatus::Unconfirmed));
+	assert_eq!(node_b.onchain_payment().tx_status(&first_txid), Some(OnchainTxStatus::Unconfirmed));
+
+	let reconfirmed_height = bitcoind.client.get_blockchain_info().unwrap().blocks as u32 + 1;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 2).await;
+	node_b.sync_wallets().unwrap();
+
+	let reconfirmed_hash =
+		bitcoind.client.get_block_hash(reconfirmed_height as u64).unwrap().block_hash().unwrap();
+	assert_eq!(
+		node_b.onchain_payment().tx_status(&bump_txid),
+		Some(OnchainTxStatus::Confirmed {
+			height: reconfirmed_height,
+			block_hash: reconfirmed_hash,
+			confirmations: 2,
+		})
+	);
+	assert_eq!(
+		node_b.onchain_payment().tx_status(&first_txid),
+		Some(OnchainTxStatus::Conflicted { by: bump_txid, height: reconfirmed_height })
+	);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

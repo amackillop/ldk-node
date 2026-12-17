@@ -9,7 +9,7 @@
 
 use std::sync::{Arc, RwLock};
 
-use bitcoin::{Address, OutPoint, Txid};
+use bitcoin::{Address, BlockHash, OutPoint, Txid};
 use lightning::ln::channelmanager::PaymentId;
 
 use crate::config::Config;
@@ -33,6 +33,32 @@ pub struct UnspentOutput {
 	pub confirmation_status: ConfirmationStatus,
 	/// Whether this output is locked for an in-flight funding or splice transaction.
 	pub is_locked: bool,
+}
+
+/// Where a transaction known to the on-chain wallet stands on chain, as returned by
+/// [`OnchainPayment::tx_status`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum OnchainTxStatus {
+	/// Neither this transaction nor any transaction conflicting with it has confirmed.
+	Unconfirmed,
+	/// This transaction confirmed in the best chain.
+	Confirmed {
+		/// The height of the block that confirmed it.
+		height: u32,
+		/// The hash of the block that confirmed it.
+		block_hash: BlockHash,
+		/// The number of confirmations it has at the wallet's best block.
+		confirmations: u32,
+	},
+	/// A transaction spending an input of this transaction (or of an unconfirmed ancestor)
+	/// confirmed in the best chain.
+	Conflicted {
+		/// The conflicting transaction that confirmed.
+		by: Txid,
+		/// The height of the block that confirmed it.
+		height: u32,
+	},
 }
 
 /// A payment handler allowing to send and receive on-chain payments.
@@ -82,6 +108,17 @@ impl OnchainPayment {
 	/// those currently locked for an in-flight funding or splice transaction.
 	pub fn list_unspent(&self) -> Vec<UnspentOutput> {
 		self.wallet.list_unspent()
+	}
+
+	/// Returns where a transaction known to the on-chain wallet stands on chain, or `None` if the
+	/// wallet has no record of `txid`.
+	///
+	/// Replaced and evicted transactions remain in the wallet's transaction graph, so each version
+	/// of an RBF replacement can be queried by its own [`Txid`]: an unconfirmed replacement leaves
+	/// the replaced version [`OnchainTxStatus::Unconfirmed`] until a conflicting transaction
+	/// confirms.
+	pub fn tx_status(&self, txid: &Txid) -> Option<OnchainTxStatus> {
+		self.wallet.tx_status(txid)
 	}
 
 	/// Send an on-chain payment to the given address.

@@ -71,7 +71,8 @@ use crate::fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator
 use crate::logger::{log_debug, log_error, log_info, log_trace, log_warn, LdkLogger, Logger};
 use crate::payment::store::{Channel, ConfirmationStatus, PaymentDetailsUpdate};
 use crate::payment::{
-	PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus, TransactionType, UnspentOutput,
+	OnchainTxStatus, PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus, TransactionType,
+	UnspentOutput,
 };
 use crate::runtime::Runtime;
 use crate::types::{Broadcaster, ChannelTxFactsStore, OnchainPaymentTracker, PaymentStore};
@@ -2472,6 +2473,61 @@ impl Wallet {
 				}
 			})
 			.collect()
+	}
+
+	pub(crate) fn tx_status(&self, txid: &Txid) -> Option<OnchainTxStatus> {
+		let locked_wallet = self.inner.lock().expect("lock");
+		let graph = locked_wallet.tx_graph();
+		let tx = graph.get_tx(*txid)?;
+
+		let tip = locked_wallet.latest_checkpoint().block_id();
+		let confirmed: HashMap<Txid, bdk_chain::BlockId> = graph
+			.list_canonical_txs(
+				locked_wallet.local_chain(),
+				tip,
+				bdk_chain::CanonicalizationParams::default(),
+			)
+			.filter_map(|canonical| match canonical.chain_position {
+				ChainPosition::Confirmed { anchor, .. } => {
+					Some((canonical.tx_node.txid, anchor.block_id))
+				},
+				ChainPosition::Unconfirmed { .. } => None,
+			})
+			.collect();
+
+		if let Some(block) = confirmed.get(txid) {
+			return Some(OnchainTxStatus::Confirmed {
+				height: block.height,
+				block_hash: block.hash,
+				confirmations: (tip.height + 1).saturating_sub(block.height),
+			});
+		}
+
+		let confirmed_conflict = |candidate: &Transaction| {
+			graph
+				.direct_conflicts(candidate)
+				.filter_map(|(_, conflict_txid)| {
+					confirmed.get(&conflict_txid).map(|block| (block.height, conflict_txid))
+				})
+				.min()
+		};
+
+		if let Some((height, by)) = confirmed_conflict(&tx) {
+			return Some(OnchainTxStatus::Conflicted { by, height });
+		}
+
+		let ancestor_conflict = graph
+			.walk_ancestors(tx, |_, ancestor| {
+				(!confirmed.contains_key(&ancestor.compute_txid())).then_some(ancestor)
+			})
+			.filter_map(|ancestor| confirmed_conflict(&ancestor))
+			.min();
+
+		if let Some((height, by)) = ancestor_conflict {
+			return Some(OnchainTxStatus::Conflicted { by, height });
+		}
+
+		Some(OnchainTxStatus::Unconfirmed)
 	}
 
 	/// Returns the wallet's confirmed UTXOs as inputs for a funding contribution that spends them
@@ -13955,5 +14011,88 @@ mod tests {
 		};
 		insert_unconfirmed_tx(&wallet, external_spend);
 		assert!(wallet.list_unspent().is_empty());
+	}
+
+	#[tokio::test]
+	async fn tx_status_tracks_confirmation_conflict_ancestor_conflict_and_reorg() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+
+		let unknown = Txid::from_byte_array([99; 32]);
+		assert_eq!(wallet.tx_status(&unknown), None);
+
+		let coin = wallet_paying_tx(&wallet, 1);
+		let coin_outpoint = OutPoint::new(coin.compute_txid(), 0);
+		insert_confirmed_tx(&wallet, coin, 1);
+
+		let original = tx_spending(&wallet, coin_outpoint);
+		let original_txid = original.compute_txid();
+		insert_unconfirmed_tx(&wallet, original);
+		assert_eq!(wallet.tx_status(&original_txid), Some(OnchainTxStatus::Unconfirmed));
+
+		let child = tx_spending(&wallet, OutPoint::new(original_txid, 0));
+		let child_txid = child.compute_txid();
+		insert_unconfirmed_tx(&wallet, child);
+		assert_eq!(wallet.tx_status(&child_txid), Some(OnchainTxStatus::Unconfirmed));
+
+		let replacement = tx_spending(&wallet, coin_outpoint);
+		let replacement_txid = replacement.compute_txid();
+		assert_ne!(replacement_txid, original_txid);
+		apply_unconfirmed_txs(&wallet, [(replacement.clone(), 200)]);
+		assert_eq!(wallet.tx_status(&original_txid), Some(OnchainTxStatus::Unconfirmed));
+		assert_eq!(wallet.tx_status(&child_txid), Some(OnchainTxStatus::Unconfirmed));
+		assert_eq!(wallet.tx_status(&replacement_txid), Some(OnchainTxStatus::Unconfirmed));
+
+		insert_confirmed_tx(&wallet, replacement, 5);
+		assert_eq!(
+			wallet.tx_status(&replacement_txid),
+			Some(OnchainTxStatus::Confirmed {
+				height: 5,
+				block_hash: bitcoin::BlockHash::from_byte_array([5; 32]),
+				confirmations: 1,
+			})
+		);
+		assert_eq!(
+			wallet.tx_status(&original_txid),
+			Some(OnchainTxStatus::Conflicted { by: replacement_txid, height: 5 })
+		);
+		assert_eq!(
+			wallet.tx_status(&child_txid),
+			Some(OnchainTxStatus::Conflicted { by: replacement_txid, height: 5 })
+		);
+
+		{
+			let mut locked = wallet.inner.lock().unwrap();
+			let next_block =
+				BlockId { height: 6, hash: bitcoin::BlockHash::from_byte_array([6; 32]) };
+			let chain = locked.latest_checkpoint().insert(next_block);
+			locked.apply_update(Update { chain: Some(chain), ..Default::default() }).unwrap();
+		}
+		assert_eq!(
+			wallet.tx_status(&replacement_txid),
+			Some(OnchainTxStatus::Confirmed {
+				height: 5,
+				block_hash: bitcoin::BlockHash::from_byte_array([5; 32]),
+				confirmations: 2,
+			})
+		);
+
+		{
+			let mut locked = wallet.inner.lock().unwrap();
+			let genesis = locked.local_chain().get(0).unwrap();
+			let fork_blocks = [
+				BlockId { height: 1, hash: bitcoin::BlockHash::from_byte_array([1; 32]) },
+				BlockId { height: 5, hash: bitcoin::BlockHash::from_byte_array([55; 32]) },
+				BlockId { height: 6, hash: bitcoin::BlockHash::from_byte_array([66; 32]) },
+			];
+			let mut cp = genesis;
+			for block in fork_blocks {
+				cp = cp.insert(block);
+			}
+			locked.apply_update(Update { chain: Some(cp), ..Default::default() }).unwrap();
+		}
+		assert_eq!(wallet.tx_status(&replacement_txid), Some(OnchainTxStatus::Unconfirmed));
+		assert_eq!(wallet.tx_status(&original_txid), Some(OnchainTxStatus::Unconfirmed));
+		assert_eq!(wallet.tx_status(&child_txid), Some(OnchainTxStatus::Unconfirmed));
 	}
 }
