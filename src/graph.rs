@@ -38,6 +38,11 @@ impl NetworkGraph {
 		self.inner.read_only().channels().unordered_keys().map(|c| *c).collect()
 	}
 
+	/// Returns the number of channels in the graph.
+	pub fn channel_count(&self) -> u64 {
+		self.inner.read_only().channels().len() as u64
+	}
+
 	/// Returns information on a channel with the given id.
 	pub fn channel(&self, short_channel_id: u64) -> Option<ChannelInfo> {
 		self.inner.read_only().channels().get(&short_channel_id).cloned().map(|c| c.into())
@@ -46,6 +51,11 @@ impl NetworkGraph {
 	/// Returns the list of nodes in the graph
 	pub fn list_nodes(&self) -> Vec<NodeId> {
 		self.inner.read_only().nodes().unordered_keys().map(|n| *n).collect()
+	}
+
+	/// Returns the number of nodes in the graph.
+	pub fn node_count(&self) -> u64 {
+		self.inner.read_only().nodes().len() as u64
 	}
 
 	/// Returns information on a node with the given id.
@@ -183,23 +193,49 @@ impl From<lightning::routing::gossip::NodeAnnouncementInfo> for NodeAnnouncement
 	}
 }
 
-#[cfg(all(test, feature = "uniffi"))]
+#[cfg(test)]
 mod tests {
 	use std::sync::Arc;
 
 	use bitcoin::Network;
+	use lightning::routing::gossip::NodeId;
+	#[cfg(feature = "uniffi")]
 	use lightning::routing::gossip::{
-		NodeAlias, NodeAnnouncementDetails, NodeAnnouncementInfo as LdkNodeAnnouncementInfo, NodeId,
+		NodeAlias, NodeAnnouncementDetails, NodeAnnouncementInfo as LdkNodeAnnouncementInfo,
 	};
-	use lightning_types::features::{
-		ChannelFeatures as LdkChannelFeatures, NodeFeatures as LdkNodeFeatures,
-	};
+	use lightning_types::features::ChannelFeatures as LdkChannelFeatures;
+	#[cfg(feature = "uniffi")]
+	use lightning_types::features::NodeFeatures as LdkNodeFeatures;
 
-	use super::{NetworkGraph, NodeAnnouncementInfo};
+	use super::NetworkGraph;
+	#[cfg(feature = "uniffi")]
+	use super::NodeAnnouncementInfo;
+	#[cfg(feature = "uniffi")]
 	use crate::ffi::ChannelFeatures;
 	use crate::logger::Logger;
 	use crate::types::Graph;
 
+	#[test]
+	fn node_and_channel_counts_match_listed_entries() {
+		let graph = Arc::new(Graph::new(Network::Regtest, Arc::new(Logger::new_log_facade())));
+		let network_graph = NetworkGraph::new(Arc::clone(&graph));
+		assert_eq!(network_graph.node_count(), 0);
+		assert_eq!(network_graph.channel_count(), 0);
+
+		let n1 = NodeId::from_slice(&[2; 33]).unwrap();
+		let n2 = NodeId::from_slice(&[3; 33]).unwrap();
+		let n3 = NodeId::from_slice(&[4; 33]).unwrap();
+		let features = LdkChannelFeatures::empty();
+		graph.add_channel_from_partial_announcement(1, None, 0, features.clone(), n1, n2).unwrap();
+		graph.add_channel_from_partial_announcement(2, None, 0, features, n2, n3).unwrap();
+
+		assert_eq!(network_graph.node_count(), 3);
+		assert_eq!(network_graph.channel_count(), 2);
+		assert_eq!(network_graph.node_count(), network_graph.list_nodes().len() as u64);
+		assert_eq!(network_graph.channel_count(), network_graph.list_channels().len() as u64);
+	}
+
+	#[cfg(feature = "uniffi")]
 	#[test]
 	fn channel_info_conversion_keeps_features() {
 		let graph = Arc::new(Graph::new(Network::Regtest, Arc::new(Logger::new_log_facade())));
@@ -222,6 +258,7 @@ mod tests {
 		assert_eq!(ChannelFeatures::from_bytes(&info.features.to_bytes()), *info.features);
 	}
 
+	#[cfg(feature = "uniffi")]
 	#[test]
 	fn node_announcement_info_conversion_keeps_features_and_rgb() {
 		let mut features = LdkNodeFeatures::empty();
