@@ -249,11 +249,23 @@ pub enum BuildError {
 	///
 	/// [`CryptoProvider`]: rustls::crypto::CryptoProvider
 	TlsCryptoProviderMissing,
+	/// The [`KVStore`] did not adopt the durability setting required to persist channel state
+	/// safely.
+	///
+	/// [`KVStore`]: lightning::util::persist::KVStore
+	KVStoreDurabilityModeUnsupported {
+		/// The SQLite pragma that failed verification (`"journal_mode"` or `"synchronous"`).
+		pragma: String,
+		/// The setting requested by the store.
+		requested: String,
+		/// The effective setting reported instead.
+		effective: String,
+	},
 }
 
 impl fmt::Display for BuildError {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-		match *self {
+		match self {
 			Self::InvalidSystemTime => {
 				write!(f, "System time is invalid. Clocks might have gone back in time.")
 			},
@@ -302,6 +314,11 @@ impl fmt::Display for BuildError {
 			Self::TlsCryptoProviderMissing => write!(
 				f,
 				"No rustls CryptoProvider is installed. Install one or enable the aws-lc-rs feature."
+			),
+			Self::KVStoreDurabilityModeUnsupported { pragma, requested, effective } => write!(
+				f,
+				"KVStore durability mode unsupported: PRAGMA {} requested {}, effective {}.",
+				pragma, requested, effective
 			),
 		}
 	}
@@ -784,7 +801,7 @@ impl NodeBuilder {
 		)
 		.map_err(|e| {
 			log_error!(logger, "Failed to setup Sqlite store: {}", e);
-			BuildError::KVStoreSetupFailed
+			map_sqlite_setup_error(&e)
 		})?;
 		self.build_with_store_and_logger(node_entropy, kv_store, logger)
 	}
@@ -2884,6 +2901,38 @@ pub(crate) fn sanitize_alias(alias_str: &str) -> Result<NodeAlias, BuildError> {
 	Ok(NodeAlias(bytes))
 }
 
+#[cfg(feature = "storage-sqlite")]
+fn map_sqlite_setup_error(error: &lightning::io::Error) -> BuildError {
+	if let Some(mismatch) = error
+		.get_ref()
+		.and_then(|source| source.downcast_ref::<io::sqlite_store::DurabilityModeError>())
+	{
+		return match mismatch {
+			io::sqlite_store::DurabilityModeError::JournalModeMismatch { requested, effective } => {
+				BuildError::KVStoreDurabilityModeUnsupported {
+					pragma: "journal_mode".to_string(),
+					requested: (*requested).to_string(),
+					effective: effective.clone(),
+				}
+			},
+			io::sqlite_store::DurabilityModeError::SynchronousMismatch {
+				requested,
+				requested_code,
+				effective_code,
+			} => BuildError::KVStoreDurabilityModeUnsupported {
+				pragma: "synchronous".to_string(),
+				requested: format!("{} ({})", requested, requested_code),
+				effective: format!(
+					"{} ({})",
+					io::sqlite_store::synchronous_level_name(*effective_code),
+					effective_code
+				),
+			},
+		};
+	}
+	BuildError::KVStoreSetupFailed
+}
+
 #[cfg(test)]
 mod tests {
 	use std::future::Future;
@@ -3237,5 +3286,53 @@ mod tests {
 			provider.kx_groups.iter().any(|g| g.name() == rustls::NamedGroup::X25519MLKEM768),
 			"the default CryptoProvider should offer hybrid post-quantum key exchange"
 		);
+	}
+
+	#[test]
+	#[cfg(feature = "storage-sqlite")]
+	fn sqlite_durability_errors_surface_through_build_error() {
+		use crate::io::sqlite_store::DurabilityModeError;
+
+		let journal_err = lightning::io::Error::new(
+			lightning::io::ErrorKind::Other,
+			DurabilityModeError::JournalModeMismatch {
+				requested: "wal",
+				effective: "delete".to_string(),
+			},
+		);
+		let mapped = super::map_sqlite_setup_error(&journal_err);
+		assert_eq!(
+			mapped,
+			BuildError::KVStoreDurabilityModeUnsupported {
+				pragma: "journal_mode".to_string(),
+				requested: "wal".to_string(),
+				effective: "delete".to_string(),
+			}
+		);
+		let displayed = mapped.to_string();
+		assert!(displayed.contains("journal_mode"), "unexpected display: {}", displayed);
+		assert!(displayed.contains("wal"), "unexpected display: {}", displayed);
+		assert!(displayed.contains("delete"), "unexpected display: {}", displayed);
+
+		let sync_err = lightning::io::Error::new(
+			lightning::io::ErrorKind::Other,
+			DurabilityModeError::SynchronousMismatch {
+				requested: "FULL",
+				requested_code: 2,
+				effective_code: 1,
+			},
+		);
+		assert_eq!(
+			super::map_sqlite_setup_error(&sync_err),
+			BuildError::KVStoreDurabilityModeUnsupported {
+				pragma: "synchronous".to_string(),
+				requested: "FULL (2)".to_string(),
+				effective: "NORMAL (1)".to_string(),
+			}
+		);
+
+		let generic_err =
+			lightning::io::Error::new(lightning::io::ErrorKind::Other, "permission denied");
+		assert_eq!(super::map_sqlite_setup_error(&generic_err), BuildError::KVStoreSetupFailed);
 	}
 }
