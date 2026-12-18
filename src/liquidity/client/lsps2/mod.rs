@@ -176,6 +176,17 @@ impl LSPS2Offer {
 			.checked_sub(now_secs())?
 			.checked_sub(LEASE_EXPIRY_MARGIN_SECS + LIQUIDITY_REQUEST_TIMEOUT_SECS)
 	}
+
+	/// Whether this offer allows the client to ask the LSP for `our_to_self_delay` blocks
+	/// (bLIP-52 `max_client_to_self_delay`).
+	///
+	/// Uses the same check as [`Bolt11Payment::receive_via_jit_channel_with_offer`], which
+	/// refuses offers that fail it with [`Error::LiquidityToSelfDelayTooHigh`].
+	///
+	/// [`Bolt11Payment::receive_via_jit_channel_with_offer`]: crate::payment::Bolt11Payment::receive_via_jit_channel_with_offer
+	pub fn allows_to_self_delay(&self, our_to_self_delay: u16) -> bool {
+		state::allows_to_self_delay(&self.opening_fee_params, our_to_self_delay)
+	}
 }
 
 async fn try_lease_candidates<T, K, R, KF, AF, Fut>(
@@ -2378,6 +2389,27 @@ mod tests {
 		};
 		assert!(covers(expiry_secs - 10), "a shorter expiry must be one the buy accepts");
 		assert!(!covers(expiry_secs + 1), "a longer expiry must be one the buy refuses");
+	}
+
+	#[test]
+	fn offers_report_whether_they_allow_our_to_self_delay() {
+		let (_, lsp_node_id) = rejection_test_node();
+		let offer = |max_client_to_self_delay: u32| {
+			let mut opening_fee_params = fee_cap_test_params();
+			opening_fee_params.max_client_to_self_delay = max_client_to_self_delay;
+			LSPS2Offer { lsp_node_id, opening_fee_params }
+		};
+
+		let at_1440 = offer(1_440);
+		assert!(at_1440.allows_to_self_delay(144));
+		assert!(at_1440.allows_to_self_delay(1_440));
+		assert!(!at_1440.allows_to_self_delay(1_441));
+
+		let above_u16 = offer(u32::from(u16::MAX) + 1);
+		assert!(above_u16.allows_to_self_delay(u16::MAX));
+
+		let zero = offer(0);
+		assert!(!zero.allows_to_self_delay(144));
 	}
 
 	#[test]
