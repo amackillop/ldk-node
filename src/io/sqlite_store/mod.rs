@@ -98,7 +98,7 @@ impl fmt::Display for DurabilityModeError {
 
 impl std::error::Error for DurabilityModeError {}
 
-fn synchronous_level_name(code: i64) -> &'static str {
+pub(crate) fn synchronous_level_name(code: i64) -> &'static str {
 	match code {
 		0 => "OFF",
 		1 => "NORMAL",
