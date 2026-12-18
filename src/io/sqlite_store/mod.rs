@@ -7,6 +7,7 @@
 
 //! Objects related to [`SqliteStore`] live here.
 use std::collections::HashMap;
+use std::fmt;
 #[cfg(test)]
 use std::fs;
 #[cfg(unix)]
@@ -23,7 +24,7 @@ use lightning::util::persist::{
 	KVStore, MigratableKVStore, PageToken, PaginatedKVStore, PaginatedListResponse,
 };
 use lightning_types::string::PrintableString;
-use sqlite_thin::{named_params, Connection};
+use sqlite_thin::{named_params, Connection, DatabaseName};
 
 use crate::io::utils::{check_namespace_key_validity, create_dir_all_private};
 use crate::runtime::StoreRuntime;
@@ -47,6 +48,124 @@ const SCHEMA_USER_VERSION: u16 = 3;
 // The number of entries returned per page in paginated list operations.
 const PAGE_SIZE: usize = 50;
 
+const REQUESTED_JOURNAL_MODE: &str = "wal";
+const REQUESTED_SYNCHRONOUS_NAME: &str = "FULL";
+// External numeric value returned by `PRAGMA synchronous` for FULL (SQLite pragma docs).
+const REQUESTED_SYNCHRONOUS_CODE: i64 = 2;
+
+/// Error returned inside [`io::Error`] when SQLite does not adopt the durability pragmas
+/// [`SqliteStore`] requires.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DurabilityModeError {
+	/// SQLite kept a different `journal_mode` than requested (for example on a filesystem
+	/// without shared-memory support).
+	JournalModeMismatch {
+		/// The `journal_mode` requested by [`SqliteStore`].
+		requested: &'static str,
+		/// The effective `journal_mode` reported by SQLite.
+		effective: String,
+	},
+	/// SQLite kept a different `synchronous` level than requested.
+	SynchronousMismatch {
+		/// The `synchronous` level name requested by [`SqliteStore`].
+		requested: &'static str,
+		/// The numeric `PRAGMA synchronous` code requested by [`SqliteStore`].
+		requested_code: i64,
+		/// The effective numeric `PRAGMA synchronous` code reported by SQLite.
+		effective_code: i64,
+	},
+}
+
+impl fmt::Display for DurabilityModeError {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::JournalModeMismatch { requested, effective } => write!(
+				f,
+				"SQLite journal_mode mismatch: requested \"{}\", effective \"{}\"",
+				requested, effective
+			),
+			Self::SynchronousMismatch { requested, requested_code, effective_code } => write!(
+				f,
+				"SQLite synchronous mismatch: requested {} ({}), effective {} ({})",
+				requested,
+				requested_code,
+				synchronous_level_name(*effective_code),
+				effective_code
+			),
+		}
+	}
+}
+
+impl std::error::Error for DurabilityModeError {}
+
+fn synchronous_level_name(code: i64) -> &'static str {
+	match code {
+		0 => "OFF",
+		1 => "NORMAL",
+		2 => "FULL",
+		3 => "EXTRA",
+		_ => "UNKNOWN",
+	}
+}
+
+fn verify_journal_mode(effective: String) -> Result<(), DurabilityModeError> {
+	if effective.eq_ignore_ascii_case(REQUESTED_JOURNAL_MODE) {
+		Ok(())
+	} else {
+		Err(DurabilityModeError::JournalModeMismatch {
+			requested: REQUESTED_JOURNAL_MODE,
+			effective,
+		})
+	}
+}
+
+fn verify_synchronous_code(effective_code: i64) -> Result<(), DurabilityModeError> {
+	if effective_code == REQUESTED_SYNCHRONOUS_CODE {
+		Ok(())
+	} else {
+		Err(DurabilityModeError::SynchronousMismatch {
+			requested: REQUESTED_SYNCHRONOUS_NAME,
+			requested_code: REQUESTED_SYNCHRONOUS_CODE,
+			effective_code,
+		})
+	}
+}
+
+fn configure_durability(connection: &Connection) -> io::Result<()> {
+	let effective_journal_mode: String = connection
+		.pragma_update_and_check(
+			Some(DatabaseName::Main),
+			"journal_mode",
+			REQUESTED_JOURNAL_MODE,
+			|row| row.get(0),
+		)
+		.map_err(|e| {
+			let msg =
+				format!("Failed to set PRAGMA journal_mode={}: {}", REQUESTED_JOURNAL_MODE, e);
+			io::Error::new(io::ErrorKind::Other, msg)
+		})?;
+	verify_journal_mode(effective_journal_mode)
+		.map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+
+	// Explicit FULL overrides builds compiled with SQLITE_DEFAULT_WAL_SYNCHRONOUS=1 (NORMAL).
+	connection
+		.pragma_update(Some(DatabaseName::Main), "synchronous", REQUESTED_SYNCHRONOUS_NAME)
+		.map_err(|e| {
+		let msg = format!("Failed to set PRAGMA synchronous={}: {}", REQUESTED_SYNCHRONOUS_NAME, e);
+		io::Error::new(io::ErrorKind::Other, msg)
+	})?;
+	let effective_synchronous: i64 = connection
+		.pragma_query_value(Some(DatabaseName::Main), "synchronous", |row| row.get(0))
+		.map_err(|e| {
+			let msg = format!("Failed to read PRAGMA synchronous: {}", e);
+			io::Error::new(io::ErrorKind::Other, msg)
+		})?;
+	verify_synchronous_code(effective_synchronous)
+		.map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+
+	Ok(())
+}
+
 /// A [`KVStore`] implementation that writes to and reads from an [SQLite] database.
 ///
 /// [SQLite]: https://sqlite.org
@@ -67,6 +186,10 @@ impl SqliteStore {
 	/// given `db_file_name` (or the default to [`DEFAULT_SQLITE_DB_FILE_NAME`] if set to `None`).
 	///
 	/// SQLite's `:memory:` database name and `file:` URI filenames are not supported.
+	///
+	/// Configures `journal_mode=WAL` and `synchronous=FULL` on the connection and refuses to open
+	/// (returning an [`io::Error`] wrapping [`DurabilityModeError`]) if SQLite reports different
+	/// effective settings.
 	///
 	/// Similarly, the given `kv_table_name` will be used or default to [`DEFAULT_KV_TABLE_NAME`].
 	pub fn new(
@@ -293,6 +416,8 @@ impl SqliteStoreInner {
 				format!("Failed to open/create database file {}: {}", db_file_path.display(), e);
 			io::Error::new(io::ErrorKind::Other, msg)
 		})?;
+
+		configure_durability(&connection)?;
 
 		let sql = format!("SELECT user_version FROM pragma_user_version");
 		let version_res: u16 = connection.query_row(&sql, [], |row| row.get(0)).map_err(|e| {
@@ -1553,6 +1678,154 @@ mod tests {
 
 		assert_eq!(KVStore::read(&store, "test_ns", "", "key_a").await.unwrap(), vec![1u8; 8]);
 		assert_eq!(KVStore::read(&store, "test_ns", "", "key_b").await.unwrap(), vec![2u8; 8]);
+	}
+
+	fn read_durability_pragmas(connection: &Connection) -> (String, i64) {
+		let journal_mode: String = connection
+			.pragma_query_value(Some(DatabaseName::Main), "journal_mode", |row| row.get(0))
+			.unwrap();
+		let synchronous: i64 = connection
+			.pragma_query_value(Some(DatabaseName::Main), "synchronous", |row| row.get(0))
+			.unwrap();
+		(journal_mode, synchronous)
+	}
+
+	#[test]
+	fn new_store_enables_wal_and_full_synchronous() {
+		let mut temp_path = random_storage_path();
+		temp_path.push("new_store_enables_wal_and_full_synchronous");
+		let store = SqliteStore::new(
+			temp_path,
+			Some("test_db".to_string()),
+			Some("test_table".to_string()),
+		)
+		.unwrap();
+
+		let conn = store.inner.connection.lock().unwrap();
+		let (journal_mode, synchronous) = read_durability_pragmas(&conn);
+		assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+		assert_eq!(synchronous, REQUESTED_SYNCHRONOUS_CODE);
+	}
+
+	#[tokio::test]
+	async fn existing_delete_mode_store_transitions_to_wal_and_full_synchronous() {
+		let mut temp_path = random_storage_path();
+		temp_path.push("existing_delete_mode_store_transitions_to_wal_and_full_synchronous");
+		let db_file_name = "test_db".to_string();
+		let kv_table_name = "test_table".to_string();
+		fs::create_dir_all(&temp_path).unwrap();
+		let db_file_path = temp_path.join(&db_file_name);
+
+		{
+			let conn = Connection::open(&db_file_path).unwrap();
+			let mode: String = conn
+				.pragma_update_and_check(
+					Some(DatabaseName::Main),
+					"journal_mode",
+					"DELETE",
+					|row| row.get(0),
+				)
+				.unwrap();
+			assert_eq!(mode.to_ascii_lowercase(), "delete");
+			conn.pragma_update(None, "user_version", SCHEMA_USER_VERSION).unwrap();
+			conn.execute(
+				&format!(
+					"CREATE TABLE {} (
+						primary_namespace TEXT NOT NULL,
+						secondary_namespace TEXT DEFAULT \"\" NOT NULL,
+						key TEXT NOT NULL CHECK (key <> ''),
+						value BLOB,
+						sort_order INTEGER NOT NULL DEFAULT 0,
+						PRIMARY KEY ( primary_namespace, secondary_namespace, key )
+					);",
+					kv_table_name
+				),
+				[],
+			)
+			.unwrap();
+			conn.execute(
+				&format!(
+					"INSERT INTO {} (primary_namespace, secondary_namespace, key, value, sort_order) \
+					 VALUES ('ns', '', 'k', X'2A2B', 1);",
+					kv_table_name
+				),
+				[],
+			)
+			.unwrap();
+		}
+
+		let store = SqliteStore::new(temp_path, Some(db_file_name), Some(kv_table_name)).unwrap();
+
+		{
+			let conn = store.inner.connection.lock().unwrap();
+			let (journal_mode, synchronous) = read_durability_pragmas(&conn);
+			assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+			assert_eq!(synchronous, REQUESTED_SYNCHRONOUS_CODE);
+		}
+		assert_eq!(KVStore::read(&store, "ns", "", "k").await.unwrap(), vec![0x2a, 0x2b]);
+	}
+
+	#[test]
+	fn configure_durability_refuses_in_memory_journal_mode_fallback() {
+		let conn = Connection::open_in_memory().unwrap();
+		let err = configure_durability(&conn).unwrap_err();
+		let mismatch = err
+			.get_ref()
+			.and_then(|source| source.downcast_ref::<DurabilityModeError>())
+			.expect("expected DurabilityModeError");
+		assert_eq!(
+			mismatch,
+			&DurabilityModeError::JournalModeMismatch {
+				requested: "wal",
+				effective: "memory".to_string(),
+			}
+		);
+		let displayed = mismatch.to_string();
+		assert!(displayed.contains("\"wal\""), "unexpected display: {}", displayed);
+		assert!(displayed.contains("\"memory\""), "unexpected display: {}", displayed);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn configure_durability_refuses_vfs_without_wal_support() {
+		let mut temp_path = random_storage_path();
+		temp_path.push("configure_durability_refuses_vfs_without_wal_support");
+		fs::create_dir_all(&temp_path).unwrap();
+		let db_file_path = temp_path.join("test_db");
+		let uri = format!("file:{}?vfs=unix-none", db_file_path.display());
+		let conn = Connection::open(&uri).unwrap();
+		let err = configure_durability(&conn).unwrap_err();
+		drop(conn);
+		let _ = fs::remove_dir_all(&temp_path);
+
+		let mismatch = err
+			.get_ref()
+			.and_then(|source| source.downcast_ref::<DurabilityModeError>())
+			.expect("expected DurabilityModeError");
+		assert_eq!(
+			mismatch,
+			&DurabilityModeError::JournalModeMismatch {
+				requested: "wal",
+				effective: "delete".to_string(),
+			}
+		);
+	}
+
+	#[test]
+	fn verify_synchronous_refuses_mismatch() {
+		assert_eq!(verify_synchronous_code(REQUESTED_SYNCHRONOUS_CODE), Ok(()));
+		let err = verify_synchronous_code(1).unwrap_err();
+		assert_eq!(
+			err,
+			DurabilityModeError::SynchronousMismatch {
+				requested: "FULL",
+				requested_code: 2,
+				effective_code: 1,
+			}
+		);
+		let displayed = err.to_string();
+		assert!(displayed.contains("FULL (2)"), "unexpected display: {}", displayed);
+		assert!(displayed.contains("NORMAL (1)"), "unexpected display: {}", displayed);
 	}
 }
 
