@@ -148,9 +148,8 @@ fn configure_durability(connection: &Connection) -> io::Result<()> {
 		.map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
 
 	// Explicit FULL overrides builds compiled with SQLITE_DEFAULT_WAL_SYNCHRONOUS=1 (NORMAL).
-	connection
-		.pragma_update(Some(DatabaseName::Main), "synchronous", REQUESTED_SYNCHRONOUS_NAME)
-		.map_err(|e| {
+	let main = Some(DatabaseName::Main);
+	connection.pragma_update(main, "synchronous", REQUESTED_SYNCHRONOUS_NAME).map_err(|e| {
 		let msg = format!("Failed to set PRAGMA synchronous={}: {}", REQUESTED_SYNCHRONOUS_NAME, e);
 		io::Error::new(io::ErrorKind::Other, msg)
 	})?;
@@ -1763,6 +1762,16 @@ mod tests {
 			assert_eq!(synchronous, REQUESTED_SYNCHRONOUS_CODE);
 		}
 		assert_eq!(KVStore::read(&store, "ns", "", "k").await.unwrap(), vec![0x2a, 0x2b]);
+
+		KVStore::write(&store, "ns", "", "k2", vec![0x3c]).await.unwrap();
+		let wal_path = PathBuf::from(format!("{}-wal", db_file_path.display()));
+		assert!(wal_path.exists(), "expected WAL sidecar at {}", wal_path.display());
+
+		let second_conn = Connection::open(&db_file_path).unwrap();
+		let persisted_mode: String = second_conn
+			.pragma_query_value(Some(DatabaseName::Main), "journal_mode", |row| row.get(0))
+			.unwrap();
+		assert_eq!(persisted_mode.to_ascii_lowercase(), "wal");
 	}
 
 	#[test]
