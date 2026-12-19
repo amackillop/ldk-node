@@ -449,6 +449,8 @@ typedef enum Event;
 
 typedef enum PaymentReceiveFailureReason;
 
+typedef enum SpliceDiscardReason;
+
 typedef interface HRNResolverConfig;
 
 typedef dictionary HumanReadableNamesConfig;

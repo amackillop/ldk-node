@@ -139,7 +139,8 @@ use connection::ConnectionManager;
 pub use error::Error as NodeError;
 use error::Error;
 pub use event::{
-	Event, PaymentReceiveFailureReason, SpliceFailureReason, SpliceOutput, SpliceParameters,
+	Event, PaymentReceiveFailureReason, SpliceDiscardReason, SpliceFailureReason, SpliceOutput,
+	SpliceParameters,
 };
 use event::{EventHandler, EventQueue};
 use fee_estimator::{

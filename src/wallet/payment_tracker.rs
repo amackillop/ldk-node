@@ -12,6 +12,7 @@ use lightning::ln::types::ChannelId;
 
 use crate::data_store::StorableObject;
 use crate::payment::store::Channel;
+use crate::types::UserSpliceId;
 
 /// One candidate transaction in an interactive-funding (splice) RBF history, holding this node's
 /// share of the funding amount and fee for that candidate. Both are `None` for a candidate this
@@ -35,6 +36,8 @@ pub(crate) struct FundingTxCandidate {
 	/// closes, before the signatures are exchanged — so only such a round may be dropped from the
 	/// history, and only once LDK no longer tracks it.
 	pub awaiting_broadcast: bool,
+	/// The caller-assigned id for this node's contribution to the candidate, if any.
+	pub user_splice_id: Option<UserSpliceId>,
 }
 
 impl_writeable_tlv_based!(FundingTxCandidate, {
@@ -42,6 +45,7 @@ impl_writeable_tlv_based!(FundingTxCandidate, {
 	(2, amount_msat, option),
 	(4, fee_paid_msat, option),
 	(6, awaiting_broadcast, required),
+	(1_000_001, user_splice_id, option), // Fork type; renumber when upstreamed
 });
 
 /// The interactive-funding (splice) part of a [`TrackedOnchainPayment`] entry.
@@ -228,18 +232,21 @@ mod tests {
 				amount_msat: None,
 				fee_paid_msat: None,
 				awaiting_broadcast: false,
+				user_splice_id: None,
 			},
 			FundingTxCandidate {
 				txid: first_txid,
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(1_000),
 				awaiting_broadcast: false,
+				user_splice_id: Some(UserSpliceId(1)),
 			},
 			FundingTxCandidate {
 				txid: rbf_txid,
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(5_000),
 				awaiting_broadcast: false,
+				user_splice_id: Some(UserSpliceId(2)),
 			},
 		];
 
@@ -305,6 +312,7 @@ mod tests {
 			amount_msat: Some(1_000),
 			fee_paid_msat: Some(100),
 			awaiting_broadcast: false,
+			user_splice_id: Some(UserSpliceId(42)),
 		}];
 
 		let encoded = record.encode();
@@ -331,6 +339,7 @@ mod tests {
 			amount_msat: ours.then_some(1_000),
 			fee_paid_msat: ours.then_some(100),
 			awaiting_broadcast: false,
+			user_splice_id: ours.then_some(UserSpliceId(u128::from(txid_byte))),
 		}
 	}
 

@@ -66,7 +66,7 @@ use crate::config::{
 #[cfg(test)]
 use crate::data_store::{KeepAllEntries, KeepLeastRecentlyUsed};
 use crate::data_store::{StorableObject, UpdatableObject};
-use crate::event::{Event, EventQueue};
+use crate::event::{Event, EventQueue, SpliceDiscardReason};
 use crate::fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator};
 use crate::logger::{log_debug, log_error, log_info, log_trace, log_warn, LdkLogger, Logger};
 use crate::payment::store::{Channel, ConfirmationStatus, PaymentDetailsUpdate};
@@ -75,7 +75,9 @@ use crate::payment::{
 	UnspentOutput,
 };
 use crate::runtime::Runtime;
-use crate::types::{Broadcaster, ChannelTxFactsStore, OnchainPaymentTracker, PaymentStore};
+use crate::types::{
+	Broadcaster, ChannelTxFactsStore, OnchainPaymentTracker, PaymentStore, UserSpliceId,
+};
 use crate::wallet::payment_tracker::{tracks_channel, FundingTxCandidate, TrackedOnchainPayment};
 use crate::wallet::provenance::{
 	ChannelLiveness, ChannelTxFacts, ChannelTxFactsRejection, FactsAdmission, FactsRecordOutcome,
@@ -87,6 +89,13 @@ pub(crate) enum OnchainSendAmount {
 	ExactRetainingReserve { amount_sats: u64, cur_anchor_reserve_sats: u64 },
 	AllRetainingReserve { cur_anchor_reserve_sats: u64 },
 	AllDrainingReserve,
+}
+
+/// Discarded splice events and tracker entries whose removal waits until the events are queued.
+#[derive(Default)]
+pub(crate) struct PendingSpliceDiscards {
+	pub(crate) events: Vec<Event>,
+	pub(crate) entries_to_remove: Vec<PaymentId>,
 }
 
 pub(crate) enum FundingAmount {
@@ -252,7 +261,8 @@ impl Wallet {
 		}
 	}
 
-	/// Hands the wallet the node's event queue, where [`Event::OnchainWalletSynced`] is raised.
+	/// Hands the wallet the node's event queue, where [`Event::OnchainWalletSynced`] and
+	/// [`Event::SpliceDiscarded`] are raised.
 	pub(crate) fn set_event_queue(&self, event_queue: Arc<EventQueue<Arc<Logger>>>) {
 		if self.event_queue.set(event_queue).is_err() {
 			debug_assert!(false, "The wallet is handed the event queue once");
@@ -261,10 +271,23 @@ impl Wallet {
 
 	/// Raises `event`, if any. Callers must have updated the payment store for the sync first.
 	async fn report_sync(&self, event: Option<Event>) -> Result<(), Error> {
+		if !self.config.emit_onchain_wallet_synced_events {
+			return Ok(());
+		}
 		match (event, self.event_queue.get()) {
 			(Some(event), Some(event_queue)) => event_queue.add_event(event).await,
 			_ => Ok(()),
 		}
+	}
+
+	async fn queue_events(&self, events: &[Event]) -> Result<(), Error> {
+		let Some(event_queue) = self.event_queue.get() else {
+			return Ok(());
+		};
+		for event in events {
+			event_queue.add_event(event.clone()).await?;
+		}
+		Ok(())
 	}
 
 	/// Records the node's channel outputs for channels not reported by a producer: ones opened
@@ -1456,7 +1479,28 @@ impl Wallet {
 		// record's status rather than by asking again whether the rounds can confirm: the failure
 		// is already recorded, and the graph may no longer contain the round that caused it.
 		let details = match stores.payment(&payment_id).await? {
-			Some(PaymentDetails { status: PaymentStatus::Failed, .. }) => {
+			Some(PaymentDetails { status: PaymentStatus::Failed, kind, .. }) => {
+				if let PaymentKind::Onchain {
+					txid: record_txid,
+					tx_type: Some(TransactionType::InteractiveFunding { channels }),
+					..
+				} = kind
+				{
+					if let Some(channel_id) = entry
+						.funding_channels()
+						.first()
+						.or_else(|| channels.first())
+						.map(|c| c.channel_id)
+					{
+						let discard_events = splice_discard_events_for_candidates(
+							channel_id,
+							entry.candidates(),
+							Some(record_txid),
+							SpliceDiscardReason::Conflicted,
+						);
+						self.queue_events(&discard_events).await?;
+					}
+				}
 				stores.remove_tracked_payment(&payment_id).await?;
 				log_info!(
 					self.logger,
@@ -1469,16 +1513,20 @@ impl Wallet {
 			_ => return Ok(false),
 		};
 		let (conflicting_txids, candidates) = (&entry.conflicting_txids, entry.candidates());
-		let record_txid = match details.kind {
+		let (record_txid, interactive_channel_id) = match &details.kind {
 			PaymentKind::Onchain {
 				txid,
 				status: ConfirmationStatus::Unconfirmed,
-				tx_type:
-					Some(
-						TransactionType::Funding { .. }
-						| TransactionType::InteractiveFunding { .. },
-					),
-			} => txid,
+				tx_type: Some(TransactionType::Funding { .. }),
+			} => (*txid, None),
+			PaymentKind::Onchain {
+				txid,
+				status: ConfirmationStatus::Unconfirmed,
+				tx_type: Some(TransactionType::InteractiveFunding { channels }),
+			} => (
+				*txid,
+				entry.funding_channels().first().or_else(|| channels.first()).map(|c| c.channel_id),
+			),
 			_ => return Ok(false),
 		};
 
@@ -1520,8 +1568,23 @@ impl Wallet {
 			return Ok(false);
 		}
 
-		let outcome =
-			self.fail_unconfirmed_funding_payment_locked(&stores, payment_id, record_txid).await?;
+		let discard_events = interactive_channel_id
+			.map(|channel_id| {
+				splice_discard_events_for_candidates(
+					channel_id,
+					candidates,
+					Some(record_txid),
+					SpliceDiscardReason::Conflicted,
+				)
+			})
+			.unwrap_or_default();
+		let outcome = self
+			.fail_unconfirmed_funding_payment_locked(&stores, payment_id, record_txid, false)
+			.await?;
+		if outcome != FundingPaymentFailure::MovedOn {
+			self.queue_events(&discard_events).await?;
+			stores.remove_tracked_payment(&payment_id).await?;
+		}
 		match outcome {
 			FundingPaymentFailure::Failed => {
 				log_info!(
@@ -1538,12 +1601,14 @@ impl Wallet {
 	}
 
 	/// Fails the funding payment `payment_id` while its record still waits on the unconfirmed
-	/// funding transaction `record_txid`, and removes its pending entry, reporting what it did. As
-	/// with graduation, the decision is made from the live record and only the status is written.
-	/// A record already `Failed` — a prior pass whose entry removal was lost to a crash — still
-	/// matches, no-ops the update, and gets its lingering entry removed.
+	/// funding transaction `record_txid`, reporting what it did. As with graduation, the decision
+	/// is made from the live record and only the status is written. A record already `Failed` — a
+	/// prior pass whose event or entry removal was lost to a crash — still matches and reports
+	/// `EntryRemoved`. When `remove_entry` is false, the caller removes the tracked entry once any
+	/// `SpliceDiscarded` events are persisted.
 	async fn fail_unconfirmed_funding_payment_locked(
 		&self, stores: &PaymentStoresGuard<'_>, payment_id: PaymentId, record_txid: Txid,
+		remove_entry: bool,
 	) -> Result<FundingPaymentFailure, Error> {
 		let mut outcome = FundingPaymentFailure::MovedOn;
 		stores
@@ -1574,10 +1639,25 @@ impl Wallet {
 				}
 			})
 			.await?;
-		if outcome != FundingPaymentFailure::MovedOn {
+		if remove_entry && outcome != FundingPaymentFailure::MovedOn {
 			stores.remove_tracked_payment(&payment_id).await?;
 		}
 		Ok(outcome)
+	}
+
+	/// Removes tracker entries whose `SpliceDiscarded` events have already been persisted to the
+	/// event queue.
+	pub(crate) async fn finish_discarded_entries(
+		&self, entries_to_remove: &[PaymentId],
+	) -> Result<(), Error> {
+		if entries_to_remove.is_empty() {
+			return Ok(());
+		}
+		let stores = self.payment_stores.lock().await;
+		for payment_id in entries_to_remove {
+			stores.remove_tracked_payment(payment_id).await?;
+		}
+		Ok(())
 	}
 
 	/// Resolves the funding payments of the closed channel `channel_id`, whose monitor settled on
@@ -1601,23 +1681,37 @@ impl Wallet {
 	pub(crate) async fn resolve_closed_channel_splice_rounds(
 		&self, channel_id: ChannelId, tracked_rounds: &[Txid],
 	) -> Result<(), Error> {
+		let discards = self
+			.prepare_closed_channel_splice_round_discards(channel_id, tracked_rounds, true)
+			.await?;
+		self.queue_events(&discards.events).await?;
+		self.finish_discarded_entries(&discards.entries_to_remove).await
+	}
+
+	/// Resolves a closed channel's funding payments and returns any `SpliceDiscarded` events and
+	/// tracker entries whose removal must wait until the caller persists the events atomically
+	/// after `Event::ChannelClosed`.
+	pub(crate) async fn prepare_closed_channel_splice_round_discards(
+		&self, channel_id: ChannelId, tracked_rounds: &[Txid], emit_abandoned: bool,
+	) -> Result<PendingSpliceDiscards, Error> {
 		// Serialize with the other funding-record writers, which all hold this lock from their
 		// reads through their last write.
 		let stores = self.payment_stores.lock().await;
-		self.resolve_closed_channel_splice_rounds_locked(&stores, channel_id, tracked_rounds).await
-	}
-
-	/// [`Self::resolve_closed_channel_splice_rounds`] for a caller already holding the
-	/// funding-record writers' lock.
-	async fn resolve_closed_channel_splice_rounds_locked(
-		&self, stores: &PaymentStoresGuard<'_>, channel_id: ChannelId, tracked_rounds: &[Txid],
-	) -> Result<(), Error> {
-		self.drop_abandoned_splice_rounds_locked(stores, channel_id, tracked_rounds).await?;
+		let mut discards = PendingSpliceDiscards::default();
+		self.drop_abandoned_splice_rounds_locked(
+			&stores,
+			channel_id,
+			tracked_rounds,
+			emit_abandoned,
+			Some(&mut discards.events),
+		)
+		.await?;
 		self.fail_funding_payments_without_tracked_round_locked(
-			stores,
+			&stores,
 			channel_id,
 			tracked_rounds,
 			FundingResolution::Close,
+			&mut discards,
 		)
 		.await?;
 		// Logged whatever the two passes found: a payment graduated by a sync running alongside
@@ -1629,31 +1723,34 @@ impl Wallet {
 			channel_id,
 			tracked_rounds.len(),
 		);
-		Ok(())
+		Ok(discards)
 	}
 
 	/// Fails every funding payment of `channel_id` still waiting on an unconfirmed splice round
 	/// while its record lists no round of ours that is among `tracked_rounds` or was promoted to
-	/// the channel's funding (see [`Self::resolve_promoted_splice_round`]), removing its pending
-	/// entry; a payment with such a round is left as it is. The rounds of ours are the candidates
-	/// recorded with a stake, and the record's own transaction only when the candidates do not list
-	/// it, as for a record from before candidates were tracked: a recorded candidate counts by its
-	/// stake alone, whichever round the record points at. A payment that moved on — its round
-	/// confirmed, or it was failed already — is not touched beyond the entry a failure cut short
-	/// left behind. An entry without a record yet — wallet sync never observed a transaction of its
-	/// splice — is failed on the same terms, under a record written for it then from the share of
-	/// its newest round of ours the signing recorded, and removed; it is removed without one when
-	/// that round moved no wallet funds and so has no share on record. `resolution` is the occasion
-	/// the log lines report.
+	/// the channel's funding (see [`Self::resolve_promoted_splice_round`]), recording its
+	/// `SpliceDiscarded` events and tracker entry id in `discards`; a payment with such a round is
+	/// left as it is. The rounds of ours are the candidates recorded with a stake, and the
+	/// record's own transaction only when the candidates do not list it, as for a record from
+	/// before candidates were tracked: a recorded candidate counts by its stake alone, whichever
+	/// round the record points at. A payment that moved on — its round confirmed, or it was failed
+	/// already — is not touched beyond the entry a failure cut short left behind. An entry without
+	/// a record yet — wallet sync never observed a transaction of its splice — is failed on the
+	/// same terms, under a record written for it then from the share of its newest round of ours
+	/// the signing recorded; it has no record written when that round moved no wallet funds and so
+	/// has no share on record. `resolution` is the occasion the log lines report.
 	async fn fail_funding_payments_without_tracked_round_locked(
 		&self, stores: &PaymentStoresGuard<'_>, channel_id: ChannelId, tracked_rounds: &[Txid],
-		resolution: FundingResolution,
+		resolution: FundingResolution, discards: &mut PendingSpliceDiscards,
 	) -> Result<(), Error> {
-		let occasion = match resolution {
-			FundingResolution::Close => format!("of closed channel {}", channel_id),
-			FundingResolution::Promotion(promoted) => {
-				format!("of channel {} once splice round {} locked", channel_id, promoted)
+		let (occasion, discard_reason) = match resolution {
+			FundingResolution::Close => {
+				(format!("of closed channel {}", channel_id), SpliceDiscardReason::ChannelClosed)
 			},
+			FundingResolution::Promotion(promoted) => (
+				format!("of channel {} once splice round {} locked", channel_id, promoted),
+				SpliceDiscardReason::Superseded,
+			),
 		};
 		let entries = stores.tracked_payments(|entry| tracks_channel(entry, channel_id)).await;
 		for entry in entries {
@@ -1715,8 +1812,15 @@ impl Wallet {
 							.and_then(|facts| facts.local_figures),
 						None => None,
 					};
+					let discard_events = splice_discard_events_for_candidates(
+						channel_id,
+						entry.candidates(),
+						None,
+						discard_reason,
+					);
 					let (Some(newest_round), Some(figures)) = (newest_round, figures) else {
-						stores.remove_tracked_payment(&payment_id).await?;
+						discards.events.extend(discard_events);
+						discards.entries_to_remove.push(payment_id);
 						log_info!(
 							self.logger,
 							"Removed the entry of unobserved funding payment {} {} without a record: no round of ours with a share on record",
@@ -1740,7 +1844,8 @@ impl Wallet {
 						PaymentStatus::Failed,
 					);
 					stores.insert_or_update_payment(failed).await?;
-					stores.remove_tracked_payment(&payment_id).await?;
+					discards.events.extend(discard_events);
+					discards.entries_to_remove.push(payment_id);
 					log_info!(
 						self.logger,
 						"Failed unobserved funding payment {} {} under splice round {}: no round of ours can confirm",
@@ -1790,11 +1895,19 @@ impl Wallet {
 				);
 				continue;
 			}
+			let discard_events = splice_discard_events_for_candidates(
+				channel_id,
+				entry.candidates(),
+				Some(record_txid),
+				discard_reason,
+			);
 			match self
-				.fail_unconfirmed_funding_payment_locked(stores, payment_id, record_txid)
+				.fail_unconfirmed_funding_payment_locked(stores, payment_id, record_txid, false)
 				.await?
 			{
 				FundingPaymentFailure::Failed => {
+					discards.events.extend(discard_events);
+					discards.entries_to_remove.push(payment_id);
 					log_info!(
 						self.logger,
 						"Failed funding payment {} {}: no round of ours can confirm",
@@ -1803,6 +1916,8 @@ impl Wallet {
 					);
 				},
 				FundingPaymentFailure::EntryRemoved => {
+					discards.events.extend(discard_events);
+					discards.entries_to_remove.push(payment_id);
 					log_info!(
 						self.logger,
 						"Removed the lingering entry of failed funding payment {} {}",
@@ -1849,13 +1964,28 @@ impl Wallet {
 	/// failed: a round this node did not contribute to has locked, so our rounds cannot
 	/// confirm anymore. A replayed event finds the promoted round recorded and keeps its payment
 	/// whatever LDK tracks by then.
+	#[cfg(test)]
 	pub(crate) async fn resolve_promoted_splice_round(
 		&self, channel_id: ChannelId, promoted: Txid, tracked_rounds: Option<&[Txid]>,
 	) -> Result<(), Error> {
+		let discards = self
+			.prepare_promoted_splice_round_discards(channel_id, promoted, tracked_rounds)
+			.await?;
+		self.queue_events(&discards.events).await?;
+		self.finish_discarded_entries(&discards.entries_to_remove).await
+	}
+
+	/// Resolves a promoted splice round's funding payments and returns any `SpliceDiscarded`
+	/// events and tracker entries whose removal must wait until the caller persists the events
+	/// atomically after `Event::ChannelReady`.
+	pub(crate) async fn prepare_promoted_splice_round_discards(
+		&self, channel_id: ChannelId, promoted: Txid, tracked_rounds: Option<&[Txid]>,
+	) -> Result<PendingSpliceDiscards, Error> {
 		// Serialize with the other funding-record writers, which all hold this lock from their
 		// reads through their last write.
 		let stores = self.payment_stores.lock().await;
 		self.record_locked_splice_round_locked(&stores, channel_id, promoted).await?;
+		let mut discards = PendingSpliceDiscards::default();
 		let tracked_rounds = match tracked_rounds {
 			Some(tracked_rounds) => tracked_rounds,
 			None => {
@@ -1866,17 +1996,25 @@ impl Wallet {
 					channel_id,
 					promoted,
 				);
-				return Ok(());
+				return Ok(discards);
 			},
 		};
 		// The drop goes first: a round nothing broadcast is taken back rather than failed, and
 		// the payment recorded for it alone goes with it.
-		self.drop_abandoned_splice_rounds_locked(&stores, channel_id, tracked_rounds).await?;
+		self.drop_abandoned_splice_rounds_locked(
+			&stores,
+			channel_id,
+			tracked_rounds,
+			true,
+			Some(&mut discards.events),
+		)
+		.await?;
 		self.fail_funding_payments_without_tracked_round_locked(
 			&stores,
 			channel_id,
 			tracked_rounds,
 			FundingResolution::Promotion(promoted),
+			&mut discards,
 		)
 		.await?;
 		log_debug!(
@@ -1887,7 +2025,7 @@ impl Wallet {
 			promoted,
 			tracked_rounds.len(),
 		);
-		Ok(())
+		Ok(discards)
 	}
 
 	/// Records that LDK promoted the splice round `txid` to the funding of `channel_id` in the
@@ -3348,11 +3486,17 @@ impl Wallet {
 			.iter()
 			.map(|candidate| {
 				let aggregate = aggregate_local_stakes(candidate);
+				let user_splice_id = candidate
+					.channels
+					.iter()
+					.find_map(|c| c.contribution.as_ref().and_then(|c| c.user_splice_id()))
+					.map(UserSpliceId);
 				FundingTxCandidate {
 					txid: candidate.txid,
 					amount_msat: aggregate.amount_msat,
 					fee_paid_msat: aggregate.fee_paid_msat,
 					awaiting_broadcast: false,
+					user_splice_id,
 				}
 			})
 			.collect();
@@ -3665,18 +3809,28 @@ impl Wallet {
 	/// round of the counterparty's alone: the remaining rounds lose their attribution to it and the
 	/// entry its history, and wallet sync records the rounds from its own view.
 	pub(crate) async fn drop_abandoned_splice_rounds(
-		&self, channel_id: ChannelId, tracked_rounds: &[Txid],
+		&self, channel_id: ChannelId, tracked_rounds: &[Txid], emit_discarded: bool,
 	) -> Result<(), Error> {
 		// Serialize with the other funding-record writers, which all hold this lock from their
 		// reads through their last write.
 		let stores = self.payment_stores.lock().await;
-		self.drop_abandoned_splice_rounds_locked(&stores, channel_id, tracked_rounds).await
+		self.drop_abandoned_splice_rounds_locked(
+			&stores,
+			channel_id,
+			tracked_rounds,
+			emit_discarded,
+			None,
+		)
+		.await
 	}
 
 	/// [`Self::drop_abandoned_splice_rounds`] for a caller already holding the funding-record
-	/// writers' lock.
+	/// writers' lock. When `collect_events` is `Some`, any `SpliceDiscarded` events are appended
+	/// there for the caller to persist after its primary event; otherwise they are queued directly
+	/// before mutating or removing the tracker entry.
 	async fn drop_abandoned_splice_rounds_locked(
 		&self, stores: &PaymentStoresGuard<'_>, channel_id: ChannelId, tracked_rounds: &[Txid],
+		emit_discarded: bool, mut collect_events: Option<&mut Vec<Event>>,
 	) -> Result<(), Error> {
 		let entries = stores
 			.tracked_payments(|entry| {
@@ -3702,6 +3856,16 @@ impl Wallet {
 				continue;
 			}
 			let abandoned_txids: Vec<Txid> = abandoned.iter().map(|c| c.txid).collect();
+			let discard_events = if emit_discarded {
+				splice_discard_events_for_candidates(
+					channel_id,
+					&abandoned,
+					None,
+					SpliceDiscardReason::Abandoned,
+				)
+			} else {
+				Vec::new()
+			};
 			// The record's transaction and figures are only handed back while they still describe
 			// an abandoned round; a record wallet sync has since moved on is left as it stands,
 			// and only its history shrinks.
@@ -3724,6 +3888,11 @@ impl Wallet {
 			if entry.txid.is_none() {
 				if handed_back.is_none() {
 					self.withdraw_unshared_attributions(&entry, payment_id).await?;
+				}
+				if let Some(collected) = collect_events.as_deref_mut() {
+					collected.extend(discard_events);
+				} else {
+					self.queue_events(&discard_events).await?;
 				}
 				let mut emptied = false;
 				stores
@@ -3789,6 +3958,11 @@ impl Wallet {
 						// for the same reason.
 						stores.remove_payment(&payment_id).await?;
 						self.withdraw_unshared_attributions(&entry, payment_id).await?;
+						if let Some(collected) = collect_events.as_deref_mut() {
+							collected.extend(discard_events);
+						} else {
+							self.queue_events(&discard_events).await?;
+						}
 						stores.remove_tracked_payment(&payment_id).await?;
 						log_debug!(
 							self.logger,
@@ -3830,6 +4004,11 @@ impl Wallet {
 					payment_id,
 					abandoned_txids,
 				);
+			}
+			if let Some(collected) = collect_events.as_deref_mut() {
+				collected.extend(discard_events);
+			} else {
+				self.queue_events(&discard_events).await?;
 			}
 			stores
 				.mutate_tracked_payment(&payment_id, |existing| {
@@ -3924,7 +4103,7 @@ impl Wallet {
 				);
 				continue;
 			};
-			self.drop_abandoned_splice_rounds(channel_id, &rounds).await?;
+			self.drop_abandoned_splice_rounds(channel_id, &rounds, true).await?;
 		}
 		Ok(())
 	}
@@ -4857,6 +5036,36 @@ pub(crate) fn closed_channel_tracked_rounds(
 		}
 	}
 	tracked_rounds
+}
+
+/// Builds [`Event::SpliceDiscarded`] events for every candidate in `candidates` that this node
+/// contributed to, falling back to `fallback_txid` when no candidate lists it (pre-candidate
+/// records).
+fn splice_discard_events_for_candidates(
+	channel_id: ChannelId, candidates: &[FundingTxCandidate], fallback_txid: Option<Txid>,
+	reason: SpliceDiscardReason,
+) -> Vec<Event> {
+	let mut events: Vec<Event> = candidates
+		.iter()
+		.filter(|candidate| candidate.amount_msat.is_some())
+		.map(|candidate| Event::SpliceDiscarded {
+			channel_id,
+			txid: Some(candidate.txid),
+			reason,
+			user_splice_id: candidate.user_splice_id,
+		})
+		.collect();
+	if let Some(txid) = fallback_txid {
+		if !candidates.iter().any(|candidate| candidate.txid == txid) {
+			events.push(Event::SpliceDiscarded {
+				channel_id,
+				txid: Some(txid),
+				reason,
+				user_splice_id: None,
+			});
+		}
+	}
+	events
 }
 
 /// The occasion on which [`Wallet::fail_funding_payments_without_tracked_round_locked`] resolves
@@ -7881,7 +8090,7 @@ mod tests {
 		let id = wallet.find_payment_by_txid(txid).await.unwrap().expect("id");
 		let other_id = wallet.find_payment_by_txid(other_txid).await.unwrap().expect("other id");
 
-		wallet.drop_abandoned_splice_rounds(channel_id, &[]).await.unwrap();
+		wallet.drop_abandoned_splice_rounds(channel_id, &[], true).await.unwrap();
 
 		assert!(record_of(&wallet, &id).await.is_none());
 		assert!(entry_of(&wallet, &id).await.is_none());
@@ -7924,7 +8133,7 @@ mod tests {
 		let payment = record_of(&wallet, &id).await.expect("payment");
 		assert!(matches!(payment.kind, PaymentKind::Onchain { txid: t, .. } if t == bump_txid));
 
-		wallet.drop_abandoned_splice_rounds(channel_id, &[txid]).await.unwrap();
+		wallet.drop_abandoned_splice_rounds(channel_id, &[txid], true).await.unwrap();
 
 		let record = entry_of(&wallet, &id).await.expect("record");
 		assert_eq!(record.candidates().iter().map(|c| c.txid).collect::<Vec<_>>(), vec![txid]);
@@ -7958,7 +8167,7 @@ mod tests {
 		assert!(wallet.inner.lock().unwrap().get_tx(txid).is_none(), "evicted: not canonical");
 		let id = wallet.find_payment_by_txid(txid).await.unwrap().expect("id");
 
-		wallet.drop_abandoned_splice_rounds(channel_id, &[]).await.unwrap();
+		wallet.drop_abandoned_splice_rounds(channel_id, &[], true).await.unwrap();
 
 		let record = entry_of(&wallet, &id).await.expect("record");
 		assert_eq!(record.candidates().iter().map(|c| c.txid).collect::<Vec<_>>(), vec![txid]);
@@ -7997,7 +8206,7 @@ mod tests {
 		);
 		wallet.record_signed_funding(&bump_tx, &bump_candidates).await.unwrap();
 
-		wallet.drop_abandoned_splice_rounds(channel_id, &[]).await.unwrap();
+		wallet.drop_abandoned_splice_rounds(channel_id, &[], true).await.unwrap();
 
 		let record = entry_of(&wallet, &id).await.expect("record");
 		assert_eq!(record.candidates().iter().map(|c| c.txid).collect::<Vec<_>>(), vec![txid]);
@@ -8031,7 +8240,7 @@ mod tests {
 		let id = wallet.find_payment_by_txid(prior_txid).await.unwrap().expect("id");
 		assert!(record_of(&wallet, &id).await.is_some());
 
-		wallet.drop_abandoned_splice_rounds(channel_id, &[prior_txid]).await.unwrap();
+		wallet.drop_abandoned_splice_rounds(channel_id, &[prior_txid], true).await.unwrap();
 
 		assert!(record_of(&wallet, &id).await.is_none());
 		assert!(entry_of(&wallet, &id).await.is_none());
@@ -8068,7 +8277,7 @@ mod tests {
 		assert_eq!(id, observed_id);
 		assert_eq!(wallet.find_payment_by_txid(counterparty_txid).await.unwrap(), Some(id));
 
-		wallet.drop_abandoned_splice_rounds(channel_id, &[counterparty_txid]).await.unwrap();
+		wallet.drop_abandoned_splice_rounds(channel_id, &[counterparty_txid], true).await.unwrap();
 
 		let kept = record_of(&wallet, &id).await.expect("kept");
 		assert_eq!(kept.amount_msat, observed.amount_msat);
@@ -8143,7 +8352,7 @@ mod tests {
 		wallet.record_signed_funding(&tx, &candidates).await.unwrap();
 		assert_eq!(wallet.find_payment_by_txid(tx.compute_txid()).await.unwrap(), Some(id));
 
-		wallet.drop_abandoned_splice_rounds(channel_id, &[counterparty_txid]).await.unwrap();
+		wallet.drop_abandoned_splice_rounds(channel_id, &[counterparty_txid], true).await.unwrap();
 
 		let entry = entry_of(&wallet, &id).await.expect("entry");
 		assert!(entry.candidates().is_empty());
@@ -8208,7 +8417,10 @@ mod tests {
 		assert_eq!(replaced.fee_paid_msat, fee_paid_msat);
 		assert!(matches!(replaced.kind, PaymentKind::Onchain { txid, .. } if txid == second_txid));
 
-		wallet.drop_abandoned_splice_rounds(channel_id, &[first_txid, second_txid]).await.unwrap();
+		wallet
+			.drop_abandoned_splice_rounds(channel_id, &[first_txid, second_txid], true)
+			.await
+			.unwrap();
 
 		for txid in [first_txid, second_txid] {
 			assert!(wallet
@@ -8303,7 +8515,7 @@ mod tests {
 		let id = wallet.find_payment_by_txid(tx.compute_txid()).await.unwrap().expect("id");
 		assert_eq!(wallet.find_payment_by_txid(counterparty_txid).await.unwrap(), Some(id));
 
-		wallet.drop_abandoned_splice_rounds(channel_id, &[counterparty_txid]).await.unwrap();
+		wallet.drop_abandoned_splice_rounds(channel_id, &[counterparty_txid], true).await.unwrap();
 
 		assert!(entry_of(&wallet, &id).await.is_none());
 		assert!(wallet
@@ -8372,7 +8584,7 @@ mod tests {
 				if t == txid
 		));
 
-		wallet.drop_abandoned_splice_rounds(channel_id, &[txid]).await.unwrap();
+		wallet.drop_abandoned_splice_rounds(channel_id, &[txid], true).await.unwrap();
 
 		assert_eq!(record_of(&wallet, &id).await, Some(payment.clone()));
 		let record = entry_of(&wallet, &id).await.expect("record");
@@ -8406,7 +8618,7 @@ mod tests {
 		wallet.payment_stores.payment_store().update(moved_on).await.unwrap();
 		let payment = record_of(&wallet, &id).await.expect("payment");
 
-		wallet.drop_abandoned_splice_rounds(channel_id, &[]).await.unwrap();
+		wallet.drop_abandoned_splice_rounds(channel_id, &[], true).await.unwrap();
 
 		assert_eq!(record_of(&wallet, &id).await, Some(payment.clone()));
 		let record = entry_of(&wallet, &id).await.expect("record");
@@ -8433,7 +8645,7 @@ mod tests {
 		wallet.payment_stores.payment_store().remove(&id).await.unwrap();
 		assert!(entry_of(&wallet, &id).await.is_some());
 
-		wallet.drop_abandoned_splice_rounds(channel_id, &[]).await.unwrap();
+		wallet.drop_abandoned_splice_rounds(channel_id, &[], true).await.unwrap();
 
 		assert!(entry_of(&wallet, &id).await.is_none());
 	}
@@ -8477,7 +8689,7 @@ mod tests {
 		let entry = entry_of(&wallet, &id).await.expect("entry");
 		assert_eq!(entry.txid, Some(bump_txid));
 
-		wallet.drop_abandoned_splice_rounds(channel_id, &[txid]).await.unwrap();
+		wallet.drop_abandoned_splice_rounds(channel_id, &[txid], true).await.unwrap();
 
 		let entry = entry_of(&wallet, &id).await.expect("entry");
 		assert_eq!(entry.candidates().iter().map(|c| c.txid).collect::<Vec<_>>(), vec![txid]);
@@ -8687,7 +8899,7 @@ mod tests {
 		update.status = Some(PaymentStatus::Succeeded);
 		wallet.payment_stores.payment_store().update(update).await.unwrap();
 
-		wallet.drop_abandoned_splice_rounds(channel_id, &[txid]).await.unwrap();
+		wallet.drop_abandoned_splice_rounds(channel_id, &[txid], true).await.unwrap();
 
 		let payment = record_of(&wallet, &id).await.expect("payment");
 		assert_eq!(payment.status, PaymentStatus::Succeeded);
@@ -9172,18 +9384,21 @@ mod tests {
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(500),
 				awaiting_broadcast: false,
+				user_splice_id: None,
 			},
 			FundingTxCandidate {
 				txid: txid2,
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(600),
 				awaiting_broadcast: false,
+				user_splice_id: None,
 			},
 			FundingTxCandidate {
 				txid: txid3,
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(700),
 				awaiting_broadcast: false,
+				user_splice_id: None,
 			},
 		];
 		let details = interactive_funding_details(payment_id, txid3, Some(1_000_000), Some(700));
@@ -9381,6 +9596,7 @@ mod tests {
 			amount_msat: Some(1_000_000),
 			fee_paid_msat: Some(500),
 			awaiting_broadcast: false,
+			user_splice_id: None,
 		}];
 		let details =
 			interactive_funding_details(payment_id, splice_txid, Some(1_000_000), Some(500));
@@ -9476,6 +9692,7 @@ mod tests {
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(500),
 				awaiting_broadcast: false,
+				user_splice_id: None,
 			}];
 			let details =
 				interactive_funding_details(payment_id, splice_txid, Some(1_000_000), Some(500));
@@ -9576,6 +9793,7 @@ mod tests {
 			amount_msat: Some(1_000_000),
 			fee_paid_msat: Some(500),
 			awaiting_broadcast: false,
+			user_splice_id: None,
 		}];
 		let details =
 			interactive_funding_details(payment_id, splice_txid, Some(1_000_000), Some(500));
@@ -9638,12 +9856,14 @@ mod tests {
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(500),
 				awaiting_broadcast: false,
+				user_splice_id: None,
 			},
 			FundingTxCandidate {
 				txid: second_txid,
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(600),
 				awaiting_broadcast: false,
+				user_splice_id: None,
 			},
 		];
 		let details =
@@ -9712,12 +9932,14 @@ mod tests {
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(500),
 				awaiting_broadcast: false,
+				user_splice_id: None,
 			},
 			FundingTxCandidate {
 				txid: second_txid,
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(600),
 				awaiting_broadcast: false,
+				user_splice_id: None,
 			},
 		];
 		let details =
@@ -9780,12 +10002,14 @@ mod tests {
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(500),
 				awaiting_broadcast: false,
+				user_splice_id: None,
 			},
 			FundingTxCandidate {
 				txid: second_txid,
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(600),
 				awaiting_broadcast: false,
+				user_splice_id: None,
 			},
 		];
 		let details =
@@ -9859,12 +10083,14 @@ mod tests {
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(500),
 				awaiting_broadcast: false,
+				user_splice_id: None,
 			},
 			FundingTxCandidate {
 				txid: bumped_txid,
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(600),
 				awaiting_broadcast: false,
+				user_splice_id: None,
 			},
 		];
 		let details =
@@ -9908,6 +10134,7 @@ mod tests {
 			amount_msat: Some(1_000_000),
 			fee_paid_msat: Some(500),
 			awaiting_broadcast: false,
+			user_splice_id: None,
 		}];
 		let details =
 			interactive_funding_details(payment_id, splice_txid, Some(1_000_000), Some(500));
@@ -9951,12 +10178,14 @@ mod tests {
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(500),
 				awaiting_broadcast: false,
+				user_splice_id: None,
 			},
 			FundingTxCandidate {
 				txid: live_candidate_txid,
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(600),
 				awaiting_broadcast: false,
+				user_splice_id: None,
 			},
 		];
 		let details =
@@ -10011,6 +10240,7 @@ mod tests {
 			amount_msat: Some(1_000_000),
 			fee_paid_msat: Some(500),
 			awaiting_broadcast: false,
+			user_splice_id: None,
 		}];
 		let mut entry = entry_for(&snapshot, vec![close_txid]);
 		entry.funding.get_or_insert_with(Default::default).rounds = candidates;
@@ -10063,6 +10293,7 @@ mod tests {
 			amount_msat: Some(1_000_000),
 			fee_paid_msat: Some(500),
 			awaiting_broadcast: false,
+			user_splice_id: None,
 		}];
 		let mut entry = entry_for(&snapshot, vec![close_txid]);
 		entry.funding.get_or_insert_with(Default::default).rounds = candidates;
@@ -10306,6 +10537,7 @@ mod tests {
 			amount_msat: Some(1_000_000),
 			fee_paid_msat: Some(500),
 			awaiting_broadcast: false,
+			user_splice_id: None,
 		}];
 		let mut details =
 			interactive_funding_details(payment_id, splice_txid, Some(1_000_000), Some(500));
@@ -10351,6 +10583,7 @@ mod tests {
 			amount_msat: Some(1_000_000),
 			fee_paid_msat: Some(500),
 			awaiting_broadcast: false,
+			user_splice_id: None,
 		}];
 		let details = interactive_funding_details(funding_id, txid1, Some(1_000_000), Some(500));
 		record_funding_payment(&wallet, details, round1).await.unwrap();
@@ -10376,12 +10609,14 @@ mod tests {
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(500),
 				awaiting_broadcast: false,
+				user_splice_id: None,
 			},
 			FundingTxCandidate {
 				txid: txid2,
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(400),
 				awaiting_broadcast: false,
+				user_splice_id: None,
 			},
 		];
 		let details = interactive_funding_details(funding_id, txid2, Some(1_000_000), Some(400));
@@ -10443,12 +10678,14 @@ mod tests {
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(500),
 				awaiting_broadcast: false,
+				user_splice_id: None,
 			},
 			FundingTxCandidate {
 				txid: txid2,
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(400),
 				awaiting_broadcast: false,
+				user_splice_id: None,
 			},
 		];
 		let details = interactive_funding_details(funding_id, txid2, Some(1_000_000), Some(400));
@@ -10510,12 +10747,14 @@ mod tests {
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(500),
 				awaiting_broadcast: false,
+				user_splice_id: None,
 			},
 			FundingTxCandidate {
 				txid: txid2,
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(400),
 				awaiting_broadcast: false,
+				user_splice_id: None,
 			},
 		];
 		let details = interactive_funding_details(funding_id, txid2, Some(1_000_000), Some(400));
@@ -10551,6 +10790,7 @@ mod tests {
 			amount_msat: Some(1_000_000),
 			fee_paid_msat: Some(500),
 			awaiting_broadcast: false,
+			user_splice_id: None,
 		}];
 		let details = interactive_funding_details(funding_id, txid1, Some(1_000_000), Some(500));
 		record_funding_payment(&wallet, details, round1).await.unwrap();
@@ -10574,12 +10814,14 @@ mod tests {
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(500),
 				awaiting_broadcast: false,
+				user_splice_id: None,
 			},
 			FundingTxCandidate {
 				txid: txid2,
 				amount_msat: Some(1_000_000),
 				fee_paid_msat: Some(400),
 				awaiting_broadcast: false,
+				user_splice_id: None,
 			},
 		];
 		let details = interactive_funding_details(funding_id, txid2, Some(1_000_000), Some(400));
@@ -11949,7 +12191,7 @@ mod tests {
 		// The listed channel's pending rounds and funding, as LDK still reports them.
 		let tracked_rounds = [first_txid, bump_txid, funding_txid];
 		for _ in 0..2 {
-			wallet.drop_abandoned_splice_rounds(channel_id, &tracked_rounds).await.unwrap();
+			wallet.drop_abandoned_splice_rounds(channel_id, &tracked_rounds, true).await.unwrap();
 		}
 		let payment = record_of(&wallet, &id).await.expect("the record stays");
 		assert_eq!(payment.status, PaymentStatus::Pending);
@@ -13136,6 +13378,7 @@ mod tests {
 			amount_msat: Some(1_000),
 			fee_paid_msat: Some(10),
 			awaiting_broadcast: false,
+			user_splice_id: None,
 		}];
 		wallet.payment_stores.payment_tracker().insert(entry).await.unwrap();
 
@@ -14514,5 +14757,167 @@ mod tests {
 		let still_free = wallet.confirmed_funding_inputs_for(&[op_b]).unwrap();
 		assert_eq!(still_free.len(), 1);
 		assert_eq!(still_free[0].outpoint(), op_b);
+	}
+
+	fn attach_event_queue(store: &Arc<DynStore>, wallet: &Wallet) -> Arc<EventQueue<Arc<Logger>>> {
+		let queue = Arc::new(EventQueue::new(Arc::clone(store), Arc::clone(&wallet.logger)));
+		wallet.set_event_queue(Arc::clone(&queue));
+		queue
+	}
+
+	#[tokio::test]
+	async fn splice_discarded_emitted_on_closed_channel_and_superseded_round() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let queue = attach_event_queue(&store, &wallet);
+		let (_, channel_id) = test_counterparty_and_channel();
+		let (tx, contribution) = splice_out_round(&wallet, 1, 500_000, 300);
+		let contribution = contribution.with_user_splice_id(11);
+		let txid = tx.compute_txid();
+		let _ = record_broadcast_rounds(&wallet, &tx, &[(txid, Some(contribution))]).await;
+
+		wallet.resolve_closed_channel_splice_rounds(channel_id, &[]).await.unwrap();
+		assert_eq!(
+			queue.next_event(),
+			Some(Event::SpliceDiscarded {
+				channel_id,
+				txid: Some(txid),
+				reason: SpliceDiscardReason::ChannelClosed,
+				user_splice_id: Some(UserSpliceId(11)),
+			})
+		);
+		queue.event_handled().await.unwrap();
+		assert_eq!(queue.next_event(), None);
+
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let queue = attach_event_queue(&store, &wallet);
+		let (tx, contribution) = splice_out_round(&wallet, 2, 500_000, 300);
+		let contribution = contribution.with_user_splice_id(12);
+		let txid = tx.compute_txid();
+		let sibling = Txid::from_byte_array([0xaa; 32]);
+		let _ = record_broadcast_rounds(&wallet, &tx, &[(txid, Some(contribution))]).await;
+
+		wallet.resolve_promoted_splice_round(channel_id, sibling, Some(&[sibling])).await.unwrap();
+		assert_eq!(
+			queue.next_event(),
+			Some(Event::SpliceDiscarded {
+				channel_id,
+				txid: Some(txid),
+				reason: SpliceDiscardReason::Superseded,
+				user_splice_id: Some(UserSpliceId(12)),
+			})
+		);
+		queue.event_handled().await.unwrap();
+		assert_eq!(queue.next_event(), None);
+	}
+
+	#[tokio::test]
+	async fn splice_discarded_emitted_on_abandoned_round_unless_suppressed() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let queue = attach_event_queue(&store, &wallet);
+		let (counterparty_node_id, channel_id) = test_counterparty_and_channel();
+		let (tx, contribution) = splice_out_round(&wallet, 3, 500_000, 300);
+		let contribution = contribution.with_user_splice_id(13);
+		let txid = tx.compute_txid();
+		let candidates =
+			splice_candidates(counterparty_node_id, channel_id, &[(txid, Some(contribution))]);
+		wallet.record_signed_funding(&tx, &candidates).await.unwrap();
+
+		wallet.drop_abandoned_splice_rounds(channel_id, &[], true).await.unwrap();
+		assert_eq!(
+			queue.next_event(),
+			Some(Event::SpliceDiscarded {
+				channel_id,
+				txid: Some(txid),
+				reason: SpliceDiscardReason::Abandoned,
+				user_splice_id: Some(UserSpliceId(13)),
+			})
+		);
+		queue.event_handled().await.unwrap();
+		assert_eq!(queue.next_event(), None);
+
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let queue = attach_event_queue(&store, &wallet);
+		let (tx, contribution) = splice_out_round(&wallet, 4, 500_000, 300);
+		let contribution = contribution.with_user_splice_id(14);
+		let txid = tx.compute_txid();
+		let candidates =
+			splice_candidates(counterparty_node_id, channel_id, &[(txid, Some(contribution))]);
+		wallet.record_signed_funding(&tx, &candidates).await.unwrap();
+
+		wallet.drop_abandoned_splice_rounds(channel_id, &[], false).await.unwrap();
+		assert_eq!(queue.next_event(), None);
+	}
+
+	#[tokio::test]
+	async fn splice_discarded_emitted_on_conflicted_funding_payment() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let queue = attach_event_queue(&store, &wallet);
+		let (_, channel_id) = test_counterparty_and_channel();
+		let (tx, contribution) = splice_out_round(&wallet, 5, 500_000, 300);
+		let contribution = contribution.with_user_splice_id(15);
+		let txid = tx.compute_txid();
+		let id = record_broadcast_rounds(&wallet, &tx, &[(txid, Some(contribution))]).await;
+
+		let conflict = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: tx.input.clone(),
+			output: vec![TxOut {
+				value: Amount::from_sat(400_000),
+				script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([0x55; 20])),
+			}],
+		};
+		let conflict_txid = conflict.compute_txid();
+		insert_confirmed_tx(&wallet, conflict, 10);
+		let tip = 10 + ANTI_REORG_DELAY;
+		{
+			let stores = wallet.payment_stores.lock().await;
+			stores
+				.mutate_tracked_payment(&id, |existing| {
+					let mut e = existing?.clone();
+					e.merge_observed(txid, vec![conflict_txid]);
+					Some(e)
+				})
+				.await
+				.unwrap();
+		}
+		let entry = entry_of(&wallet, &id).await.unwrap();
+		let record = record_of(&wallet, &id).await.unwrap();
+		assert!(wallet.fail_funding_payment_lost_to_conflict(&entry, &record, tip).await.unwrap());
+		assert_eq!(
+			queue.next_event(),
+			Some(Event::SpliceDiscarded {
+				channel_id,
+				txid: Some(txid),
+				reason: SpliceDiscardReason::Conflicted,
+				user_splice_id: Some(UserSpliceId(15)),
+			})
+		);
+		queue.event_handled().await.unwrap();
+		assert_eq!(queue.next_event(), None);
+	}
+
+	#[test]
+	fn splice_discard_events_skip_counterparty_only_candidates() {
+		let (_, channel_id) = test_counterparty_and_channel();
+		let counterparty_only = FundingTxCandidate {
+			txid: Txid::from_byte_array([0x99; 32]),
+			amount_msat: None,
+			fee_paid_msat: None,
+			awaiting_broadcast: false,
+			user_splice_id: None,
+		};
+		let events = splice_discard_events_for_candidates(
+			channel_id,
+			&[counterparty_only],
+			None,
+			SpliceDiscardReason::ChannelClosed,
+		);
+		assert!(events.is_empty());
 	}
 }

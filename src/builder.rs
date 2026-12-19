@@ -2654,9 +2654,7 @@ fn build_with_store_internal(
 			}
 		},
 	};
-	if config.emit_onchain_wallet_synced_events {
-		wallet.set_event_queue(Arc::clone(&event_queue));
-	}
+	wallet.set_event_queue(Arc::clone(&event_queue));
 
 	let splice_watch = match runtime.block_on(SpliceWatch::read(
 		Arc::clone(&kv_store),
