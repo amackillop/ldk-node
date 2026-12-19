@@ -4972,7 +4972,10 @@ mod tests {
 		) -> impl Future<Output = Result<(), lightning::io::Error>> + Send + 'static {
 			let fail = primary_namespace == crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE
 				&& self.fail_index_writes.load(Ordering::SeqCst);
-			let inner_fut = self.inner.write(primary_namespace, secondary_namespace, key, buf);
+			let inner = Arc::clone(&self.inner);
+			let primary = primary_namespace.to_string();
+			let secondary = secondary_namespace.to_string();
+			let key = key.to_string();
 			async move {
 				if fail {
 					return Err(lightning::io::Error::new(
@@ -4980,7 +4983,7 @@ mod tests {
 						"injected index write failure",
 					));
 				}
-				inner_fut.await
+				inner.write(&primary, &secondary, &key, buf).await
 			}
 		}
 
@@ -5383,6 +5386,16 @@ mod tests {
 		assert!(res.is_err());
 		// rust-lightning's `claim_payment_internal` unconditionally sets `needs_persist_flag`.
 		assert!(!node.channel_manager.get_and_clear_needs_persistence());
+		let err = node
+			.runtime
+			.block_on(KVStore::read(
+				&store,
+				crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+				crate::io::INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+				&hex_utils::to_string(&hash.0),
+			))
+			.unwrap_err();
+		assert_eq!(err.kind(), lightning::io::ErrorKind::NotFound);
 
 		store.fail_index_writes.store(false, Ordering::SeqCst);
 		node.runtime.block_on(event_handler.handle_event(ev)).unwrap();
@@ -5420,6 +5433,16 @@ mod tests {
 		store.fail_index_writes.store(true, Ordering::SeqCst);
 		assert!(node.runtime.block_on(event_handler.handle_event(ev.clone())).is_err());
 		assert_eq!(node.payment(&payment_id).unwrap(), None);
+		let err = node
+			.runtime
+			.block_on(KVStore::read(
+				&store,
+				crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+				crate::io::INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+				&hex_utils::to_string(&hash.0),
+			))
+			.unwrap_err();
+		assert_eq!(err.kind(), lightning::io::ErrorKind::NotFound);
 
 		store.fail_index_writes.store(false, Ordering::SeqCst);
 		node.runtime.block_on(event_handler.handle_event(ev)).unwrap();
@@ -5468,6 +5491,16 @@ mod tests {
 			Err(Error::PersistenceFailed)
 		);
 		assert!(!node.channel_manager.get_and_clear_needs_persistence());
+		let err = node
+			.runtime
+			.block_on(KVStore::read(
+				&store,
+				crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+				crate::io::INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+				&hex_utils::to_string(&hash.0),
+			))
+			.unwrap_err();
+		assert_eq!(err.kind(), lightning::io::ErrorKind::NotFound);
 
 		store.fail_index_writes.store(false, Ordering::SeqCst);
 		node.bolt11_payment().claim_for_id(payment_id, preimage).unwrap();

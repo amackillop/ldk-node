@@ -47,9 +47,9 @@ use ldk_node::config::{
 use ldk_node::entropy::NodeEntropy;
 use ldk_node::liquidity::{LSPS2ExistingClientBuys, LSPS2ServiceConfig};
 use ldk_node::payment::{
-	ConfirmationStatus, ForwardedPaymentId, OnchainTxStatus, PayerProofOptions, PaymentDetails,
-	PaymentDirection, PaymentKind, PaymentStatus, TransactionType, UnifiedPaymentResult,
-	UnspentOutput,
+	ConfirmationStatus, ForwardedPaymentId, InboundPaymentLookup, OnchainTxStatus,
+	PayerProofOptions, PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus,
+	TransactionType, UnifiedPaymentResult, UnspentOutput,
 };
 use ldk_node::{
 	BuildError, Builder, Event, Node, NodeError, ReserveType, SpliceCandidateStatus,
@@ -14908,4 +14908,101 @@ async fn wallet_birthday_margin_handles_short_chains() {
 			}
 		}
 	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn inbound_payment_by_hash_tracks_bolt11_receive_across_restart_and_removal() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+
+	let node_a = setup_node(&chain_source, random_config());
+	let config_b = random_config();
+	let store_b = TestSyncStore::new(config_b.node_config.storage_dir_path.clone().into());
+	let node_b = setup_node_with_store(&chain_source, config_b.clone(), store_b.clone());
+
+	let addr_a = node_a.onchain_payment().new_address().unwrap();
+	let premine_amount_sat = 5_000_000;
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![addr_a],
+		Amount::from_sat(premine_amount_sat),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	assert_eq!(node_a.list_balances().spendable_onchain_balance_sats, premine_amount_sat);
+
+	open_channel(&node_a, &node_b, 1_000_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	let amount_msat = 50_000_000;
+	let invoice_description =
+		Bolt11InvoiceDescription::Direct(Description::new(String::from("hash-index")).unwrap());
+	let invoice =
+		node_b.bolt11_payment().receive(amount_msat, &invoice_description.into(), 3600).unwrap();
+	let payment_hash = invoice.payment_hash();
+
+	assert_eq!(node_b.inbound_payment_by_hash(&payment_hash).unwrap(), InboundPaymentLookup::None);
+
+	let payer_payment_id = node_a.bolt11_payment().send(&invoice, None).unwrap();
+	let received_id = expect_payment_received_event!(node_b, amount_msat);
+	expect_payment_successful_event!(node_a, payer_payment_id, None);
+	assert_ne!(received_id, PaymentId(payment_hash.0));
+
+	match node_b.inbound_payment_by_hash(&payment_hash).unwrap() {
+		InboundPaymentLookup::Claimed { details } => {
+			assert_eq!(details.id, received_id);
+			assert_eq!(details.direction, PaymentDirection::Inbound);
+			assert_eq!(details.status, PaymentStatus::Succeeded);
+			assert_eq!(details.amount_msat, Some(amount_msat));
+		},
+		other => panic!("expected Claimed after receive, got {:?}", other),
+	}
+
+	node_b.stop().unwrap();
+	drop(node_b);
+
+	setup_builder!(builder_b, config_b.node_config);
+	configure_chain_source(&chain_source, &mut builder_b, &config_b);
+	let restarted_b = builder_b.build_with_store(config_b.node_entropy.into(), store_b).unwrap();
+	match restarted_b.inbound_payment_by_hash(&payment_hash).unwrap() {
+		InboundPaymentLookup::Claimed { details } => {
+			assert_eq!(details.id, received_id);
+			assert_eq!(details.status, PaymentStatus::Succeeded);
+		},
+		other => panic!("expected Claimed before start after restart, got {:?}", other),
+	}
+
+	// Start so the replayed `PaymentClaimed` from `ChannelMonitor` drains before removal.
+	restarted_b.start().unwrap();
+	node_a
+		.connect(
+			restarted_b.node_id(),
+			restarted_b.listening_addresses().unwrap().first().unwrap().clone(),
+			false,
+		)
+		.unwrap();
+	assert_eq!(expect_payment_received_event!(restarted_b, amount_msat), received_id);
+
+	restarted_b.remove_payment(&received_id).unwrap();
+	tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), async {
+		loop {
+			match restarted_b.inbound_payment_by_hash(&payment_hash).unwrap() {
+				InboundPaymentLookup::None => break,
+				InboundPaymentLookup::ClaimInProgress { payment_id: None } => {
+					tokio::time::sleep(Duration::from_millis(50)).await;
+				},
+				other => panic!("unexpected lookup after remove_payment: {:?}", other),
+			}
+		}
+	})
+	.await
+	.expect("inbound_payment_by_hash did not settle to None after remove_payment");
+
+	restarted_b.stop().unwrap();
+	node_a.stop().unwrap();
 }
