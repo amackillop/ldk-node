@@ -152,6 +152,10 @@ pub enum Error {
 	ChainSourceNotSupported,
 	/// The provided payer proof is invalid.
 	InvalidPayerProof,
+	/// A given outpoint is not an available confirmed wallet output.
+	InvalidOutpoint,
+	/// The built splice contribution did not match the caller's expected bounds.
+	SpliceContributionMismatch,
 }
 
 impl fmt::Display for Error {
@@ -251,6 +255,12 @@ impl fmt::Display for Error {
 				write!(f, "The configured chain source is not supported.")
 			},
 			Self::InvalidPayerProof => write!(f, "The provided payer proof is invalid."),
+			Self::InvalidOutpoint => {
+				write!(f, "A given outpoint is not an available confirmed wallet output.")
+			},
+			Self::SpliceContributionMismatch => {
+				write!(f, "The built splice contribution did not match expected bounds.")
+			},
 		}
 	}
 }

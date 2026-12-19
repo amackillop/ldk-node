@@ -2176,6 +2176,28 @@ impl Wallet {
 		self.release_inputs_and_outputs(Vec::new(), outputs).await
 	}
 
+	/// Locks `outpoints`, failing with [`Error::InvalidOutpoint`] without locking any if one is
+	/// already locked.
+	pub(crate) async fn lock_unreserved_outpoints(
+		&self, outpoints: Vec<OutPoint>,
+	) -> Result<(), Error> {
+		let mut locked_persister = self.persister.lock().await;
+		let change_set = {
+			let mut locked_wallet = self.inner.lock().expect("lock");
+			if let Some(locked) =
+				outpoints.iter().find(|outpoint| locked_wallet.is_outpoint_locked(**outpoint))
+			{
+				log_error!(self.logger, "Funding outpoint {} is already locked", locked);
+				return Err(Error::InvalidOutpoint);
+			}
+			for outpoint in &outpoints {
+				locked_wallet.lock_outpoint(*outpoint);
+			}
+			locked_wallet.take_staged().unwrap_or_default()
+		};
+		self.persist_new_locks(&mut locked_persister, change_set, outpoints.into_iter()).await
+	}
+
 	/// Locks `outpoints` against selection for another transaction, for inputs chosen without
 	/// [`Self::select_confirmed_utxos`].
 	pub(crate) async fn lock_outpoints(&self, outpoints: Vec<OutPoint>) -> Result<(), Error> {
@@ -2418,6 +2440,82 @@ impl Wallet {
 		)?;
 
 		Ok(max_amount)
+	}
+
+	/// Returns the wallet's confirmed, mature, unreserved P2WPKH inputs matching `outpoints`
+	/// exactly. Fails with [`Error::InvalidOutpoint`] if `outpoints` is empty, has duplicates, or
+	/// names any outpoint that is not an unspent, confirmed, mature, unlocked wallet output.
+	pub(crate) fn confirmed_funding_inputs_for(
+		&self, outpoints: &[OutPoint],
+	) -> Result<Vec<ConfirmedUtxo>, Error> {
+		if outpoints.is_empty() {
+			log_error!(self.logger, "No outpoints provided for splice-in");
+			return Err(Error::InvalidOutpoint);
+		}
+		let mut seen = HashSet::with_capacity(outpoints.len());
+		for &outpoint in outpoints {
+			if !seen.insert(outpoint) {
+				log_error!(self.logger, "Duplicate funding outpoint {}", outpoint);
+				return Err(Error::InvalidOutpoint);
+			}
+		}
+
+		let locked_wallet = self.inner.lock().expect("lock");
+		let tip_height = locked_wallet.latest_checkpoint().height();
+		let unspent: HashMap<OutPoint, _> =
+			locked_wallet.list_unspent().map(|utxo| (utxo.outpoint, utxo)).collect();
+
+		let mut inputs = Vec::with_capacity(outpoints.len());
+		for &outpoint in outpoints {
+			let Some(utxo) = unspent.get(&outpoint) else {
+				log_error!(
+					self.logger,
+					"Outpoint {} is not an unspent output of the wallet",
+					outpoint
+				);
+				return Err(Error::InvalidOutpoint);
+			};
+			if locked_wallet.is_outpoint_locked(outpoint) {
+				log_error!(self.logger, "Outpoint {} is locked", outpoint);
+				return Err(Error::InvalidOutpoint);
+			}
+			let Some(confirmation_height) = utxo.chain_position.confirmation_height_upper_bound()
+			else {
+				log_error!(self.logger, "Outpoint {} is unconfirmed", outpoint);
+				return Err(Error::InvalidOutpoint);
+			};
+
+			let prevtx = locked_wallet
+				.tx_details(outpoint.txid)
+				.map(|tx_details| tx_details.tx.deref().clone())
+				.ok_or_else(|| {
+					log_error!(
+						self.logger,
+						"Failed to get previous transaction for {}",
+						outpoint.txid
+					);
+					Error::WalletOperationFailed
+				})?;
+
+			if prevtx.is_coinbase()
+				&& tip_height.saturating_sub(confirmation_height) + 1 < COINBASE_MATURITY
+			{
+				log_error!(self.logger, "Coinbase outpoint {} is immature", outpoint);
+				return Err(Error::InvalidOutpoint);
+			}
+
+			let input = ConfirmedUtxo::new_p2wpkh(prevtx, outpoint.vout).map_err(|()| {
+				log_error!(
+					self.logger,
+					"Failed to use {} as a funding input: not a P2WPKH output",
+					outpoint
+				);
+				Error::WalletOperationFailed
+			})?;
+			inputs.push(input);
+		}
+
+		Ok(inputs)
 	}
 
 	/// Returns the wallet's confirmed UTXOs as inputs for a funding contribution that spends them
@@ -13759,5 +13857,48 @@ mod tests {
 		assert!(Wallet::select_confirmed_utxos(&wallet, Vec::new(), &[payment], fee_rate)
 			.await
 			.is_ok());
+	}
+
+	#[tokio::test]
+	async fn confirmed_funding_inputs_for_selects_exact_coins_and_refuses_unavailable() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+
+		let conf_a = wallet_paying_tx(&wallet, 1);
+		let op_a = OutPoint::new(conf_a.compute_txid(), 0);
+		insert_confirmed_tx(&wallet, conf_a, 1);
+
+		let conf_b = wallet_paying_tx(&wallet, 2);
+		let op_b = OutPoint::new(conf_b.compute_txid(), 0);
+		insert_confirmed_tx(&wallet, conf_b, 1);
+
+		let unconf = wallet_paying_tx(&wallet, 3);
+		let op_unconf = OutPoint::new(unconf.compute_txid(), 0);
+		insert_unconfirmed_tx(&wallet, unconf);
+
+		let unknown = OutPoint::new(Txid::from_byte_array([0xee; 32]), 0);
+
+		assert_eq!(wallet.confirmed_funding_inputs_for(&[]), Err(Error::InvalidOutpoint));
+		assert_eq!(wallet.confirmed_funding_inputs_for(&[op_a, op_a]), Err(Error::InvalidOutpoint));
+		assert_eq!(wallet.confirmed_funding_inputs_for(&[unknown]), Err(Error::InvalidOutpoint));
+		assert_eq!(wallet.confirmed_funding_inputs_for(&[op_unconf]), Err(Error::InvalidOutpoint));
+		assert_eq!(
+			wallet.confirmed_funding_inputs_for(&[op_a, op_unconf]),
+			Err(Error::InvalidOutpoint)
+		);
+
+		let picked = wallet.confirmed_funding_inputs_for(&[op_a]).unwrap();
+		assert_eq!(picked.len(), 1);
+		assert_eq!(picked[0].outpoint(), op_a);
+
+		wallet.lock_unreserved_outpoints(vec![op_a]).await.unwrap();
+		assert_eq!(wallet.confirmed_funding_inputs_for(&[op_a]), Err(Error::InvalidOutpoint));
+		assert_eq!(
+			wallet.lock_unreserved_outpoints(vec![op_b, op_a]).await,
+			Err(Error::InvalidOutpoint)
+		);
+		let still_free = wallet.confirmed_funding_inputs_for(&[op_b]).unwrap();
+		assert_eq!(still_free.len(), 1);
+		assert_eq!(still_free[0].outpoint(), op_b);
 	}
 }

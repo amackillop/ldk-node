@@ -51,8 +51,8 @@ use ldk_node::payment::{
 	PaymentKind, PaymentStatus, TransactionType, UnifiedPaymentResult,
 };
 use ldk_node::{
-	BuildError, Builder, Event, Node, NodeError, ReserveType, SpliceFailureReason, SpliceOutput,
-	SpliceParameters, UserChannelId,
+	BuildError, Builder, Event, ExpectedSpliceInContribution, Node, NodeError, ReserveType,
+	SpliceFailureReason, SpliceOutput, SpliceParameters, UserChannelId,
 };
 use lightning::chain::channelmonitor::ANTI_REORG_DELAY;
 use lightning::ln::channelmanager::{PaymentId, BREAKDOWN_TIMEOUT};
@@ -10762,4 +10762,119 @@ async fn wallet_birthday_margin_handles_short_chains() {
 			}
 		}
 	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_in_with_inputs_spends_only_named_coins_and_refuses_invalid_outpoints() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, true);
+
+	let coin_sat = 1_000_000;
+	let included_address = node_b.onchain_payment().new_address().unwrap();
+	let kept_address = node_b.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![
+			node_a.onchain_payment().new_address().unwrap(),
+			included_address.clone(),
+			kept_address.clone(),
+		],
+		Amount::from_sat(coin_sat),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	open_channel(&node_a, &node_b, 500_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	let user_channel_id_b = expect_channel_ready_event!(node_b, node_a.node_id());
+	assert_eq!(node_b.list_balances().total_anchor_channels_reserve_sats, 0);
+
+	let unconf_address = node_b.onchain_payment().new_address().unwrap();
+	let unconf_txid = bitcoind
+		.client
+		.send_to_address(&unconf_address, Amount::from_sat(coin_sat))
+		.unwrap()
+		.0
+		.parse()
+		.unwrap();
+	wait_for_tx(&electrsd.client, unconf_txid).await;
+	node_b.sync_wallets().unwrap();
+
+	let coin_outpoint = |address: &Address| {
+		let unspent = electrsd.client.script_list_unspent(&address.script_pubkey()).unwrap();
+		assert_eq!(unspent.len(), 1);
+		bitcoin::OutPoint { txid: unspent[0].tx_hash, vout: unspent[0].tx_pos as u32 }
+	};
+	let included = coin_outpoint(&included_address);
+	let kept = coin_outpoint(&kept_address);
+	let unconf = coin_outpoint(&unconf_address);
+	let unknown =
+		bitcoin::OutPoint { txid: bitcoin::Txid::from_byte_array([0xab; 32]), vout: 0 };
+
+	let fee_rate = FeeRate::from_sat_per_vb(2).unwrap();
+	for bad in
+		[vec![], vec![included, included], vec![unknown], vec![unconf], vec![included, unconf]]
+	{
+		assert_eq!(
+			node_b.splice_in_with_inputs(
+				&user_channel_id_b,
+				node_a.node_id(),
+				bad,
+				Some(fee_rate.into()),
+				None,
+			),
+			Err(NodeError::InvalidOutpoint)
+		);
+	}
+
+	for bad_expected in [
+		ExpectedSpliceInContribution { total_input_sats: coin_sat - 1, max_fee_sats: 10_000 },
+		ExpectedSpliceInContribution { total_input_sats: coin_sat, max_fee_sats: 1 },
+	] {
+		assert_eq!(
+			node_b.splice_in_with_inputs(
+				&user_channel_id_b,
+				node_a.node_id(),
+				vec![included],
+				Some(fee_rate.into()),
+				Some(bad_expected),
+			),
+			Err(NodeError::SpliceContributionMismatch)
+		);
+	}
+
+	node_b
+		.splice_in_with_inputs(
+			&user_channel_id_b,
+			node_a.node_id(),
+			vec![included],
+			Some(fee_rate.into()),
+			Some(ExpectedSpliceInContribution { total_input_sats: coin_sat, max_fee_sats: 435 }),
+		)
+		.unwrap();
+	let splice_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
+	wait_for_tx(&electrsd.client, splice_txo.txid).await;
+
+	let splice_tx = electrsd.client.transaction_get(&splice_txo.txid).unwrap();
+	assert!(splice_tx.input.iter().any(|input| input.previous_output == included));
+	assert!(splice_tx.input.iter().all(|input| input.previous_output != kept));
+	assert!(splice_tx.input.iter().all(|input| input.previous_output != unconf));
+	assert_eq!(splice_tx.input.len(), 2);
+	assert_eq!(splice_tx.output.len(), 1);
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
 }
