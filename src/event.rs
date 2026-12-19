@@ -1386,6 +1386,20 @@ where
 		}
 	}
 
+	/// Drops any unbroadcast signed splice rounds of `channel_id` that LDK no longer tracks when
+	/// handling `LdkEvent::DiscardFunding` for a listed channel.
+	///
+	/// `FundingInfo::Contribution` is always paired with `Event::SpliceNegotiationFailed` (which
+	/// LDK queues after `DiscardFunding`), an immediate `funding_contributed` error, or a sibling
+	/// promotion already reported by `Event::ChannelReady`; emitting `Event::SpliceDiscarded`
+	/// (`Abandoned`) here would precede and shadow that failure reason.
+	async fn resolve_open_channel_discard_funding(
+		&self, channel_id: ChannelId, tracked_rounds: &[Txid], funding_info: &FundingInfo,
+	) -> Result<(), Error> {
+		let emit_discarded = !matches!(funding_info, FundingInfo::Contribution { .. });
+		self.wallet.drop_abandoned_splice_rounds(channel_id, tracked_rounds, emit_discarded).await
+	}
+
 	pub async fn handle_event(&self, event: LdkEvent) -> Result<(), ReplayEvent> {
 		match event {
 			LdkEvent::FundingGenerationReady {
@@ -3120,9 +3134,12 @@ where
 							channel.splice_details.as_ref(),
 							channel.funding_txo,
 						);
-						self.wallet
-							.drop_abandoned_splice_rounds(channel_id, &tracked_rounds, true)
-							.await
+						self.resolve_open_channel_discard_funding(
+							channel_id,
+							&tracked_rounds,
+							&funding_info,
+						)
+						.await
 					},
 					None => {
 						let tracked_rounds = match self.chain_monitor.get_monitor(channel_id) {
@@ -5678,5 +5695,148 @@ mod tests {
 			))
 			.unwrap();
 		assert_eq!(stored, payment_id.0.to_vec());
+	}
+
+	#[test]
+	fn discard_funding_contribution_before_splice_negotiation_failed_preserves_failure_reason() {
+		use bitcoin::hashes::Hash as _;
+		use bitcoin::transaction::Version;
+		use bitcoin::{OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+		use lightning::chain::chaininterface::{ChannelFunding, FundingPurpose};
+
+		let store = SharedBarrierTestStore::new();
+		let (node, event_handler) = node_and_event_handler_with_store(store);
+		let channel_id = ChannelId([0x41; 32]);
+		let counterparty_node_id = PublicKey::from_str(
+			"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+		)
+		.unwrap();
+		let wallet_script = node.onchain_payment().new_address().unwrap().script_pubkey();
+
+		let record_round = |byte: u8, splice_id: u128| {
+			let splice_out =
+				TxOut { value: Amount::from_sat(500_000), script_pubkey: ScriptBuf::new() };
+			let contribution = crate::wallet::test_utils::test_funding_contribution_with_outputs(
+				300,
+				253,
+				std::slice::from_ref(&splice_out),
+			)
+			.with_user_splice_id(splice_id);
+			let tx = Transaction {
+				version: Version::TWO,
+				lock_time: LockTime::ZERO,
+				input: vec![TxIn {
+					previous_output: OutPoint::new(Txid::from_byte_array([byte; 32]), 0),
+					script_sig: ScriptBuf::new(),
+					sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+					witness: Witness::new(),
+				}],
+				output: vec![
+					TxOut { value: Amount::from_sat(50_000), script_pubkey: wallet_script.clone() },
+					splice_out,
+				],
+			};
+			let txid = tx.compute_txid();
+			let candidates = vec![FundingCandidate {
+				txid,
+				channels: vec![ChannelFunding {
+					counterparty_node_id,
+					channel_id,
+					purpose: FundingPurpose::Splice,
+					contribution: Some(contribution),
+				}],
+			}];
+			node.runtime.block_on(node.wallet.record_signed_funding(&tx, &candidates)).unwrap();
+			(tx, txid)
+		};
+
+		// LDK queues DiscardFunding(Contribution) before SpliceNegotiationFailed on abort.
+		let (_tx_aborted, _txid_aborted) = record_round(0x11, 42);
+		node.runtime.block_on(async {
+			event_handler
+				.resolve_open_channel_discard_funding(
+					channel_id,
+					&[],
+					&FundingInfo::Contribution { inputs: Vec::new(), outputs: Vec::new() },
+				)
+				.await
+				.unwrap();
+			event_handler
+				.handle_event(LdkEvent::SpliceNegotiationFailed {
+					channel_id,
+					user_channel_id: 7,
+					counterparty_node_id,
+					contribution: None,
+					reason: LdkNegotiationFailureReason::CounterpartyAborted {
+						msg: UntrustedString("tx_abort".to_string()),
+					},
+				})
+				.await
+				.unwrap();
+		});
+		assert_eq!(
+			node.next_event(),
+			Some(Event::SpliceNegotiationFailed {
+				channel_id,
+				user_channel_id: UserChannelId(7),
+				counterparty_node_id,
+				reason: Some(SpliceFailureReason::CounterpartyAborted {
+					msg: UntrustedString("tx_abort".to_string()),
+				}),
+				parameters: None,
+				user_splice_id: None,
+			})
+		);
+		node.event_handled().unwrap();
+		assert_eq!(node.next_event(), None);
+
+		// FundingInfo::OutPoint and FundingInfo::Tx still emit SpliceDiscarded(Abandoned).
+		let (_tx_outpoint, txid_outpoint) = record_round(0x22, 43);
+		node.runtime.block_on(async {
+			event_handler
+				.resolve_open_channel_discard_funding(
+					channel_id,
+					&[],
+					&FundingInfo::OutPoint {
+						outpoint: LdkOutPoint { txid: txid_outpoint, index: 0 },
+					},
+				)
+				.await
+				.unwrap();
+		});
+		assert_eq!(
+			node.next_event(),
+			Some(Event::SpliceDiscarded {
+				channel_id,
+				txid: Some(txid_outpoint),
+				reason: SpliceDiscardReason::Abandoned,
+				user_splice_id: Some(UserSpliceId(43)),
+			})
+		);
+		node.event_handled().unwrap();
+		assert_eq!(node.next_event(), None);
+
+		let (tx_full, txid_full) = record_round(0x33, 44);
+		node.runtime.block_on(async {
+			event_handler
+				.resolve_open_channel_discard_funding(
+					channel_id,
+					&[],
+					&FundingInfo::Tx { transaction: tx_full },
+				)
+				.await
+				.unwrap();
+		});
+		assert_eq!(
+			node.next_event(),
+			Some(Event::SpliceDiscarded {
+				channel_id,
+				txid: Some(txid_full),
+				reason: SpliceDiscardReason::Abandoned,
+				user_splice_id: Some(UserSpliceId(44)),
+			})
+		);
+		node.event_handled().unwrap();
+		assert_eq!(node.next_event(), None);
 	}
 }
