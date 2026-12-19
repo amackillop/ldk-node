@@ -2769,6 +2769,8 @@ fn build_with_store_internal(
 		crate::config::ForwardedPaymentTrackingMode::Stats => 0,
 	};
 
+	runtime.block_on(inbound_payment_hash_index.backfill_if_needed(&payment_store))?;
+
 	Ok(Node {
 		runtime,
 		stop_sender,

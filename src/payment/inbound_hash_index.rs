@@ -14,14 +14,19 @@ use lightning::ln::channelmanager::PaymentId;
 use lightning::util::persist::KVStore;
 use lightning_types::payment::PaymentHash;
 
+use crate::builder::BuildError;
 use crate::hex_utils;
 use crate::io::{
+	INBOUND_PAYMENT_HASH_INDEX_META_SECONDARY_NAMESPACE,
 	INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE, INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+	INBOUND_PAYMENT_HASH_INDEX_VERSION_KEY,
 };
 use crate::logger::{log_error, LdkLogger, Logger};
 use crate::payment::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
 use crate::types::{ChannelManager, DynStore, PaymentStore};
 use crate::Error;
+
+const INBOUND_PAYMENT_HASH_INDEX_BACKFILL_VERSION: u8 = 1;
 
 /// The result of looking up an inbound BOLT11 payment by its payment hash via
 /// [`Node::inbound_payment_by_hash`].
@@ -313,15 +318,138 @@ impl InboundPaymentHashIndex {
 
 		Ok(InboundPaymentLookup::None)
 	}
+
+	pub(crate) async fn backfill_if_needed(
+		&self, payment_store: &PaymentStore,
+	) -> Result<(), BuildError> {
+		let claim_guard = self.lock_claim().await;
+
+		match KVStore::read(
+			&*self.kv_store,
+			INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+			INBOUND_PAYMENT_HASH_INDEX_META_SECONDARY_NAMESPACE,
+			INBOUND_PAYMENT_HASH_INDEX_VERSION_KEY,
+		)
+		.await
+		{
+			Ok(bytes) if bytes == [INBOUND_PAYMENT_HASH_INDEX_BACKFILL_VERSION] => return Ok(()),
+			Ok(bytes) => {
+				log_error!(
+					self.logger,
+					"Unexpected inbound payment hash index backfill version bytes in {}/{}/{}: {:?}",
+					INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+					INBOUND_PAYMENT_HASH_INDEX_META_SECONDARY_NAMESPACE,
+					INBOUND_PAYMENT_HASH_INDEX_VERSION_KEY,
+					bytes
+				);
+				return Err(BuildError::ReadFailed);
+			},
+			Err(e) if e.kind() == ErrorKind::NotFound => {},
+			Err(e) => {
+				log_error!(
+					self.logger,
+					"Failed to read inbound payment hash index backfill version {}/{}/{}: {}",
+					INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+					INBOUND_PAYMENT_HASH_INDEX_META_SECONDARY_NAMESPACE,
+					INBOUND_PAYMENT_HASH_INDEX_VERSION_KEY,
+					e
+				);
+				return Err(BuildError::ReadFailed);
+			},
+		}
+
+		let mut page_token = None;
+		loop {
+			let page = payment_store.list_page(page_token).await.map_err(|e| {
+				log_error!(
+					self.logger,
+					"Failed to list payments while backfilling inbound payment hash index: {}",
+					e
+				);
+				BuildError::ReadFailed
+			})?;
+			for payment in page.objects {
+				let PaymentKind::Bolt11 { hash, .. } = payment.kind else {
+					continue;
+				};
+				if !is_qualifying_inbound_bolt11_claim(&payment, &hash) {
+					continue;
+				}
+				let already_claimed = match self.get_locked(&claim_guard, &hash).await {
+					Ok(Some(existing_id)) if existing_id == payment.id => true,
+					Ok(Some(existing_id)) => {
+						let existing = payment_store.get(&existing_id).await.map_err(|e| {
+							log_error!(
+								self.logger,
+								"Failed to read payment {} while backfilling inbound payment hash index: {}",
+								existing_id,
+								e
+							);
+							BuildError::ReadFailed
+						})?;
+						existing
+							.as_ref()
+							.is_some_and(|p| is_qualifying_inbound_bolt11_claim(p, &hash))
+					},
+					Ok(None) => false,
+					Err(e) => {
+						log_error!(
+							self.logger,
+							"Failed to read inbound payment hash index while backfilling ID {}: {}",
+							payment.id,
+							e
+						);
+						return Err(BuildError::ReadFailed);
+					},
+				};
+				if !already_claimed {
+					self.put_locked(&claim_guard, &hash, payment.id).await.map_err(|e| {
+						log_error!(
+							self.logger,
+							"Failed to backfill inbound payment hash index for ID {}: {}",
+							payment.id,
+							e
+						);
+						BuildError::WriteFailed
+					})?;
+				}
+			}
+			match page.next_page_token {
+				Some(token) => page_token = Some(token),
+				None => break,
+			}
+		}
+
+		KVStore::write(
+			&*self.kv_store,
+			INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+			INBOUND_PAYMENT_HASH_INDEX_META_SECONDARY_NAMESPACE,
+			INBOUND_PAYMENT_HASH_INDEX_VERSION_KEY,
+			vec![INBOUND_PAYMENT_HASH_INDEX_BACKFILL_VERSION],
+		)
+		.await
+		.map_err(|e| {
+			log_error!(
+				self.logger,
+				"Failed to persist inbound payment hash index backfill version {}/{}/{}: {}",
+				INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+				INBOUND_PAYMENT_HASH_INDEX_META_SECONDARY_NAMESPACE,
+				INBOUND_PAYMENT_HASH_INDEX_VERSION_KEY,
+				e
+			);
+			BuildError::WriteFailed
+		})
+	}
 }
 
 #[cfg(test)]
 mod tests {
 	use std::future::Future;
-	use std::sync::atomic::{AtomicBool, Ordering};
+	use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 	use std::sync::Arc;
 
 	use lightning::io;
+	use lightning::offers::offer::OfferId;
 	use lightning::util::persist::{KVStore, PageToken, PaginatedKVStore, PaginatedListResponse};
 	use lightning_types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
 
@@ -338,7 +466,10 @@ mod tests {
 	struct FailingStore {
 		inner: Arc<InMemoryStore>,
 		fail_reads: Arc<AtomicBool>,
+		fail_index_writes: Arc<AtomicBool>,
+		fail_version_writes: Arc<AtomicBool>,
 		fail_removes: Arc<AtomicBool>,
+		payment_list_calls: Arc<AtomicUsize>,
 	}
 
 	impl FailingStore {
@@ -346,7 +477,10 @@ mod tests {
 			Self {
 				inner: Arc::new(InMemoryStore::new()),
 				fail_reads: Arc::new(AtomicBool::new(false)),
+				fail_index_writes: Arc::new(AtomicBool::new(false)),
+				fail_version_writes: Arc::new(AtomicBool::new(false)),
 				fail_removes: Arc::new(AtomicBool::new(false)),
+				payment_list_calls: Arc::new(AtomicUsize::new(0)),
 			}
 		}
 	}
@@ -356,31 +490,53 @@ mod tests {
 			&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
 		) -> impl Future<Output = Result<Vec<u8>, io::Error>> + Send + 'static {
 			let fail = self.fail_reads.load(Ordering::SeqCst);
-			let inner_fut = self.inner.read(primary_namespace, secondary_namespace, key);
+			let inner = Arc::clone(&self.inner);
+			let primary = primary_namespace.to_string();
+			let secondary = secondary_namespace.to_string();
+			let key = key.to_string();
 			async move {
 				if fail {
 					return Err(io::Error::new(io::ErrorKind::Other, "injected read failure"));
 				}
-				inner_fut.await
+				inner.read(&primary, &secondary, &key).await
 			}
 		}
 
 		fn write(
 			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
 		) -> impl Future<Output = Result<(), io::Error>> + Send + 'static {
-			self.inner.write(primary_namespace, secondary_namespace, key, buf)
+			let fail_index = primary_namespace == INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE
+				&& self.fail_index_writes.load(Ordering::SeqCst);
+			let fail_version = primary_namespace == INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE
+				&& secondary_namespace == INBOUND_PAYMENT_HASH_INDEX_META_SECONDARY_NAMESPACE
+				&& key == INBOUND_PAYMENT_HASH_INDEX_VERSION_KEY
+				&& self.fail_version_writes.load(Ordering::SeqCst);
+			let fail = fail_index || fail_version;
+			let inner = Arc::clone(&self.inner);
+			let primary = primary_namespace.to_string();
+			let secondary = secondary_namespace.to_string();
+			let key = key.to_string();
+			async move {
+				if fail {
+					return Err(io::Error::new(io::ErrorKind::Other, "injected write failure"));
+				}
+				inner.write(&primary, &secondary, &key, buf).await
+			}
 		}
 
 		fn remove(
 			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
 		) -> impl Future<Output = Result<(), io::Error>> + Send + 'static {
 			let fail = self.fail_removes.load(Ordering::SeqCst);
-			let inner_fut = self.inner.remove(primary_namespace, secondary_namespace, key, lazy);
+			let inner = Arc::clone(&self.inner);
+			let primary = primary_namespace.to_string();
+			let secondary = secondary_namespace.to_string();
+			let key = key.to_string();
 			async move {
 				if fail {
 					return Err(io::Error::new(io::ErrorKind::Other, "injected remove failure"));
 				}
-				inner_fut.await
+				inner.remove(&primary, &secondary, &key, lazy).await
 			}
 		}
 
@@ -396,6 +552,9 @@ mod tests {
 			&self, primary_namespace: &str, secondary_namespace: &str,
 			page_token: Option<PageToken>,
 		) -> impl Future<Output = Result<PaginatedListResponse, io::Error>> + Send + 'static {
+			if primary_namespace == PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE {
+				self.payment_list_calls.fetch_add(1, Ordering::SeqCst);
+			}
 			self.inner.list_paginated(primary_namespace, secondary_namespace, page_token)
 		}
 	}
@@ -652,5 +811,230 @@ mod tests {
 			.unwrap();
 		index.record_if_not_claimed_locked(&guard, &payment_store, &hash, id_c).await.unwrap();
 		assert_eq!(index.get_locked(&guard, &hash).await.unwrap(), Some(id_b));
+	}
+
+	#[tokio::test]
+	async fn backfill_indexes_only_qualifying_records_and_runs_once() {
+		let (raw_store, payment_store, index) = make_stores(16);
+
+		let q1_hash = PaymentHash([31; 32]);
+		let q1_id = PaymentId([41; 32]);
+		let q1 =
+			bolt11_payment(q1_id, q1_hash, PaymentDirection::Inbound, PaymentStatus::Succeeded);
+		payment_store.insert(q1.clone()).await.unwrap();
+
+		let out_hash = PaymentHash([32; 32]);
+		payment_store
+			.insert(bolt11_payment(
+				PaymentId([42; 32]),
+				out_hash,
+				PaymentDirection::Outbound,
+				PaymentStatus::Succeeded,
+			))
+			.await
+			.unwrap();
+
+		let pending_hash = PaymentHash([33; 32]);
+		payment_store
+			.insert(bolt11_payment(
+				PaymentId([43; 32]),
+				pending_hash,
+				PaymentDirection::Inbound,
+				PaymentStatus::Pending,
+			))
+			.await
+			.unwrap();
+
+		let failed_hash = PaymentHash([34; 32]);
+		payment_store
+			.insert(bolt11_payment(
+				PaymentId([44; 32]),
+				failed_hash,
+				PaymentDirection::Inbound,
+				PaymentStatus::Failed,
+			))
+			.await
+			.unwrap();
+
+		let spont_hash = PaymentHash([35; 32]);
+		payment_store
+			.insert(PaymentDetails::new(
+				PaymentId([45; 32]),
+				PaymentKind::Spontaneous {
+					hash: spont_hash,
+					preimage: Some(PaymentPreimage([7; 32])),
+				},
+				Some(50_000),
+				None,
+				PaymentDirection::Inbound,
+				PaymentStatus::Succeeded,
+			))
+			.await
+			.unwrap();
+
+		let bolt12_hash = PaymentHash([36; 32]);
+		payment_store
+			.insert(PaymentDetails::new(
+				PaymentId([46; 32]),
+				PaymentKind::Bolt12Offer {
+					hash: Some(bolt12_hash),
+					preimage: Some(PaymentPreimage([7; 32])),
+					secret: Some(PaymentSecret([8; 32])),
+					offer_id: OfferId([9; 32]),
+					payer_note: None,
+					quantity: None,
+					counterparty_skimmed_fee_msat: None,
+				},
+				Some(50_000),
+				None,
+				PaymentDirection::Inbound,
+				PaymentStatus::Succeeded,
+			))
+			.await
+			.unwrap();
+
+		let mut extra_qualifying = Vec::new();
+		for i in 0u8..55 {
+			let mut h = [0x90; 32];
+			h[0] = i;
+			let mut id = [0xa0; 32];
+			id[0] = i;
+			let p = bolt11_payment(
+				PaymentId(id),
+				PaymentHash(h),
+				PaymentDirection::Inbound,
+				PaymentStatus::Succeeded,
+			);
+			payment_store.insert(p.clone()).await.unwrap();
+			extra_qualifying.push((PaymentHash(h), p));
+		}
+
+		raw_store.fail_reads.store(true, Ordering::SeqCst);
+		assert_eq!(index.backfill_if_needed(&payment_store).await, Err(BuildError::ReadFailed));
+		raw_store.fail_reads.store(false, Ordering::SeqCst);
+
+		KVStore::write(
+			&raw_store,
+			INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+			INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+			&hex_utils::to_string(&q1_hash.0),
+			vec![1, 2, 3],
+		)
+		.await
+		.unwrap();
+		assert_eq!(index.backfill_if_needed(&payment_store).await, Err(BuildError::ReadFailed));
+		KVStore::remove(
+			&raw_store,
+			INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+			INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+			&hex_utils::to_string(&q1_hash.0),
+			false,
+		)
+		.await
+		.unwrap();
+
+		raw_store.fail_index_writes.store(true, Ordering::SeqCst);
+		assert_eq!(index.backfill_if_needed(&payment_store).await, Err(BuildError::WriteFailed));
+		raw_store.fail_index_writes.store(false, Ordering::SeqCst);
+
+		raw_store.fail_version_writes.store(true, Ordering::SeqCst);
+		assert_eq!(index.backfill_if_needed(&payment_store).await, Err(BuildError::WriteFailed));
+		raw_store.fail_version_writes.store(false, Ordering::SeqCst);
+
+		raw_store.payment_list_calls.store(0, Ordering::SeqCst);
+		index.backfill_if_needed(&payment_store).await.unwrap();
+		assert!(raw_store.payment_list_calls.load(Ordering::SeqCst) >= 2);
+
+		assert_eq!(
+			index.lookup_with_pending_check(&payment_store, &q1_hash, || false).await.unwrap(),
+			InboundPaymentLookup::Claimed { details: q1 }
+		);
+		for (h, expected) in extra_qualifying {
+			assert_eq!(
+				index.lookup_with_pending_check(&payment_store, &h, || false).await.unwrap(),
+				InboundPaymentLookup::Claimed { details: expected }
+			);
+		}
+		for non_qualifying_hash in [out_hash, pending_hash, failed_hash, spont_hash, bolt12_hash] {
+			let err = KVStore::read(
+				&raw_store,
+				INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+				INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+				&hex_utils::to_string(&non_qualifying_hash.0),
+			)
+			.await
+			.unwrap_err();
+			assert_eq!(err.kind(), ErrorKind::NotFound);
+		}
+
+		let q2_hash = PaymentHash([37; 32]);
+		payment_store
+			.insert(bolt11_payment(
+				PaymentId([47; 32]),
+				q2_hash,
+				PaymentDirection::Inbound,
+				PaymentStatus::Succeeded,
+			))
+			.await
+			.unwrap();
+		raw_store.payment_list_calls.store(0, Ordering::SeqCst);
+		index.backfill_if_needed(&payment_store).await.unwrap();
+		assert_eq!(raw_store.payment_list_calls.load(Ordering::SeqCst), 0);
+		assert_eq!(
+			index.lookup_with_pending_check(&payment_store, &q2_hash, || false).await.unwrap(),
+			InboundPaymentLookup::None
+		);
+
+		KVStore::write(
+			&raw_store,
+			INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+			INBOUND_PAYMENT_HASH_INDEX_META_SECONDARY_NAMESPACE,
+			INBOUND_PAYMENT_HASH_INDEX_VERSION_KEY,
+			vec![99],
+		)
+		.await
+		.unwrap();
+		assert_eq!(index.backfill_if_needed(&payment_store).await, Err(BuildError::ReadFailed));
+	}
+
+	#[test]
+	fn builder_runs_backfill_before_returning_node() {
+		use crate::config::Config;
+		use crate::entropy::NodeEntropy;
+		use crate::Builder;
+
+		let store = FailingStore::new();
+		let dyn_store: Arc<DynStore> = Arc::new(DynStoreWrapper(store.clone()));
+		let logger = Arc::new(Logger::new_log_facade());
+		let payment_store = PaymentStore::new(
+			Vec::new(),
+			KeepLeastRecentlyUsed::new(NonZeroUsize::new(16).unwrap()),
+			PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+			PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+			dyn_store,
+			logger,
+		);
+
+		let hash = PaymentHash([51; 32]);
+		let id = PaymentId([52; 32]);
+		let payment = bolt11_payment(id, hash, PaymentDirection::Inbound, PaymentStatus::Succeeded);
+		let rt = tokio::runtime::Runtime::new().unwrap();
+		rt.block_on(payment_store.insert(payment.clone())).unwrap();
+		drop(rt);
+
+		let mut config = Config::default();
+		config.network = bitcoin::Network::Regtest;
+		let mut builder = Builder::from_config(config);
+		builder.set_log_facade_logger();
+		#[cfg(not(feature = "uniffi"))]
+		let entropy = NodeEntropy::from_seed_bytes([42; 64]);
+		#[cfg(feature = "uniffi")]
+		let entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
+
+		let node = builder.build_with_store(entropy, store).unwrap();
+		assert_eq!(
+			node.inbound_payment_by_hash(&hash).unwrap(),
+			InboundPaymentLookup::Claimed { details: payment }
+		);
 	}
 }
