@@ -181,9 +181,41 @@ impl InboundPaymentHashIndex {
 		Ok(Some(payment_id))
 	}
 
+	pub(crate) async fn put_locked(
+		&self, _claim_guard: &tokio::sync::MutexGuard<'_, ()>, payment_hash: &PaymentHash,
+		payment_id: PaymentId,
+	) -> Result<(), Error> {
+		// Evict before writing so an ambiguous store error forces the next read through to KVStore.
+		self.cache.lock().expect("lock").remove(payment_hash);
+		let key = hex_utils::to_string(&payment_hash.0);
+		KVStore::write(
+			&*self.kv_store,
+			INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+			INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+			&key,
+			payment_id.0.to_vec(),
+		)
+		.await
+		.map_err(|e| {
+			log_error!(
+				self.logger,
+				"Failed to persist inbound payment hash index key {}/{}/{}: {}",
+				INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+				INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+				key,
+				e
+			);
+			Error::PersistenceFailed
+		})?;
+		self.cache.lock().expect("lock").insert(*payment_hash, payment_id);
+		Ok(())
+	}
+
 	pub(crate) async fn remove_locked(
 		&self, _claim_guard: &tokio::sync::MutexGuard<'_, ()>, payment_hash: &PaymentHash,
 	) -> Result<(), Error> {
+		// Evict before removing so an ambiguous store error forces the next read through to KVStore.
+		self.cache.lock().expect("lock").remove(payment_hash);
 		let key = hex_utils::to_string(&payment_hash.0);
 		KVStore::remove(
 			&*self.kv_store,
@@ -204,8 +236,24 @@ impl InboundPaymentHashIndex {
 			);
 			Error::PersistenceFailed
 		})?;
-		self.cache.lock().expect("lock").remove(payment_hash);
 		Ok(())
+	}
+
+	pub(crate) async fn record_if_not_claimed_locked(
+		&self, claim_guard: &tokio::sync::MutexGuard<'_, ()>, payment_store: &PaymentStore,
+		payment_hash: &PaymentHash, payment_id: PaymentId,
+	) -> Result<(), Error> {
+		if let Some(existing_id) = self.get_locked(claim_guard, payment_hash).await? {
+			if existing_id == payment_id {
+				return Ok(());
+			}
+			if let Some(existing) = payment_store.get(&existing_id).await? {
+				if is_qualifying_inbound_bolt11_claim(&existing, payment_hash) {
+					return Ok(());
+				}
+			}
+		}
+		self.put_locked(claim_guard, payment_hash, payment_id).await
 	}
 
 	pub(crate) async fn remove_if_pointing_to_locked(
@@ -577,5 +625,32 @@ mod tests {
 
 		index.remove_if_pointing_to_locked(&guard, &hash, id_b).await.unwrap();
 		assert_eq!(index.get_locked(&guard, &hash).await.unwrap(), None);
+	}
+
+	#[tokio::test]
+	async fn record_if_not_claimed_preserves_claimed_and_overwrites_stale() {
+		let (_, payment_store, index) = make_stores(8);
+		let hash = PaymentHash([20; 32]);
+		let id_a = PaymentId([21; 32]);
+		let id_b = PaymentId([22; 32]);
+		let id_c = PaymentId([23; 32]);
+
+		payment_store
+			.insert(bolt11_payment(id_a, hash, PaymentDirection::Inbound, PaymentStatus::Pending))
+			.await
+			.unwrap();
+		let guard = index.lock_claim().await;
+		index.record_if_not_claimed_locked(&guard, &payment_store, &hash, id_a).await.unwrap();
+		assert_eq!(index.get_locked(&guard, &hash).await.unwrap(), Some(id_a));
+
+		index.record_if_not_claimed_locked(&guard, &payment_store, &hash, id_b).await.unwrap();
+		assert_eq!(index.get_locked(&guard, &hash).await.unwrap(), Some(id_b));
+
+		payment_store
+			.insert(bolt11_payment(id_b, hash, PaymentDirection::Inbound, PaymentStatus::Succeeded))
+			.await
+			.unwrap();
+		index.record_if_not_claimed_locked(&guard, &payment_store, &hash, id_c).await.unwrap();
+		assert_eq!(index.get_locked(&guard, &hash).await.unwrap(), Some(id_b));
 	}
 }
