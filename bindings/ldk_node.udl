@@ -97,7 +97,7 @@ interface Node {
 	[Throws=NodeError]
 	SpliceContribution splice_in_with_all([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, FeeRate? min_fee_rate, FeeRate? max_fee_rate, sequence<OutPoint> excluded_outpoints, UserSpliceId user_splice_id);
 	[Throws=NodeError]
-	SpliceContribution splice_in_with_inputs([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, sequence<OutPoint> outpoints, FeeRate? min_fee_rate, FeeRate? max_fee_rate, UserSpliceId user_splice_id);
+	SpliceContribution splice_in_with_inputs([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, sequence<OutPoint> outpoints, FeeRate? min_fee_rate, FeeRate? max_fee_rate, ExpectedSpliceInContribution? expected_contribution, UserSpliceId user_splice_id);
 	[Throws=NodeError]
 	SpliceContribution splice_out([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, [ByRef]Address address, u64 splice_amount_sats, FeeRate? min_fee_rate, FeeRate? max_fee_rate, UserSpliceId user_splice_id);
 	[Throws=NodeError]
@@ -234,6 +234,7 @@ enum NodeError {
 	"RouteNotFound",
 	"InvalidSpliceId",
 	"InvalidOutpoint",
+	"SpliceContributionMismatch",
 };
 
 typedef dictionary NodeStatus;
@@ -333,6 +334,8 @@ dictionary OutPoint {
 };
 
 typedef dictionary ChannelDetails;
+
+typedef dictionary ExpectedSpliceInContribution;
 
 typedef dictionary SpliceContribution;
 

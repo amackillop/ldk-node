@@ -161,6 +161,8 @@ pub enum Error {
 	InvalidSpliceId,
 	/// A given outpoint is not an available confirmed wallet output.
 	InvalidOutpoint,
+	/// The built splice contribution did not match the caller's expected bounds.
+	SpliceContributionMismatch,
 }
 
 impl fmt::Display for Error {
@@ -267,6 +269,9 @@ impl fmt::Display for Error {
 			Self::InvalidSpliceId => write!(f, "The given splice ID is invalid."),
 			Self::InvalidOutpoint => {
 				write!(f, "A given outpoint is not an available confirmed wallet output.")
+			},
+			Self::SpliceContributionMismatch => {
+				write!(f, "The built splice contribution did not match expected bounds.")
 			},
 		}
 	}

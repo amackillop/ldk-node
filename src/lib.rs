@@ -207,8 +207,9 @@ use types::{
 	KeysManager, OnionMessenger, PaymentStore, PeerManager, Router, Scorer, Sweeper, Wallet,
 };
 pub use types::{
-	ChannelCounterparty, ChannelDetails, CustomTlvRecord, PeerDetails, ReserveType,
-	SpliceCandidate, SpliceContribution, SpliceDetails, UserChannelId, UserSpliceId,
+	ChannelCounterparty, ChannelDetails, CustomTlvRecord, ExpectedSpliceInContribution,
+	PeerDetails, ReserveType, SpliceCandidate, SpliceContribution, SpliceDetails, UserChannelId,
+	UserSpliceId,
 };
 #[cfg(feature = "storage-vss")]
 pub use vss_client;
@@ -2155,12 +2156,13 @@ impl Node {
 						confirmed_unlocked_sats,
 					)?
 				},
-				SpliceInSource::Inputs(outpoints) => {
+				SpliceInSource::Inputs { outpoints, expected } => {
 					let inputs = self.wallet.confirmed_funding_inputs_for(outpoints)?;
 					self.splice_in_manual_inputs_contribution(
 						funding_template,
 						inputs,
 						true,
+						expected,
 						feerate,
 						max_feerate,
 					)?
@@ -2218,6 +2220,7 @@ impl Node {
 			funding_template,
 			inputs,
 			false,
+			None,
 			feerate,
 			max_feerate,
 		)
@@ -2225,10 +2228,13 @@ impl Node {
 
 	/// Builds a contribution consuming `inputs` in full, retaining any anchor reserve as an output
 	/// to one of our own addresses. When `require_unlocked` is set, refuses with
-	/// [`Error::InvalidOutpoint`] if any input became locked before locking them.
+	/// [`Error::InvalidOutpoint`] if any input became locked before locking them. When `expected`
+	/// is set, verifies the built contribution matches before locking any inputs, refusing with
+	/// [`Error::SpliceContributionMismatch`] on discrepancy.
 	fn splice_in_manual_inputs_contribution(
 		&self, funding_template: FundingTemplate, inputs: Vec<ConfirmedUtxo>,
-		require_unlocked: bool, feerate: bitcoin::FeeRate, max_feerate: bitcoin::FeeRate,
+		require_unlocked: bool, expected: Option<ExpectedSpliceInContribution>,
+		feerate: bitcoin::FeeRate, max_feerate: bitcoin::FeeRate,
 	) -> Result<FundingContribution, Error> {
 		let cur_anchor_reserve_sats =
 			total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
@@ -2272,6 +2278,34 @@ impl Node {
 			feerate,
 		);
 		let built = built.and_then(|contribution| {
+			if let Some(expected) = expected {
+				let value_added_sats = contribution.value_added().to_sat();
+				let estimated_fee_sats = contribution.estimated_fee().to_sat();
+				let total_matches = value_added_sats.checked_add(estimated_fee_sats)
+					== Some(expected.total_input_sats);
+				let fee_within_max = estimated_fee_sats <= expected.max_fee_sats;
+				let rate_matches = contribution.feerate() == feerate;
+				if !total_matches
+					|| !fee_within_max
+					|| !rate_matches
+					|| !contribution.outputs().is_empty()
+				{
+					log_error!(
+						self.logger,
+						"Built splice-in contribution mismatched expected bounds: added={}sats, \
+						 fee={}sats, outputs={}, feerate={} sat/kw (expected total={}sats, \
+						 max_fee={}sats, feerate={} sat/kw)",
+						value_added_sats,
+						estimated_fee_sats,
+						contribution.outputs().len(),
+						contribution.feerate().to_sat_per_kwu(),
+						expected.total_input_sats,
+						expected.max_fee_sats,
+						feerate.to_sat_per_kwu(),
+					);
+					return Err(Error::SpliceContributionMismatch);
+				}
+			}
 			// These inputs were not chosen by the wallet's coin selection, which would have locked
 			// them. LDK reports them once it lets the contribution go.
 			let outpoints = contribution.inputs().iter().map(|input| input.outpoint()).collect();
@@ -2460,6 +2494,11 @@ impl Node {
 	/// or names any outpoint that is not an unspent, confirmed, mature, unlocked wallet output.
 	/// Other confirmed wallet coins are left untouched.
 	///
+	/// When `expected_contribution` is `Some`, verifies the built contribution matches its
+	/// `total_input_sats`, `max_fee_sats`, resolved `feerate`, and empty outputs before locking
+	/// inputs or calling LDK, refusing with [`NodeError::SpliceContributionMismatch`] on mismatch
+	/// without locking any coins.
+	///
 	/// `min_fee_rate`, `max_fee_rate`, and `user_splice_id` behave as in [`Node::splice_in_with_all`].
 	///
 	/// # Experimental API
@@ -2469,7 +2508,8 @@ impl Node {
 	pub fn splice_in_with_inputs(
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
 		outpoints: Vec<bitcoin::OutPoint>, min_fee_rate: Option<FfiFeeRate>,
-		max_fee_rate: Option<FfiFeeRate>, user_splice_id: UserSpliceId,
+		max_fee_rate: Option<FfiFeeRate>,
+		expected_contribution: Option<ExpectedSpliceInContribution>, user_splice_id: UserSpliceId,
 	) -> Result<SpliceContribution, Error> {
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
@@ -2477,7 +2517,7 @@ impl Node {
 		self.splice_in_inner(
 			user_channel_id,
 			counterparty_node_id,
-			SpliceInSource::Inputs(&outpoints),
+			SpliceInSource::Inputs { outpoints: &outpoints, expected: expected_contribution },
 			maybe_map_fee_rate_opt(min_fee_rate),
 			maybe_map_fee_rate_opt(max_fee_rate),
 			user_splice_id,
@@ -3602,7 +3642,7 @@ pub(crate) fn apply_zero_conf_splice_min_depths(
 
 enum SpliceInSource<'a> {
 	Exact { amount_sats: u64 },
-	Inputs(&'a [bitcoin::OutPoint]),
+	Inputs { outpoints: &'a [bitcoin::OutPoint], expected: Option<ExpectedSpliceInContribution> },
 	Max { excluded_outpoints: &'a [bitcoin::OutPoint] },
 }
 

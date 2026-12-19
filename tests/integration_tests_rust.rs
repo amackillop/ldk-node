@@ -52,9 +52,9 @@ use ldk_node::payment::{
 	TransactionType, UnifiedPaymentResult, UnspentOutput,
 };
 use ldk_node::{
-	BuildError, Builder, Event, Node, NodeError, ReserveType, SpliceCandidateStatus,
-	SpliceDiscardReason, SpliceFailureReason, SpliceOutput, SpliceParameters, SpliceTxStatus,
-	UserChannelId, UserSpliceId,
+	BuildError, Builder, Event, ExpectedSpliceInContribution, Node, NodeError, ReserveType,
+	SpliceCandidateStatus, SpliceDiscardReason, SpliceFailureReason, SpliceOutput,
+	SpliceParameters, SpliceTxStatus, UserChannelId, UserSpliceId,
 };
 use lightning::chain::channelmonitor::ANTI_REORG_DELAY;
 use lightning::ln::channelmanager::{PaymentId, BREAKDOWN_TIMEOUT};
@@ -5536,11 +5536,39 @@ async fn splice_in_with_inputs_spends_only_named_coins_and_refuses_invalid_outpo
 				bad,
 				Some(fee_rate.into()),
 				Some(fee_rate.into()),
+				None,
 				UserSpliceId(1),
 			),
 			Err(NodeError::InvalidOutpoint)
 		);
 	}
+
+	// Mismatched expected contribution bounds are refused before locking inputs or calling LDK.
+	for bad_expected in [
+		ExpectedSpliceInContribution { total_input_sats: coin_sat - 1, max_fee_sats: 10_000 },
+		ExpectedSpliceInContribution { total_input_sats: coin_sat, max_fee_sats: 1 },
+	] {
+		assert_eq!(
+			node_b.splice_in_with_inputs(
+				&user_channel_id_b,
+				node_a.node_id(),
+				vec![included],
+				Some(fee_rate.into()),
+				Some(fee_rate.into()),
+				Some(bad_expected),
+				UserSpliceId(2),
+			),
+			Err(NodeError::SpliceContributionMismatch)
+		);
+	}
+	assert!(
+		node_b
+			.onchain_payment()
+			.list_unspent()
+			.iter()
+			.all(|u| u.outpoint != included || !u.is_locked),
+		"mismatched expected contribution must not lock inputs"
+	);
 
 	let contribution = node_b
 		.splice_in_with_inputs(
@@ -5549,6 +5577,7 @@ async fn splice_in_with_inputs_spends_only_named_coins_and_refuses_invalid_outpo
 			vec![included],
 			Some(fee_rate.into()),
 			Some(fee_rate.into()),
+			Some(ExpectedSpliceInContribution { total_input_sats: coin_sat, max_fee_sats: 435 }),
 			UserSpliceId(7),
 		)
 		.unwrap();

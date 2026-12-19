@@ -2345,8 +2345,6 @@ impl Wallet {
 		self.release_inputs_and_outputs(Vec::new(), outputs).await
 	}
 
-	/// Locks `outpoints` against selection for another transaction, for inputs chosen without
-	/// [`Self::select_confirmed_utxos`].
 	/// Locks `outpoints`, failing with [`Error::InvalidOutpoint`] without locking any if one is
 	/// already locked.
 	pub(crate) async fn lock_unreserved_outpoints(

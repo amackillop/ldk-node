@@ -718,6 +718,19 @@ pub struct SpliceCandidate {
 	pub status: SpliceCandidateStatus,
 }
 
+/// Expected contribution bounds verified before locking inputs or passing a splice-in to LDK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct ExpectedSpliceInContribution {
+	/// Total value of the selected inputs, in satoshis.
+	///
+	/// The built contribution must have `value_added + estimated_fee == total_input_sats` and no
+	/// extra outputs (such as an unexpected anchor reserve).
+	pub total_input_sats: u64,
+	/// Maximum estimated fee the caller allows for the built contribution, in satoshis.
+	pub max_fee_sats: u64,
+}
+
 /// Our contribution to a splice round, as reported in [`SpliceCandidate::contribution`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
