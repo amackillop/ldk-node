@@ -4310,6 +4310,8 @@ mod tests {
 		fail_writes: Arc<Mutex<usize>>,
 		/// Every successfully-applied write payload, captured in application order.
 		applied_writes: Arc<Mutex<Vec<Vec<u8>>>>,
+		/// When set, the next write signals `started` and applies only after `release`.
+		gate: Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
 	}
 
 	impl FaultingStore {
@@ -4318,7 +4320,16 @@ mod tests {
 				inner: Arc::new(InMemoryStore::new()),
 				fail_writes: Arc::new(Mutex::new(0)),
 				applied_writes: Arc::new(Mutex::new(Vec::new())),
+				gate: Arc::new(Mutex::new(None)),
 			}
+		}
+
+		/// Hold the next write pending: returns (started, release).
+		fn gate_next_write(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+			let started = Arc::new(tokio::sync::Notify::new());
+			let release = Arc::new(tokio::sync::Notify::new());
+			*self.gate.lock().unwrap() = Some((Arc::clone(&started), Arc::clone(&release)));
+			(started, release)
 		}
 
 		/// Cause the next `n` writes to fail before succeeding.
@@ -4419,6 +4430,7 @@ mod tests {
 				}
 			};
 			let applied_writes = Arc::clone(&self.applied_writes);
+			let gate = self.gate.lock().unwrap().take();
 			// Owned copies so the boxed future is `'static`. Crucially, we defer the inner
 			// `write` call until *inside* the async block, after the fail decision: `InMemoryStore`
 			// applies its effect synchronously at `write()` call time, so an eager call would
@@ -4434,6 +4446,10 @@ mod tests {
 						lightning::io::ErrorKind::Other,
 						"injected write failure",
 					));
+				}
+				if let Some((started, release)) = gate {
+					started.notify_one();
+					release.notified().await;
 				}
 				let res = KVStore::write(
 					&*inner,
@@ -4679,6 +4695,47 @@ mod tests {
 		// The persisted state never dropped `a`, so it is correctly restored as the front.
 		assert_eq!(restored.next_event(), Some(a.clone()));
 		assert_eq!(restored.next_event_async().await, a);
+	}
+
+	/// An older snapshot's write completing after a newer one's must not win: enqueue `b`
+	/// with its write held pending, ack `a` meanwhile, then let `b`'s write land.
+	#[tokio::test]
+	async fn event_queue_stale_write_does_not_overwrite_newer() {
+		let store = Arc::new(FaultingStore::new());
+		let logger = Arc::new(TestLogger::new());
+		let event_queue =
+			Arc::new(EventQueue::new(Arc::clone(&store) as Arc<DynStore>, Arc::clone(&logger)));
+		let a = Event::ChannelReady {
+			channel_id: ChannelId([1u8; 32]),
+			user_channel_id: UserChannelId(1),
+			counterparty_node_id: None,
+			funding_txo: None,
+		};
+		let b = Event::ChannelReady {
+			channel_id: ChannelId([2u8; 32]),
+			user_channel_id: UserChannelId(2),
+			counterparty_node_id: None,
+			funding_txo: None,
+		};
+		event_queue.add_event(a.clone()).await.unwrap();
+
+		let (started, release) = store.gate_next_write();
+		let eq = Arc::clone(&event_queue);
+		let add_b = tokio::spawn(async move { eq.add_event(b).await });
+		started.notified().await;
+
+		let eq = Arc::clone(&event_queue);
+		let ack_a = tokio::spawn(async move { eq.event_handled().await });
+		for _ in 0..10 {
+			tokio::task::yield_now().await;
+		}
+		release.notify_one();
+		add_b.await.unwrap().unwrap();
+		ack_a.await.unwrap().unwrap();
+
+		let persisted = persisted_event_queue(&store).await;
+		assert_eq!(persisted.len(), 1, "persisted {:?}", persisted);
+		assert_eq!(event_queue.next_event(), persisted.front().cloned());
 	}
 
 	#[tokio::test]
