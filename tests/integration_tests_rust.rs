@@ -5570,6 +5570,14 @@ async fn splice_in_with_inputs_spends_only_named_coins_and_refuses_invalid_outpo
 		"mismatched expected contribution must not lock inputs"
 	);
 
+	let channel_id_b = node_b
+		.list_channels()
+		.into_iter()
+		.find(|c| c.user_channel_id == user_channel_id_b)
+		.expect("channel exists")
+		.channel_id;
+	assert!(!node_b.splice_request_pending(&channel_id_b, node_a.node_id(), UserSpliceId(7)));
+
 	let contribution = node_b
 		.splice_in_with_inputs(
 			&user_channel_id_b,
@@ -5582,6 +5590,7 @@ async fn splice_in_with_inputs_spends_only_named_coins_and_refuses_invalid_outpo
 		)
 		.unwrap();
 	assert_eq!(contribution.user_splice_id, Some(UserSpliceId(7)));
+	assert!(node_b.splice_request_pending(&channel_id_b, node_a.node_id(), UserSpliceId(7)));
 	let splice_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
 	wait_for_tx(&electrsd.client, splice_txo.txid).await;
 
@@ -5597,6 +5606,7 @@ async fn splice_in_with_inputs_spends_only_named_coins_and_refuses_invalid_outpo
 	node_b.sync_wallets().unwrap();
 	expect_channel_ready_event!(node_a, node_b.node_id());
 	expect_channel_ready_event!(node_b, node_a.node_id());
+	assert!(!node_b.splice_request_pending(&channel_id_b, node_a.node_id(), UserSpliceId(7)));
 	assert_eq!(node_b.list_balances().spendable_onchain_balance_sats, 2 * coin_sat);
 
 	node_a.stop().unwrap();

@@ -166,6 +166,7 @@ use lightning::ln::funding::{
 };
 use lightning::ln::msgs::{BaseMessageHandler, SocketAddress};
 use lightning::ln::peer_handler::CustomMessageHandler;
+use lightning::ln::types::ChannelId;
 use lightning::routing::gossip::NodeAlias;
 use lightning::sign::EntropySource;
 use lightning::util::persist::KVStore;
@@ -2521,6 +2522,22 @@ impl Node {
 			maybe_map_fee_rate_opt(min_fee_rate),
 			maybe_map_fee_rate_opt(max_fee_rate),
 			user_splice_id,
+		)
+	}
+
+	/// Returns whether a splice request tagged with `user_splice_id` on `channel_id` is still live
+	/// in LDK or has an undelivered [`Event::ChannelReady`] or [`Event::SpliceNegotiationFailed`]
+	/// queued inside `ChannelManager`.
+	///
+	/// May be called before [`Node::start`] during startup reconciliation.
+	pub fn splice_request_pending(
+		&self, channel_id: &ChannelId, counterparty_node_id: PublicKey,
+		user_splice_id: UserSpliceId,
+	) -> bool {
+		self.channel_manager.splice_request_pending(
+			channel_id,
+			&counterparty_node_id,
+			user_splice_id.0,
 		)
 	}
 
