@@ -97,6 +97,8 @@ interface Node {
 	[Throws=NodeError]
 	SpliceContribution splice_in_with_all([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, FeeRate? min_fee_rate, FeeRate? max_fee_rate, sequence<OutPoint> excluded_outpoints, UserSpliceId user_splice_id);
 	[Throws=NodeError]
+	SpliceContribution splice_in_with_inputs([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, sequence<OutPoint> outpoints, FeeRate? min_fee_rate, FeeRate? max_fee_rate, UserSpliceId user_splice_id);
+	[Throws=NodeError]
 	SpliceContribution splice_out([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, [ByRef]Address address, u64 splice_amount_sats, FeeRate? min_fee_rate, FeeRate? max_fee_rate, UserSpliceId user_splice_id);
 	[Throws=NodeError]
 	SpliceContribution splice_out_max([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, [ByRef]Address address, FeeRate? min_fee_rate, FeeRate? max_fee_rate, UserSpliceId user_splice_id);
@@ -231,6 +233,7 @@ enum NodeError {
 	"InvalidPayerProof",
 	"RouteNotFound",
 	"InvalidSpliceId",
+	"InvalidOutpoint",
 };
 
 typedef dictionary NodeStatus;

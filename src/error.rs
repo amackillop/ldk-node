@@ -159,6 +159,8 @@ pub enum Error {
 	RouteNotFound,
 	/// The given splice ID is invalid.
 	InvalidSpliceId,
+	/// A given outpoint is not an available confirmed wallet output.
+	InvalidOutpoint,
 }
 
 impl fmt::Display for Error {
@@ -263,6 +265,9 @@ impl fmt::Display for Error {
 			Self::InvalidPayerProof => write!(f, "The provided payer proof is invalid."),
 			Self::RouteNotFound => write!(f, "No route to the payee was found."),
 			Self::InvalidSpliceId => write!(f, "The given splice ID is invalid."),
+			Self::InvalidOutpoint => {
+				write!(f, "A given outpoint is not an available confirmed wallet output.")
+			},
 		}
 	}
 }
