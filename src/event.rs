@@ -509,7 +509,42 @@ pub enum Event {
 		/// before an upgrade to this version and reports after it.
 		parameters: Option<SpliceParameters>,
 	},
+	/// A negotiated or signed channel splice round with local inputs or outputs was discarded
+	/// without confirming: the channel closed, a sibling round locked, a conflicting transaction
+	/// confirmed beyond the reorg depth, or an unbroadcast round was abandoned.
+	///
+	/// This event is not emitted when only the counterparty contributed to a splice.
+	SpliceDiscarded {
+		/// The `channel_id` of the channel.
+		channel_id: ChannelId,
+		/// The transaction id of the discarded splice round, if one was recorded.
+		txid: Option<Txid>,
+		/// Why the splice round was discarded.
+		reason: Option<SpliceDiscardReason>,
+	},
 }
+
+/// Why a negotiated or signed channel splice round with local inputs or outputs was discarded
+/// without confirming, in [`Event::SpliceDiscarded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum SpliceDiscardReason {
+	/// The round was signed while awaiting broadcast and abandoned before confirming.
+	Abandoned,
+	/// The channel closed with no remaining splice round of ours that can still confirm.
+	ChannelClosed,
+	/// A conflicting transaction confirmed beyond the reorg depth, invalidating the round.
+	Conflicted,
+	/// A sibling splice round was promoted to the channel's funding, superseding this round.
+	Superseded,
+}
+
+impl_writeable_tlv_based_enum_upgradable!(SpliceDiscardReason,
+	(1, Abandoned) => {},
+	(3, ChannelClosed) => {},
+	(5, Conflicted) => {},
+	(7, Superseded) => {},
+);
 
 impl_writeable_tlv_based_enum!(Event,
 	(0, PaymentSuccessful) => {
@@ -595,6 +630,11 @@ impl_writeable_tlv_based_enum!(Event,
 		(9, reason, upgradable_option),
 		(11, parameters, upgradable_option),
 	},
+	(10, SpliceDiscarded) => {
+		(1, channel_id, required),
+		(3, txid, option),
+		(5, reason, upgradable_option),
+	},
 );
 
 pub struct EventQueue<L: Deref>
@@ -618,9 +658,19 @@ where
 	}
 
 	pub(crate) async fn add_event(&self, event: Event) -> Result<(), Error> {
+		self.add_events(std::iter::once(event)).await
+	}
+
+	pub(crate) async fn add_events(
+		&self, events: impl IntoIterator<Item = Event>,
+	) -> Result<(), Error> {
+		let events: Vec<Event> = events.into_iter().collect();
+		if events.is_empty() {
+			return Ok(());
+		}
 		let data = {
 			let mut locked_queue = self.queue.lock().expect("lock");
-			locked_queue.push_back(event);
+			locked_queue.extend(events);
 			EventQueueSerWrapper(&locked_queue).encode()
 		};
 
@@ -1051,6 +1101,20 @@ where
 				);
 			},
 		}
+	}
+
+	/// Drops any unbroadcast signed splice rounds of `channel_id` that LDK no longer tracks when
+	/// handling `LdkEvent::DiscardFunding` for a listed channel.
+	///
+	/// `FundingInfo::Contribution` is always paired with `Event::SpliceNegotiationFailed` (which
+	/// LDK queues after `DiscardFunding`), an immediate `funding_contributed` error, or a sibling
+	/// promotion already reported by `Event::ChannelReady`; emitting `Event::SpliceDiscarded`
+	/// (`Abandoned`) here would precede and shadow that failure reason.
+	async fn resolve_open_channel_discard_funding(
+		&self, channel_id: ChannelId, tracked_rounds: &[Txid], funding_info: &FundingInfo,
+	) -> Result<(), Error> {
+		let emit_discarded = !matches!(funding_info, FundingInfo::Contribution { .. });
+		self.wallet.drop_abandoned_splice_rounds(channel_id, tracked_rounds, emit_discarded).await
 	}
 
 	pub async fn handle_event(&self, event: LdkEvent) -> Result<(), ReplayEvent> {
@@ -2435,29 +2499,34 @@ where
 				// promoted round, and whatever was negotiated behind it — or left to the close for
 				// a channel the manager no longer lists (see
 				// `Wallet::resolve_promoted_splice_round`).
-				if let Some(funding_txo) = funding_txo {
+				let promoted_discards = if let Some(funding_txo) = funding_txo {
 					let tracked_rounds =
 						self.tracked_splice_rounds(counterparty_node_id, channel_id);
-					if let Err(e) = self
+					match self
 						.wallet
-						.resolve_promoted_splice_round(
+						.prepare_promoted_splice_round_discards(
 							channel_id,
 							funding_txo.txid,
 							tracked_rounds.as_deref(),
 						)
 						.await
 					{
-						log_error!(
-							self.logger,
-							"Failed to resolve the funding payments of channel {} as splice round \
-							{} locked: {}",
-							channel_id,
-							funding_txo.txid,
-							e,
-						);
-						return Err(ReplayEvent());
+						Ok(discards) => Some(discards),
+						Err(e) => {
+							log_error!(
+								self.logger,
+								"Failed to resolve the funding payments of channel {} as splice round \
+								{} locked: {}",
+								channel_id,
+								funding_txo.txid,
+								e,
+							);
+							return Err(ReplayEvent());
+						},
 					}
-				}
+				} else {
+					None
+				};
 
 				self.liquidity_source
 					.lsps2_service()
@@ -2470,13 +2539,30 @@ where
 					counterparty_node_id: Some(counterparty_node_id),
 					funding_txo,
 				};
-				match self.event_queue.add_event(event).await {
+				let (discard_events, entries_to_remove) = match promoted_discards {
+					Some(discards) => (discards.events, discards.entries_to_remove),
+					None => (Vec::new(), Vec::new()),
+				};
+				match self
+					.event_queue
+					.add_events(std::iter::once(event).chain(discard_events))
+					.await
+				{
 					Ok(_) => {},
 					Err(e) => {
 						log_error!(self.logger, "Failed to push to event queue: {}", e);
 						return Err(ReplayEvent());
 					},
 				};
+				if let Err(e) = self.wallet.finish_discarded_entries(&entries_to_remove).await {
+					log_error!(
+						self.logger,
+						"Failed to remove discarded splice tracker entries of channel {}: {}",
+						channel_id,
+						e,
+					);
+					return Err(ReplayEvent());
+				}
 			},
 			LdkEvent::ChannelClosed {
 				channel_id,
@@ -2515,19 +2601,26 @@ where
 					.unwrap_or_default();
 				let tracked_rounds =
 					closed_channel_tracked_rounds(channel_funding_txo, watched_txids);
-				if let Err(e) = self
+				let closed_discards = match self
 					.wallet
-					.resolve_closed_channel_splice_rounds(channel_id, &tracked_rounds)
+					.prepare_closed_channel_splice_round_discards(
+						channel_id,
+						&tracked_rounds,
+						false,
+					)
 					.await
 				{
-					log_error!(
-						self.logger,
-						"Failed to resolve the funding payments of channel {} at its close: {}",
-						channel_id,
-						e,
-					);
-					return Err(ReplayEvent());
-				}
+					Ok(discards) => discards,
+					Err(e) => {
+						log_error!(
+							self.logger,
+							"Failed to resolve the funding payments of channel {} at its close: {}",
+							channel_id,
+							e,
+						);
+						return Err(ReplayEvent());
+					},
+				};
 
 				// `counterparty_node_id` has been set on every `ChannelClosed` since LDK 0.0.117.
 				let counterparty_node_id = counterparty_node_id
@@ -2573,13 +2666,28 @@ where
 					reason: Some(reason),
 				};
 
-				match self.event_queue.add_event(event).await {
+				match self
+					.event_queue
+					.add_events(std::iter::once(event).chain(closed_discards.events))
+					.await
+				{
 					Ok(_) => {},
 					Err(e) => {
 						log_error!(self.logger, "Failed to push to event queue: {}", e);
 						return Err(ReplayEvent());
 					},
 				};
+				if let Err(e) =
+					self.wallet.finish_discarded_entries(&closed_discards.entries_to_remove).await
+				{
+					log_error!(
+						self.logger,
+						"Failed to remove discarded splice tracker entries of closed channel {}: {}",
+						channel_id,
+						e,
+					);
+					return Err(ReplayEvent());
+				}
 
 				// We only tell the LSPS2 service once the event can't be replayed anymore, as it
 				// would otherwise fail the HTLCs of a payment retried in the meantime.
@@ -2618,7 +2726,12 @@ where
 							channel.splice_details.as_ref(),
 							channel.funding_txo,
 						);
-						self.wallet.drop_abandoned_splice_rounds(channel_id, &tracked_rounds).await
+						self.resolve_open_channel_discard_funding(
+							channel_id,
+							&tracked_rounds,
+							&funding_info,
+						)
+						.await
 					},
 					None => {
 						let tracked_rounds = match self.chain_monitor.get_monitor(channel_id) {
@@ -3078,8 +3191,12 @@ where
 				if let Some(tracked_rounds) =
 					self.tracked_splice_rounds(counterparty_node_id, channel_id)
 				{
-					if let Err(e) =
-						self.wallet.drop_abandoned_splice_rounds(channel_id, &tracked_rounds).await
+					// `Event::SpliceNegotiationFailed` is queued below for this failure, so do not
+					// emit a second `Event::SpliceDiscarded` for the abandoned round.
+					if let Err(e) = self
+						.wallet
+						.drop_abandoned_splice_rounds(channel_id, &tracked_rounds, false)
+						.await
 					{
 						log_error!(
 							self.logger,
@@ -3710,6 +3827,57 @@ mod tests {
 		assert_eq!(deser_event_queue.next_event(), Some(expected_event));
 	}
 
+	#[tokio::test]
+	async fn splice_discarded_round_trips_all_reasons_and_optional_fields() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let logger = Arc::new(TestLogger::new());
+		let event_queue = EventQueue::new(Arc::clone(&store), Arc::clone(&logger));
+		let channel_id = ChannelId([9u8; 32]);
+		let txid = bitcoin::hashes::Hash::from_byte_array([0x42; 32]);
+		let events = [
+			Event::SpliceDiscarded {
+				channel_id,
+				txid: Some(txid),
+				reason: Some(SpliceDiscardReason::Abandoned),
+			},
+			Event::SpliceDiscarded {
+				channel_id,
+				txid: Some(txid),
+				reason: Some(SpliceDiscardReason::ChannelClosed),
+			},
+			Event::SpliceDiscarded {
+				channel_id,
+				txid: None,
+				reason: Some(SpliceDiscardReason::Conflicted),
+			},
+			Event::SpliceDiscarded {
+				channel_id,
+				txid: Some(txid),
+				reason: Some(SpliceDiscardReason::Superseded),
+			},
+			Event::SpliceDiscarded { channel_id, txid: None, reason: None },
+		];
+		for event in &events {
+			event_queue.add_event(event.clone()).await.unwrap();
+		}
+
+		let persisted_bytes = KVStore::read(
+			&*store,
+			EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
+			EVENT_QUEUE_PERSISTENCE_SECONDARY_NAMESPACE,
+			EVENT_QUEUE_PERSISTENCE_KEY,
+		)
+		.await
+		.unwrap();
+		let deser_event_queue =
+			EventQueue::read(&mut &persisted_bytes[..], (Arc::clone(&store), logger)).unwrap();
+		for expected in events {
+			assert_eq!(deser_event_queue.next_event(), Some(expected));
+			deser_event_queue.event_handled().await.unwrap();
+		}
+		assert_eq!(deser_event_queue.next_event(), None);
+	}
+
 	#[test]
 	fn legacy_reader_ignores_splice_failure_reason_and_parameters() {
 		let counterparty_node_id = PublicKey::from_str(
@@ -3970,5 +4138,182 @@ mod tests {
 		assert_eq!(EventQueueSerWrapper(&queue).encode(), legacy_bytes);
 		let read_queue: EventQueueDeserWrapper = Readable::read(&mut &legacy_bytes[..]).unwrap();
 		assert_eq!(read_queue.0, queue);
+	}
+
+	#[test]
+	fn discard_funding_contribution_before_splice_negotiation_failed_preserves_failure_reason() {
+		use bitcoin::hashes::Hash as _;
+		use bitcoin::transaction::Version;
+		use bitcoin::{OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+		use lightning::chain::chaininterface::{ChannelFunding, FundingPurpose};
+		use lightning::util::wallet_utils::Wallet as LdkWallet;
+
+		use crate::entropy::NodeEntropy;
+
+		let mut config = Config::default();
+		config.network = bitcoin::Network::Regtest;
+		let mut builder = crate::Builder::from_config(config);
+		builder.set_log_facade_logger();
+		#[cfg(not(feature = "uniffi"))]
+		let entropy = NodeEntropy::from_seed_bytes([42; 64]);
+		#[cfg(feature = "uniffi")]
+		let entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
+		let node = builder.build_with_store(entropy, InMemoryStore::new()).unwrap();
+		let bump_tx_event_handler = Arc::new(BumpTransactionEventHandler::new(
+			Arc::clone(&node.tx_broadcaster),
+			Arc::new(LdkWallet::new(Arc::clone(&node.wallet), Arc::clone(&node.logger))),
+			Arc::clone(&node.keys_manager),
+			Arc::clone(&node.logger),
+		));
+		let event_handler = EventHandler::new(
+			Arc::clone(&node.event_queue),
+			Arc::clone(&node.wallet),
+			bump_tx_event_handler,
+			Arc::clone(&node.channel_manager),
+			Arc::clone(&node.chain_monitor),
+			Arc::clone(&node.connection_manager),
+			Arc::clone(&node.output_sweeper),
+			Arc::clone(&node.network_graph),
+			Arc::clone(&node.liquidity_source),
+			Arc::clone(&node.payment_store),
+			Arc::clone(&node.forwarding_store),
+			Arc::clone(&node.peer_store),
+			Arc::clone(&node.keys_manager),
+			None,
+			Arc::clone(&node.onion_messenger),
+			node.om_mailbox.clone(),
+			node.prober.clone(),
+			Arc::clone(&node.runtime),
+			Arc::clone(&node.logger),
+			Arc::clone(&node.config),
+			Arc::clone(&node.pending_funding_fee_rates),
+		);
+
+		let channel_id = ChannelId([0x41; 32]);
+		let counterparty_node_id = PublicKey::from_str(
+			"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+		)
+		.unwrap();
+		let wallet_script = node.onchain_payment().new_address().unwrap().script_pubkey();
+
+		let record_round = |byte: u8| {
+			let splice_out =
+				TxOut { value: Amount::from_sat(500_000), script_pubkey: ScriptBuf::new() };
+			let contribution = crate::wallet::test_utils::test_funding_contribution_with_outputs(
+				300,
+				253,
+				std::slice::from_ref(&splice_out),
+			);
+			let tx = Transaction {
+				version: Version::TWO,
+				lock_time: LockTime::ZERO,
+				input: vec![TxIn {
+					previous_output: OutPoint::new(Txid::from_byte_array([byte; 32]), 0),
+					script_sig: ScriptBuf::new(),
+					sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+					witness: Witness::new(),
+				}],
+				output: vec![
+					TxOut { value: Amount::from_sat(50_000), script_pubkey: wallet_script.clone() },
+					splice_out,
+				],
+			};
+			let txid = tx.compute_txid();
+			let candidates = vec![FundingCandidate {
+				txid,
+				channels: vec![ChannelFunding {
+					counterparty_node_id,
+					channel_id,
+					purpose: FundingPurpose::Splice,
+					contribution: Some(contribution),
+				}],
+			}];
+			node.runtime.block_on(node.wallet.record_signed_funding(&tx, &candidates)).unwrap();
+			(tx, txid)
+		};
+
+		let (_tx_aborted, _txid_aborted) = record_round(0x11);
+		node.runtime.block_on(async {
+			event_handler
+				.resolve_open_channel_discard_funding(
+					channel_id,
+					&[],
+					&FundingInfo::Contribution { inputs: Vec::new(), outputs: Vec::new() },
+				)
+				.await
+				.unwrap();
+			event_handler
+				.handle_event(LdkEvent::SpliceNegotiationFailed {
+					channel_id,
+					user_channel_id: 7,
+					counterparty_node_id,
+					contribution: None,
+					reason: LdkNegotiationFailureReason::CounterpartyAborted {
+						msg: UntrustedString("tx_abort".to_string()),
+					},
+				})
+				.await
+				.unwrap();
+		});
+		assert_eq!(
+			node.next_event(),
+			Some(Event::SpliceNegotiationFailed {
+				channel_id,
+				user_channel_id: UserChannelId(7),
+				counterparty_node_id,
+				reason: Some(SpliceFailureReason::CounterpartyAborted {
+					msg: UntrustedString("tx_abort".to_string()),
+				}),
+				parameters: None,
+			})
+		);
+		node.event_handled().unwrap();
+		assert_eq!(node.next_event(), None);
+
+		let (_tx_outpoint, txid_outpoint) = record_round(0x22);
+		node.runtime.block_on(async {
+			event_handler
+				.resolve_open_channel_discard_funding(
+					channel_id,
+					&[],
+					&FundingInfo::OutPoint {
+						outpoint: LdkOutPoint { txid: txid_outpoint, index: 0 },
+					},
+				)
+				.await
+				.unwrap();
+		});
+		assert_eq!(
+			node.next_event(),
+			Some(Event::SpliceDiscarded {
+				channel_id,
+				txid: Some(txid_outpoint),
+				reason: Some(SpliceDiscardReason::Abandoned),
+			})
+		);
+		node.event_handled().unwrap();
+		assert_eq!(node.next_event(), None);
+
+		let (tx_full, txid_full) = record_round(0x33);
+		node.runtime.block_on(async {
+			event_handler
+				.resolve_open_channel_discard_funding(
+					channel_id,
+					&[],
+					&FundingInfo::Tx { transaction: tx_full },
+				)
+				.await
+				.unwrap();
+		});
+		assert_eq!(
+			node.next_event(),
+			Some(Event::SpliceDiscarded {
+				channel_id,
+				txid: Some(txid_full),
+				reason: Some(SpliceDiscardReason::Abandoned),
+			})
+		);
+		node.event_handled().unwrap();
+		assert_eq!(node.next_event(), None);
 	}
 }

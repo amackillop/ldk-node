@@ -51,8 +51,8 @@ use ldk_node::payment::{
 	PaymentKind, PaymentStatus, TransactionType, UnifiedPaymentResult,
 };
 use ldk_node::{
-	BuildError, Builder, Event, Node, NodeError, ReserveType, SpliceFailureReason, SpliceOutput,
-	SpliceParameters, UserChannelId,
+	BuildError, Builder, Event, Node, NodeError, ReserveType, SpliceDiscardReason,
+	SpliceFailureReason, SpliceOutput, SpliceParameters, UserChannelId,
 };
 use lightning::chain::channelmonitor::ANTI_REORG_DELAY;
 use lightning::ln::channelmanager::{PaymentId, BREAKDOWN_TIMEOUT};
@@ -5720,6 +5720,15 @@ async fn broadcast_splice_round_lost_to_a_close_fails_its_payment() {
 			..
 		}
 	));
+	assert!(matches!(
+		node_a.next_event_async().await,
+		Event::SpliceDiscarded {
+			txid: Some(txid),
+			reason: Some(SpliceDiscardReason::ChannelClosed),
+			..
+		} if txid == splice_txo.txid
+	));
+	node_a.event_handled().unwrap();
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();
