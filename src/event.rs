@@ -58,6 +58,7 @@ use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger
 use crate::payment::asynchronous::om_mailbox::OnionMessageMailbox;
 use crate::payment::asynchronous::static_invoice_store::StaticInvoiceStore;
 use crate::payment::forwarding_store::{ForwardRecord, ForwardingStore};
+use crate::payment::inbound_hash_index::InboundPaymentHashIndex;
 use crate::payment::store::{
 	Channel, PaymentDetails, PaymentDetailsUpdate, PaymentDirection, PaymentKind, PaymentStatus,
 	TransactionType,
@@ -757,6 +758,7 @@ where
 	network_graph: Arc<Graph>,
 	liquidity_source: Arc<LiquiditySource<Arc<Logger>>>,
 	payment_store: Arc<PaymentStore>,
+	inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
 	forwarding_store: Arc<ForwardingStore>,
 	peer_store: Arc<PeerStore<L>>,
 	keys_manager: Arc<KeysManager>,
@@ -780,11 +782,11 @@ where
 		channel_manager: Arc<ChannelManager>, chain_monitor: Arc<ChainMonitor>,
 		connection_manager: Arc<ConnectionManager<L>>, output_sweeper: Arc<Sweeper>,
 		network_graph: Arc<Graph>, liquidity_source: Arc<LiquiditySource<Arc<Logger>>>,
-		payment_store: Arc<PaymentStore>, forwarding_store: Arc<ForwardingStore>,
-		peer_store: Arc<PeerStore<L>>, keys_manager: Arc<KeysManager>,
-		static_invoice_store: Option<StaticInvoiceStore>, onion_messenger: Arc<OnionMessenger>,
-		om_mailbox: Option<Arc<OnionMessageMailbox>>, prober: Option<Arc<Prober>>,
-		runtime: Arc<Runtime>, logger: L, config: Arc<Config>,
+		payment_store: Arc<PaymentStore>, inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
+		forwarding_store: Arc<ForwardingStore>, peer_store: Arc<PeerStore<L>>,
+		keys_manager: Arc<KeysManager>, static_invoice_store: Option<StaticInvoiceStore>,
+		onion_messenger: Arc<OnionMessenger>, om_mailbox: Option<Arc<OnionMessageMailbox>>,
+		prober: Option<Arc<Prober>>, runtime: Arc<Runtime>, logger: L, config: Arc<Config>,
 		pending_funding_fee_rates: Arc<Mutex<HashMap<u128, FeeRate>>>,
 	) -> Self {
 		Self {
@@ -798,6 +800,7 @@ where
 			network_graph,
 			liquidity_source,
 			payment_store,
+			inbound_payment_hash_index,
 			forwarding_store,
 			peer_store,
 			keys_manager,
@@ -972,6 +975,38 @@ where
 		}
 
 		Ok((payment_id, None))
+	}
+
+	async fn claim_inbound_funds(
+		&self, is_bolt11: bool, payment_hash: PaymentHash, payment_id: PaymentId,
+		preimage: PaymentPreimage,
+	) -> Result<(), ReplayEvent> {
+		if is_bolt11 {
+			let claim_guard = self.inbound_payment_hash_index.lock_claim().await;
+			if let Err(e) = self
+				.inbound_payment_hash_index
+				.record_if_not_claimed_locked(
+					&claim_guard,
+					&self.payment_store,
+					&payment_hash,
+					payment_id,
+				)
+				.await
+			{
+				log_error!(
+					self.logger,
+					"Failed to persist inbound payment hash barrier for hash {} / ID {}: {}",
+					hex_utils::to_string(&payment_hash.0),
+					payment_id,
+					e
+				);
+				return Err(ReplayEvent());
+			}
+			self.channel_manager.claim_funds(preimage);
+		} else {
+			self.channel_manager.claim_funds(preimage);
+		}
+		Ok(())
 	}
 
 	/// Cancels a splice whose funding transaction this node will not sign, so that LDK releases
@@ -1322,7 +1357,10 @@ where
 								hex_utils::to_string(&payment_hash.0),
 								amount_msat,
 							);
-							self.channel_manager.claim_funds(preimage);
+							let is_bolt11 =
+								matches!(purpose, PaymentPurpose::Bolt11InvoicePayment { .. });
+							self.claim_inbound_funds(is_bolt11, payment_hash, payment_id, preimage)
+								.await?;
 							return Ok(());
 						}
 
@@ -1502,6 +1540,7 @@ where
 					hex_utils::to_string(&payment_hash.0),
 					amount_msat,
 				);
+				let is_bolt11 = matches!(purpose, PaymentPurpose::Bolt11InvoicePayment { .. });
 				let payment_preimage = match purpose {
 					PaymentPurpose::Bolt11InvoicePayment {
 						payment_preimage,
@@ -1655,7 +1694,7 @@ where
 				};
 
 				if let Some(preimage) = payment_preimage {
-					self.channel_manager.claim_funds(preimage);
+					self.claim_inbound_funds(is_bolt11, payment_hash, payment_id, preimage).await?;
 				} else {
 					log_error!(
 						self.logger,
@@ -1698,6 +1737,7 @@ where
 					amount_msat,
 				);
 
+				let is_bolt11 = matches!(purpose, PaymentPurpose::Bolt11InvoicePayment { .. });
 				let (update, kind_for_insert) = match purpose {
 					PaymentPurpose::Bolt11InvoicePayment {
 						payment_preimage,
@@ -1779,6 +1819,32 @@ where
 					},
 				};
 
+				let claim_guard = if is_bolt11 {
+					let guard = self.inbound_payment_hash_index.lock_claim().await;
+					if let Err(e) = self
+						.inbound_payment_hash_index
+						.record_if_not_claimed_locked(
+							&guard,
+							&self.payment_store,
+							&payment_hash,
+							payment_id,
+						)
+						.await
+					{
+						log_error!(
+							self.logger,
+							"Failed to persist inbound payment hash index for hash {} / ID {}: {}",
+							hex_utils::to_string(&payment_hash.0),
+							payment_id,
+							e
+						);
+						return Err(ReplayEvent());
+					}
+					Some(guard)
+				} else {
+					None
+				};
+
 				match self.payment_store.update(update).await {
 					Ok(DataStoreUpdateResult::Updated) | Ok(DataStoreUpdateResult::Unchanged) => (
 						// No need to do anything if the idempotent update was applied, which might
@@ -1813,6 +1879,7 @@ where
 						return Err(ReplayEvent());
 					},
 				}
+				drop(claim_guard);
 
 				let event = Event::PaymentReceived {
 					payment_id,
@@ -3392,6 +3459,7 @@ mod tests {
 			Arc::clone(&node.network_graph),
 			Arc::clone(&node.liquidity_source),
 			Arc::clone(&node.payment_store),
+			Arc::clone(&node.inbound_payment_hash_index),
 			Arc::clone(&node.forwarding_store),
 			Arc::clone(&node.peer_store),
 			Arc::clone(&node.keys_manager),
@@ -3970,5 +4038,577 @@ mod tests {
 		assert_eq!(EventQueueSerWrapper(&queue).encode(), legacy_bytes);
 		let read_queue: EventQueueDeserWrapper = Readable::read(&mut &legacy_bytes[..]).unwrap();
 		assert_eq!(read_queue.0, queue);
+	}
+
+	#[derive(Clone)]
+	struct SharedBarrierTestStore {
+		inner: Arc<InMemoryStore>,
+		fail_index_writes: Arc<std::sync::atomic::AtomicBool>,
+	}
+
+	impl SharedBarrierTestStore {
+		fn new() -> Self {
+			Self {
+				inner: Arc::new(InMemoryStore::new()),
+				fail_index_writes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+			}
+		}
+	}
+
+	impl KVStore for SharedBarrierTestStore {
+		fn read(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+		) -> impl Future<Output = Result<Vec<u8>, lightning::io::Error>> + Send + 'static {
+			self.inner.read(primary_namespace, secondary_namespace, key)
+		}
+
+		fn write(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+		) -> impl Future<Output = Result<(), lightning::io::Error>> + Send + 'static {
+			let fail = primary_namespace == crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE
+				&& self.fail_index_writes.load(Ordering::SeqCst);
+			let inner = Arc::clone(&self.inner);
+			let primary = primary_namespace.to_string();
+			let secondary = secondary_namespace.to_string();
+			let key = key.to_string();
+			async move {
+				if fail {
+					return Err(lightning::io::Error::new(
+						lightning::io::ErrorKind::Other,
+						"injected index write failure",
+					));
+				}
+				inner.write(&primary, &secondary, &key, buf).await
+			}
+		}
+
+		fn remove(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+		) -> impl Future<Output = Result<(), lightning::io::Error>> + Send + 'static {
+			self.inner.remove(primary_namespace, secondary_namespace, key, lazy)
+		}
+
+		fn list(
+			&self, primary_namespace: &str, secondary_namespace: &str,
+		) -> impl Future<Output = Result<Vec<String>, lightning::io::Error>> + Send + 'static {
+			self.inner.list(primary_namespace, secondary_namespace)
+		}
+	}
+
+	impl lightning::util::persist::PaginatedKVStore for SharedBarrierTestStore {
+		fn list_paginated(
+			&self, primary_namespace: &str, secondary_namespace: &str,
+			page_token: Option<lightning::util::persist::PageToken>,
+		) -> impl Future<
+			Output = Result<lightning::util::persist::PaginatedListResponse, lightning::io::Error>,
+		> + Send
+		       + 'static {
+			self.inner.list_paginated(primary_namespace, secondary_namespace, page_token)
+		}
+	}
+
+	fn node_and_event_handler_with_store(
+		store: SharedBarrierTestStore,
+	) -> (crate::Node, EventHandler<Arc<Logger>>) {
+		let mut config = Config::default();
+		config.network = bitcoin::Network::Regtest;
+		let mut builder = crate::Builder::from_config(config);
+		builder.set_log_facade_logger();
+		#[cfg(not(feature = "uniffi"))]
+		let entropy = NodeEntropy::from_seed_bytes([42; 64]);
+		#[cfg(feature = "uniffi")]
+		let entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
+		let node = builder.build_with_store(entropy, store).unwrap();
+
+		let bump_tx_event_handler = Arc::new(BumpTransactionEventHandler::new(
+			Arc::clone(&node.tx_broadcaster),
+			Arc::new(LdkWallet::new(Arc::clone(&node.wallet), Arc::clone(&node.logger))),
+			Arc::clone(&node.keys_manager),
+			Arc::clone(&node.logger),
+		));
+		let event_handler = EventHandler::new(
+			Arc::clone(&node.event_queue),
+			Arc::clone(&node.wallet),
+			bump_tx_event_handler,
+			Arc::clone(&node.channel_manager),
+			Arc::clone(&node.chain_monitor),
+			Arc::clone(&node.connection_manager),
+			Arc::clone(&node.output_sweeper),
+			Arc::clone(&node.network_graph),
+			Arc::clone(&node.liquidity_source),
+			Arc::clone(&node.payment_store),
+			Arc::clone(&node.inbound_payment_hash_index),
+			Arc::clone(&node.forwarding_store),
+			Arc::clone(&node.peer_store),
+			Arc::clone(&node.keys_manager),
+			None,
+			Arc::clone(&node.onion_messenger),
+			node.om_mailbox.clone(),
+			node.prober.clone(),
+			Arc::clone(&node.runtime),
+			Arc::clone(&node.logger),
+			Arc::clone(&node.config),
+			Arc::clone(&node.pending_funding_fee_rates),
+		);
+		(node, event_handler)
+	}
+
+	fn bolt11_claimable_event(
+		payment_id: PaymentId, payment_hash: PaymentHash, preimage: Option<PaymentPreimage>,
+		payment_secret: PaymentSecret, amount_msat: u64,
+		onion_fields: Option<RecipientOnionFields>, counterparty_skimmed_fee_msat: u64,
+	) -> LdkEvent {
+		LdkEvent::PaymentClaimable {
+			receiver_node_id: None,
+			payment_hash,
+			onion_fields,
+			amount_msat,
+			counterparty_skimmed_fee_msat,
+			purpose: PaymentPurpose::Bolt11InvoicePayment {
+				payment_preimage: preimage,
+				payment_secret,
+			},
+			receiving_channel_ids: Vec::new(),
+			claim_deadline: None,
+			payment_id: Some(payment_id),
+		}
+	}
+
+	fn bolt11_claimed_event(
+		payment_id: PaymentId, payment_hash: PaymentHash, preimage: Option<PaymentPreimage>,
+		payment_secret: PaymentSecret, amount_msat: u64,
+	) -> LdkEvent {
+		LdkEvent::PaymentClaimed {
+			receiver_node_id: None,
+			payment_hash,
+			amount_msat,
+			purpose: PaymentPurpose::Bolt11InvoicePayment {
+				payment_preimage: preimage,
+				payment_secret,
+			},
+			htlcs: Vec::new(),
+			sender_intended_total_msat: Some(amount_msat),
+			onion_fields: None,
+			payment_id: Some(payment_id),
+		}
+	}
+
+	#[test]
+	fn attempt_a_timeout_then_attempt_b_retry_never_reports_stale_outcome_or_resolves_b_with_a() {
+		use crate::payment::InboundPaymentLookup;
+		use bitcoin::hashes::sha256::Hash as Sha256;
+		use bitcoin::hashes::Hash;
+
+		let store = SharedBarrierTestStore::new();
+		let (node, event_handler) = node_and_event_handler_with_store(store.clone());
+
+		let preimage = PaymentPreimage([0x11; 32]);
+		let hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
+		let secret = PaymentSecret([0x22; 32]);
+		let id_a = PaymentId([0xaa; 32]);
+		let id_b = PaymentId([0xbb; 32]);
+		let id_c = PaymentId([0xcc; 32]);
+		let amount_msat = 100_000;
+
+		let ev_a = bolt11_claimable_event(id_a, hash, Some(preimage), secret, amount_msat, None, 0);
+		node.channel_manager.push_pending_event(ev_a.clone());
+		node.runtime.block_on(event_handler.handle_event(ev_a)).unwrap();
+		assert_eq!(
+			node.inbound_payment_by_hash(&hash).unwrap(),
+			InboundPaymentLookup::ClaimInProgress { payment_id: Some(id_a) }
+		);
+
+		let _ = node.channel_manager.get_and_clear_pending_events();
+		assert_eq!(node.inbound_payment_by_hash(&hash).unwrap(), InboundPaymentLookup::None);
+		assert_eq!(node.payment(&id_a).unwrap().unwrap().status, PaymentStatus::Pending);
+
+		node.runtime.block_on(async {
+			KVStore::write(
+				&store,
+				crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+				crate::io::INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+				&hex_utils::to_string(&hash.0),
+				id_a.0.to_vec(),
+			)
+			.await
+			.unwrap();
+		});
+
+		let ev_b_claimable =
+			bolt11_claimable_event(id_b, hash, Some(preimage), secret, amount_msat, None, 0);
+		let ev_b_claimed = bolt11_claimed_event(id_b, hash, Some(preimage), secret, amount_msat);
+		node.channel_manager.push_pending_event(ev_b_claimed.clone());
+		node.runtime.block_on(event_handler.handle_event(ev_b_claimable)).unwrap();
+		assert_eq!(
+			node.inbound_payment_by_hash(&hash).unwrap(),
+			InboundPaymentLookup::ClaimInProgress { payment_id: Some(id_b) }
+		);
+
+		node.runtime.block_on(event_handler.handle_event(ev_b_claimed)).unwrap();
+		let _ = node.channel_manager.get_and_clear_pending_events();
+		assert_eq!(node.payment(&id_a).unwrap().unwrap().status, PaymentStatus::Pending);
+		match node.inbound_payment_by_hash(&hash).unwrap() {
+			InboundPaymentLookup::Claimed { details } => {
+				assert_eq!(details.id, id_b);
+				assert_eq!(details.status, PaymentStatus::Succeeded);
+			},
+			other => panic!("expected Claimed for attempt B, got {:?}", other),
+		}
+
+		let ev_c = bolt11_claimable_event(id_c, hash, Some(preimage), secret, amount_msat, None, 0);
+		node.channel_manager.push_pending_event(ev_c.clone());
+		node.runtime.block_on(event_handler.handle_event(ev_c)).unwrap();
+		match node.inbound_payment_by_hash(&hash).unwrap() {
+			InboundPaymentLookup::Claimed { details } => assert_eq!(details.id, id_b),
+			other => panic!("expected Claimed for attempt B, got {:?}", other),
+		}
+	}
+
+	#[test]
+	fn crash_between_barrier_write_and_channel_manager_progress_reports_claim_in_progress_until_reconciled(
+	) {
+		use crate::payment::InboundPaymentLookup;
+		use bitcoin::hashes::sha256::Hash as Sha256;
+		use bitcoin::hashes::Hash;
+		use lightning::util::persist::{
+			CHANNEL_MANAGER_PERSISTENCE_KEY, CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE,
+			CHANNEL_MANAGER_PERSISTENCE_SECONDARY_NAMESPACE,
+		};
+
+		let store = SharedBarrierTestStore::new();
+		let (node, event_handler) = node_and_event_handler_with_store(store.clone());
+
+		let preimage_live = PaymentPreimage([0x31; 32]);
+		let hash_live = PaymentHash(Sha256::hash(&preimage_live.0).to_byte_array());
+		let secret_live = PaymentSecret([0x32; 32]);
+		let id_live = PaymentId([0x33; 32]);
+
+		let preimage_dead = PaymentPreimage([0x41; 32]);
+		let hash_dead = PaymentHash(Sha256::hash(&preimage_dead.0).to_byte_array());
+		let secret_dead = PaymentSecret([0x42; 32]);
+		let id_dead = PaymentId([0x43; 32]);
+		let amount_msat = 75_000;
+
+		let ev_live = bolt11_claimable_event(
+			id_live,
+			hash_live,
+			Some(preimage_live),
+			secret_live,
+			amount_msat,
+			None,
+			0,
+		);
+		node.channel_manager.push_pending_event(ev_live.clone());
+		node.runtime.block_on(async {
+			KVStore::write(
+				&store,
+				CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE,
+				CHANNEL_MANAGER_PERSISTENCE_SECONDARY_NAMESPACE,
+				CHANNEL_MANAGER_PERSISTENCE_KEY,
+				node.channel_manager.encode(),
+			)
+			.await
+			.unwrap();
+		});
+
+		node.runtime.block_on(event_handler.handle_event(ev_live)).unwrap();
+		let ev_dead = bolt11_claimable_event(
+			id_dead,
+			hash_dead,
+			Some(preimage_dead),
+			secret_dead,
+			amount_msat,
+			None,
+			0,
+		);
+		node.runtime.block_on(event_handler.handle_event(ev_dead)).unwrap();
+
+		drop(event_handler);
+		drop(node);
+
+		let (restarted, restarted_handler) = node_and_event_handler_with_store(store.clone());
+
+		assert_eq!(
+			restarted.inbound_payment_by_hash(&hash_live).unwrap(),
+			InboundPaymentLookup::ClaimInProgress { payment_id: Some(id_live) }
+		);
+
+		let ev_live_claimed =
+			bolt11_claimed_event(id_live, hash_live, Some(preimage_live), secret_live, amount_msat);
+		restarted.runtime.block_on(restarted_handler.handle_event(ev_live_claimed)).unwrap();
+		let _ = restarted.channel_manager.get_and_clear_pending_events();
+		match restarted.inbound_payment_by_hash(&hash_live).unwrap() {
+			InboundPaymentLookup::Claimed { details } => assert_eq!(details.id, id_live),
+			other => panic!("expected Claimed after restart reconciliation, got {:?}", other),
+		}
+
+		assert_eq!(
+			restarted.inbound_payment_by_hash(&hash_dead).unwrap(),
+			InboundPaymentLookup::None
+		);
+		let err = restarted
+			.runtime
+			.block_on(KVStore::read(
+				&store,
+				crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+				crate::io::INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+				&hex_utils::to_string(&hash_dead.0),
+			))
+			.unwrap_err();
+		assert_eq!(err.kind(), lightning::io::ErrorKind::NotFound);
+	}
+
+	#[test]
+	fn rejected_payment_writes_no_inbound_hash_barrier() {
+		use crate::payment::InboundPaymentLookup;
+		use bitcoin::hashes::sha256::Hash as Sha256;
+		use bitcoin::hashes::Hash;
+		use lightning::ln::outbound_payment::RecipientCustomTlvs;
+
+		let store = SharedBarrierTestStore::new();
+		let (node, event_handler) = node_and_event_handler_with_store(store.clone());
+		let amount_msat = 100_000;
+
+		let assert_no_barrier = |hash: &PaymentHash| {
+			let err = node
+				.runtime
+				.block_on(KVStore::read(
+					&store,
+					crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+					crate::io::INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+					&hex_utils::to_string(&hash.0),
+				))
+				.unwrap_err();
+			assert_eq!(err.kind(), lightning::io::ErrorKind::NotFound);
+			assert_eq!(node.inbound_payment_by_hash(hash).unwrap(), InboundPaymentLookup::None);
+		};
+
+		let preimage_tlv = PaymentPreimage([0x51; 32]);
+		let hash_tlv = PaymentHash(Sha256::hash(&preimage_tlv.0).to_byte_array());
+		let onion_even = RecipientOnionFields::secret_only(PaymentSecret([0x51; 32]), amount_msat)
+			.with_custom_tlvs(RecipientCustomTlvs::new(vec![(65_536, vec![1])]).unwrap());
+		let ev_tlv = bolt11_claimable_event(
+			PaymentId([0x51; 32]),
+			hash_tlv,
+			Some(preimage_tlv),
+			PaymentSecret([0x51; 32]),
+			amount_msat,
+			Some(onion_even),
+			0,
+		);
+		node.runtime.block_on(event_handler.handle_event(ev_tlv)).unwrap();
+		assert_no_barrier(&hash_tlv);
+
+		let preimage_out = PaymentPreimage([0x52; 32]);
+		let hash_out = PaymentHash(Sha256::hash(&preimage_out.0).to_byte_array());
+		let id_out = PaymentId([0x52; 32]);
+		node.runtime
+			.block_on(node.payment_store.insert(PaymentDetails::new(
+				id_out,
+				PaymentKind::Bolt11 {
+					hash: hash_out,
+					preimage: None,
+					secret: None,
+					counterparty_skimmed_fee_msat: None,
+				},
+				Some(amount_msat),
+				None,
+				PaymentDirection::Outbound,
+				PaymentStatus::Pending,
+			)))
+			.unwrap();
+		let ev_out = bolt11_claimable_event(
+			id_out,
+			hash_out,
+			Some(preimage_out),
+			PaymentSecret([0x52; 32]),
+			amount_msat,
+			None,
+			0,
+		);
+		node.runtime.block_on(event_handler.handle_event(ev_out)).unwrap();
+		assert_no_barrier(&hash_out);
+
+		let preimage_fee = PaymentPreimage([0x53; 32]);
+		let hash_fee = PaymentHash(Sha256::hash(&preimage_fee.0).to_byte_array());
+		let ev_fee = bolt11_claimable_event(
+			PaymentId([0x53; 32]),
+			hash_fee,
+			Some(preimage_fee),
+			PaymentSecret([0x53; 32]),
+			amount_msat,
+			None,
+			500,
+		);
+		node.runtime.block_on(event_handler.handle_event(ev_fee)).unwrap();
+		assert_no_barrier(&hash_fee);
+
+		let hash_unknown = PaymentHash([0x54; 32]);
+		let ev_unknown = bolt11_claimable_event(
+			PaymentId([0x54; 32]),
+			hash_unknown,
+			None,
+			PaymentSecret([0x54; 32]),
+			amount_msat,
+			None,
+			0,
+		);
+		node.runtime.block_on(event_handler.handle_event(ev_unknown)).unwrap();
+		assert_no_barrier(&hash_unknown);
+	}
+
+	#[test]
+	fn barrier_write_failure_replays_event_without_calling_claim_funds() {
+		use bitcoin::hashes::sha256::Hash as Sha256;
+		use bitcoin::hashes::Hash;
+
+		let store = SharedBarrierTestStore::new();
+		let (node, event_handler) = node_and_event_handler_with_store(store.clone());
+
+		let preimage = PaymentPreimage([0x61; 32]);
+		let hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
+		let secret = PaymentSecret([0x62; 32]);
+		let payment_id = PaymentId([0x63; 32]);
+		let amount_msat = 90_000;
+
+		let ev =
+			bolt11_claimable_event(payment_id, hash, Some(preimage), secret, amount_msat, None, 0);
+
+		let _ = node.channel_manager.get_and_clear_needs_persistence();
+		store.fail_index_writes.store(true, Ordering::SeqCst);
+		let res = node.runtime.block_on(event_handler.handle_event(ev.clone()));
+		assert!(res.is_err());
+		// rust-lightning's `claim_payment_internal` unconditionally sets `needs_persist_flag`.
+		assert!(!node.channel_manager.get_and_clear_needs_persistence());
+		let err = node
+			.runtime
+			.block_on(KVStore::read(
+				&store,
+				crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+				crate::io::INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+				&hex_utils::to_string(&hash.0),
+			))
+			.unwrap_err();
+		assert_eq!(err.kind(), lightning::io::ErrorKind::NotFound);
+
+		store.fail_index_writes.store(false, Ordering::SeqCst);
+		node.runtime.block_on(event_handler.handle_event(ev)).unwrap();
+		assert!(node.channel_manager.get_and_clear_needs_persistence());
+
+		let stored = node
+			.runtime
+			.block_on(KVStore::read(
+				&store,
+				crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+				crate::io::INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+				&hex_utils::to_string(&hash.0),
+			))
+			.unwrap();
+		assert_eq!(stored, payment_id.0.to_vec());
+	}
+
+	#[test]
+	fn payment_claimed_ensures_hash_index_before_marking_succeeded() {
+		use crate::payment::InboundPaymentLookup;
+		use bitcoin::hashes::sha256::Hash as Sha256;
+		use bitcoin::hashes::Hash;
+
+		let store = SharedBarrierTestStore::new();
+		let (node, event_handler) = node_and_event_handler_with_store(store.clone());
+
+		let preimage = PaymentPreimage([0x71; 32]);
+		let hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
+		let secret = PaymentSecret([0x72; 32]);
+		let payment_id = PaymentId([0x73; 32]);
+		let amount_msat = 80_000;
+
+		let ev = bolt11_claimed_event(payment_id, hash, Some(preimage), secret, amount_msat);
+
+		store.fail_index_writes.store(true, Ordering::SeqCst);
+		assert!(node.runtime.block_on(event_handler.handle_event(ev.clone())).is_err());
+		assert_eq!(node.payment(&payment_id).unwrap(), None);
+		let err = node
+			.runtime
+			.block_on(KVStore::read(
+				&store,
+				crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+				crate::io::INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+				&hex_utils::to_string(&hash.0),
+			))
+			.unwrap_err();
+		assert_eq!(err.kind(), lightning::io::ErrorKind::NotFound);
+
+		store.fail_index_writes.store(false, Ordering::SeqCst);
+		node.runtime.block_on(event_handler.handle_event(ev)).unwrap();
+		match node.inbound_payment_by_hash(&hash).unwrap() {
+			InboundPaymentLookup::Claimed { details } => {
+				assert_eq!(details.id, payment_id);
+				assert_eq!(details.status, PaymentStatus::Succeeded);
+			},
+			other => panic!("expected Claimed after PaymentClaimed, got {:?}", other),
+		}
+	}
+
+	#[test]
+	fn manual_claim_for_id_writes_barrier_before_claim_funds() {
+		use bitcoin::hashes::sha256::Hash as Sha256;
+		use bitcoin::hashes::Hash;
+
+		let store = SharedBarrierTestStore::new();
+		let (node, _) = node_and_event_handler_with_store(store.clone());
+		*node.is_running.write().expect("lock") = true;
+
+		let preimage = PaymentPreimage([0x81; 32]);
+		let hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
+		let payment_id = PaymentId([0x82; 32]);
+
+		node.runtime
+			.block_on(node.payment_store.insert(PaymentDetails::new(
+				payment_id,
+				PaymentKind::Bolt11 {
+					hash,
+					preimage: None,
+					secret: Some(PaymentSecret([0x83; 32])),
+					counterparty_skimmed_fee_msat: None,
+				},
+				Some(50_000),
+				None,
+				PaymentDirection::Inbound,
+				PaymentStatus::Pending,
+			)))
+			.unwrap();
+
+		let _ = node.channel_manager.get_and_clear_needs_persistence();
+		store.fail_index_writes.store(true, Ordering::SeqCst);
+		assert_eq!(
+			node.bolt11_payment().claim_for_id(payment_id, preimage),
+			Err(Error::PersistenceFailed)
+		);
+		assert!(!node.channel_manager.get_and_clear_needs_persistence());
+		let err = node
+			.runtime
+			.block_on(KVStore::read(
+				&store,
+				crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+				crate::io::INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+				&hex_utils::to_string(&hash.0),
+			))
+			.unwrap_err();
+		assert_eq!(err.kind(), lightning::io::ErrorKind::NotFound);
+
+		store.fail_index_writes.store(false, Ordering::SeqCst);
+		node.bolt11_payment().claim_for_id(payment_id, preimage).unwrap();
+		assert!(node.channel_manager.get_and_clear_needs_persistence());
+
+		let stored = node
+			.runtime
+			.block_on(KVStore::read(
+				&store,
+				crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+				crate::io::INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+				&hex_utils::to_string(&hash.0),
+			))
+			.unwrap();
+		assert_eq!(stored, payment_id.0.to_vec());
 	}
 }

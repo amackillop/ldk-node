@@ -14,6 +14,7 @@ mod forwarding;
 pub(crate) mod forwarding_store;
 #[cfg(feature = "unified-payments")]
 mod hrn;
+pub(crate) mod inbound_hash_index;
 mod metadata;
 mod onchain;
 mod spontaneous;
@@ -31,6 +32,7 @@ pub use forwarding::{
 };
 #[cfg(feature = "unified-payments")]
 pub(crate) use hrn::HRNResolver;
+pub use inbound_hash_index::InboundPaymentLookup;
 pub(crate) use metadata::PaymentMetadata;
 pub use onchain::OnchainPayment;
 pub use spontaneous::SpontaneousPayment;

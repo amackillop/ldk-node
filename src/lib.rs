@@ -172,6 +172,7 @@ pub use lightning_types;
 use lightning_types::features::{
 	ChannelTypeFeatures, InitFeatures, NodeFeatures as LdkNodeFeatures,
 };
+use lightning_types::payment::PaymentHash;
 use liquidity::LiquiditySource;
 use lnurl_auth::LnurlAuth;
 use logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger};
@@ -179,9 +180,11 @@ use payment::asynchronous::om_mailbox::OnionMessageMailbox;
 use payment::asynchronous::static_invoice_store::StaticInvoiceStore;
 pub use payment::forwarding_store::aggregate_channel_pair_stats;
 use payment::forwarding_store::{run_forwarded_payment_aggregation, ForwardingStore};
+use payment::inbound_hash_index::InboundPaymentHashIndex;
 use payment::{
-	Bolt11Payment, Bolt12Payment, ForwardingAnalytics, NodeOffersMessageHandler, OnchainPayment,
-	PaymentDetails, PaymentDetailsPage, SpontaneousPayment,
+	Bolt11Payment, Bolt12Payment, ForwardingAnalytics, InboundPaymentLookup,
+	NodeOffersMessageHandler, OnchainPayment, PaymentDetails, PaymentDetailsPage, PaymentDirection,
+	PaymentKind, SpontaneousPayment,
 };
 #[cfg(feature = "unified-payments")]
 use payment::{HRNResolver, UnifiedPayment};
@@ -277,6 +280,7 @@ pub struct Node {
 	scorer: Arc<Mutex<Scorer>>,
 	peer_store: Arc<PeerStore<Arc<Logger>>>,
 	payment_store: Arc<PaymentStore>,
+	inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
 	forwarding_store: Arc<ForwardingStore>,
 	forwarded_payment_aggregation_retention_secs: u64,
 	lnurl_auth: Arc<LnurlAuth>,
@@ -795,6 +799,7 @@ impl Node {
 			Arc::clone(&self.network_graph),
 			Arc::clone(&self.liquidity_source),
 			Arc::clone(&self.payment_store),
+			Arc::clone(&self.inbound_payment_hash_index),
 			Arc::clone(&self.forwarding_store),
 			Arc::clone(&self.peer_store),
 			Arc::clone(&self.keys_manager),
@@ -1159,6 +1164,7 @@ impl Node {
 			Arc::clone(&self.connection_manager),
 			Arc::clone(&self.liquidity_source),
 			Arc::clone(&self.payment_store),
+			Arc::clone(&self.inbound_payment_hash_index),
 			Arc::clone(&self.peer_store),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
@@ -1177,6 +1183,7 @@ impl Node {
 			Arc::clone(&self.connection_manager),
 			Arc::clone(&self.liquidity_source),
 			Arc::clone(&self.payment_store),
+			Arc::clone(&self.inbound_payment_hash_index),
 			Arc::clone(&self.peer_store),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
@@ -2811,9 +2818,43 @@ impl Node {
 		self.runtime.block_on(self.payment_store.get(payment_id))
 	}
 
+	/// Looks up an inbound BOLT11 payment by its payment hash.
+	///
+	/// Serialized with inbound claim processing and reconciles against `ChannelManager` so a
+	/// stale pre-claim barrier is cleared only once `ChannelManager` has no pending inbound HTLC,
+	/// claim, or queued claim event for `payment_hash`.
+	pub fn inbound_payment_by_hash(
+		&self, payment_hash: &PaymentHash,
+	) -> Result<InboundPaymentLookup, Error> {
+		self.runtime.block_on(self.inbound_payment_hash_index.lookup(
+			&self.payment_store,
+			&self.channel_manager,
+			payment_hash,
+		))
+	}
+
 	/// Remove the payment with the given id from the store.
 	pub fn remove_payment(&self, payment_id: &PaymentId) -> Result<(), Error> {
-		self.runtime.block_on(self.wallet.remove_payment(payment_id))
+		self.runtime.block_on(async {
+			let claim_guard = self.inbound_payment_hash_index.lock_claim().await;
+			let inbound_bolt11_hash = match self.payment_store.get(payment_id).await? {
+				Some(PaymentDetails {
+					direction: PaymentDirection::Inbound,
+					kind: PaymentKind::Bolt11 { hash, .. },
+					..
+				}) => Some(hash),
+				_ => None,
+			};
+			// Delete the payment record before the hash index: a failure in between leaves a
+			// dangling index entry that reconciles on lookup rather than hiding a paid record.
+			self.wallet.remove_payment(payment_id).await?;
+			if let Some(hash) = inbound_bolt11_hash {
+				self.inbound_payment_hash_index
+					.remove_if_pointing_to_locked(&claim_guard, &hash, *payment_id)
+					.await?;
+			}
+			Ok(())
+		})
 	}
 
 	/// Retrieves an overview of all known balances.

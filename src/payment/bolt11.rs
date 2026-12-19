@@ -30,6 +30,7 @@ use crate::error::Error;
 use crate::ffi::{maybe_deref, maybe_try_convert_enum, maybe_wrap};
 use crate::liquidity::LiquiditySource;
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
+use crate::payment::inbound_hash_index::InboundPaymentHashIndex;
 use crate::payment::store::{
 	PaymentDetails, PaymentDetailsUpdate, PaymentDirection, PaymentKind, PaymentStatus,
 };
@@ -60,6 +61,7 @@ pub struct Bolt11Payment {
 	connection_manager: Arc<ConnectionManager<Arc<Logger>>>,
 	liquidity_source: Arc<LiquiditySource<Arc<Logger>>>,
 	payment_store: Arc<PaymentStore>,
+	inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
 	peer_store: Arc<PeerStore<Arc<Logger>>>,
 	config: Arc<Config>,
 	is_running: Arc<RwLock<bool>>,
@@ -71,6 +73,7 @@ impl Bolt11Payment {
 		runtime: Arc<Runtime>, channel_manager: Arc<ChannelManager>,
 		connection_manager: Arc<ConnectionManager<Arc<Logger>>>,
 		liquidity_source: Arc<LiquiditySource<Arc<Logger>>>, payment_store: Arc<PaymentStore>,
+		inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
 		peer_store: Arc<PeerStore<Arc<Logger>>>, config: Arc<Config>,
 		is_running: Arc<RwLock<bool>>, logger: Arc<Logger>,
 	) -> Self {
@@ -80,6 +83,7 @@ impl Bolt11Payment {
 			connection_manager,
 			liquidity_source,
 			payment_store,
+			inbound_payment_hash_index,
 			peer_store,
 			config,
 			is_running,
@@ -399,6 +403,15 @@ impl Bolt11Payment {
 				Error::InvalidPaymentId
 			})?;
 
+		if details.direction != PaymentDirection::Inbound {
+			log_error!(
+				self.logger,
+				"Failed to manually claim non-inbound payment with ID {}",
+				payment_id
+			);
+			return Err(Error::InvalidPaymentId);
+		}
+
 		let payment_hash = match details.kind {
 			PaymentKind::Bolt11 { hash, .. } => hash,
 			_ => {
@@ -421,8 +434,19 @@ impl Bolt11Payment {
 			return Err(Error::InvalidPaymentPreimage);
 		}
 
-		self.channel_manager.claim_funds(preimage);
-		Ok(())
+		self.runtime.block_on(async {
+			let claim_guard = self.inbound_payment_hash_index.lock_claim().await;
+			self.inbound_payment_hash_index
+				.record_if_not_claimed_locked(
+					&claim_guard,
+					&self.payment_store,
+					&payment_hash,
+					payment_id,
+				)
+				.await?;
+			self.channel_manager.claim_funds(preimage);
+			Ok(())
+		})
 	}
 
 	/// Allows to manually fail a payment after a [`PaymentClaimable`] event has been emitted.
