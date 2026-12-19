@@ -33,6 +33,10 @@ pub(crate) const PEER_INFO_PERSISTENCE_KEY: &str = "peers";
 pub(crate) const PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE: &str = "payments";
 pub(crate) const PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE: &str = "";
 
+/// Inbound BOLT11 payment-hash index entries.
+pub(crate) const INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE: &str = "inbound_payments_by_hash";
+pub(crate) const INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE: &str = "";
+
 /// Tracked on-chain payments are persisted under this prefix.
 pub(crate) const ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_PRIMARY_NAMESPACE: &str = "pending_payments";
 pub(crate) const ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_SECONDARY_NAMESPACE: &str = "";

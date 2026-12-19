@@ -117,6 +117,8 @@ interface Node {
 	[Throws=NodeError]
 	PaymentDetails? payment([ByRef]PaymentId payment_id);
 	[Throws=NodeError]
+	InboundPaymentLookup inbound_payment_by_hash([ByRef]PaymentHash payment_hash);
+	[Throws=NodeError]
 	void remove_payment([ByRef]PaymentId payment_id);
 	BalanceDetails list_balances();
 	[Throws=NodeError]
@@ -262,6 +264,8 @@ enum PaymentFailureReason {
 typedef dictionary PaymentDetails;
 
 typedef dictionary PaymentDetailsPage;
+
+typedef enum InboundPaymentLookup;
 
 typedef interface PageToken;
 

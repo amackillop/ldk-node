@@ -99,6 +99,7 @@ use crate::logger::{log_error, LdkLogger, LogLevel, LogWriter, Logger};
 use crate::message_handler::NodeCustomMessageHandler;
 use crate::payment::asynchronous::om_mailbox::OnionMessageMailbox;
 use crate::payment::forwarding_store::ForwardingStore;
+use crate::payment::inbound_hash_index::InboundPaymentHashIndex;
 #[cfg(feature = "unified-payments")]
 use crate::payment::HRNResolver;
 use crate::payment::NodeOffersMessageHandler;
@@ -1756,6 +1757,12 @@ fn build_with_store_internal(
 		},
 	};
 
+	let inbound_payment_hash_index = Arc::new(InboundPaymentHashIndex::new(
+		Arc::clone(&kv_store),
+		PAYMENT_CACHE_CAPACITY,
+		Arc::clone(&logger),
+	));
+
 	let channel_forwarding_stats = match channel_forwarding_stats_res {
 		Ok(stats) => stats,
 		Err(e) => {
@@ -2791,6 +2798,7 @@ fn build_with_store_internal(
 		scorer,
 		peer_store,
 		payment_store,
+		inbound_payment_hash_index,
 		forwarding_store,
 		forwarded_payment_aggregation_retention_secs,
 		lnurl_auth,
