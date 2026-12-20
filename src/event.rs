@@ -693,7 +693,7 @@ impl_writeable_tlv_based_enum!(Event,
 	(253, OnchainWalletSynced) => {
 		(0, txids, required_vec),
 		(2, tip_height, required),
-		(4, txs, optional_vec),
+		(5, txs, optional_vec),
 	},
 	// The fork's own variant, kept clear of upstream's next numbers until it is renumbered upstream.
 	(251, SpliceTxStatusChanged) => {
@@ -5916,5 +5916,19 @@ mod tests {
 				txs: Vec::new(),
 			}
 		);
+
+		let mut cursor = &encoded[1..];
+		let mut legacy_txids: Vec<Txid> = Vec::new();
+		let mut legacy_tip: u32 = 0;
+		(|| -> Result<(), lightning::ln::msgs::DecodeError> {
+			lightning::read_tlv_fields!(&mut cursor, {
+				(0, legacy_txids, required_vec),
+				(2, legacy_tip, required),
+			});
+			Ok(())
+		})()
+		.unwrap();
+		assert_eq!(legacy_txids, vec![deposit_txid, close_txid]);
+		assert_eq!(legacy_tip, 42);
 	}
 }
