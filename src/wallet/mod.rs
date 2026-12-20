@@ -75,6 +75,7 @@ use crate::payment::{
 	UnspentOutput,
 };
 use crate::runtime::Runtime;
+use crate::tx_broadcaster::BroadcastPackage;
 use crate::types::{
 	Broadcaster, ChannelTxFactsStore, OnchainPaymentTracker, PaymentStore, UserSpliceId,
 };
@@ -337,6 +338,21 @@ impl Wallet {
 		&self, facts: ChannelTxFacts,
 	) -> Result<FactsRecordOutcome, Error> {
 		self.record_channel_tx_facts_admitted(facts, FactsAdmission::Capped).await
+	}
+
+	/// Records the `self_role` facts LDK supplied with `package` before it is broadcast.
+	pub(crate) async fn record_broadcast_facts(&self, package: &BroadcastPackage) {
+		for facts in package.channel_tx_facts() {
+			let txid = facts.txid;
+			if let Err(e) = self.record_channel_tx_facts(facts).await {
+				log_error!(
+					self.logger,
+					"Failed to record broadcast transaction facts for {}: {}",
+					txid,
+					e,
+				);
+			}
+		}
 	}
 
 	/// Records the funding transaction this node built for a channel it is opening, as
@@ -9025,6 +9041,58 @@ mod tests {
 				txid: sweep_txid,
 				direction: PaymentDirection::Inbound,
 				tx_type: Some(TransactionType::Sweep { channels: vec![channel] }),
+			})
+		);
+	}
+
+	#[tokio::test]
+	async fn broadcast_claim_classified_before_spendable_outputs() {
+		use lightning::chain::chaininterface::{
+			BroadcasterInterface, TransactionType as LdkTransactionType,
+		};
+
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let external_addr = wallet.get_new_address().await.unwrap();
+		let (counterparty_node_id, channel_id) = test_counterparty_and_channel();
+		let claim_tx = Arc::new(Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![bitcoin::TxIn {
+				previous_output: OutPoint::new(Txid::from_byte_array([0x66; 32]), 0),
+				..Default::default()
+			}],
+			output: vec![TxOut {
+				value: Amount::from_sat(45_000),
+				script_pubkey: external_addr.script_pubkey(),
+			}],
+		});
+		let claim_txid = claim_tx.compute_txid();
+
+		let broadcaster =
+			crate::tx_broadcaster::TransactionBroadcaster::new(Arc::clone(&wallet.logger));
+		broadcaster.broadcast_transactions(&[(
+			&claim_tx,
+			LdkTransactionType::Claim { counterparty_node_id, channel_id },
+		)]);
+		let package = broadcaster.next_package().await;
+		wallet.record_broadcast_facts(&package).await;
+
+		insert_unconfirmed_tx(&wallet, (*claim_tx).clone());
+		let synced = wallet
+			.update_payment_store(vec![WalletEvent::TxUnconfirmed {
+				txid: claim_txid,
+				tx: claim_tx,
+				old_block_time: None,
+			}])
+			.await
+			.unwrap();
+		assert_eq!(
+			synced.get(&claim_txid),
+			Some(&OnchainSyncedTx {
+				txid: claim_txid,
+				direction: PaymentDirection::Inbound,
+				tx_type: Some(TransactionType::Claim { counterparty_node_id, channel_id }),
 			})
 		);
 	}

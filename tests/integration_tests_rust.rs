@@ -1237,13 +1237,11 @@ async fn a_funding_is_withheld_until_its_facts_are_recorded() {
 	node_b.stop().unwrap();
 }
 
-// LDK reports the output a claim paid this wallet at the very depth the claim's payment record
-// graduates at. Polling Bitcoin Core connects each block to the wallet before the channel monitor,
-// so the record graduates unclassified, and only the classification the event handler runs after
-// recording the report gives the claim its type.
+// Broadcast-time self_role facts classify a monitor claim immediately on first sync, before
+// SpendableOutputs matures at ANTI_REORG_DELAY, and the classification persists through graduation.
 #[cfg(feature = "chain-bitcoind")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn a_claim_is_classified_after_its_record_graduated() {
+async fn a_claim_is_classified_at_broadcast() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = TestChainSource::BitcoindRpcSync(&bitcoind);
 	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
@@ -1307,9 +1305,12 @@ async fn a_claim_is_classified_after_its_record_graduated() {
 	};
 
 	// The claim is node B's first channel transaction on record: nothing of node A's commitment
-	// transaction pays node B's wallet. It is recorded once confirmed, unclassified.
+	// transaction pays node B's wallet. Broadcast-time self_role facts classify it as a Claim
+	// immediately, before SpendableOutputs matures at ANTI_REORG_DELAY.
 	let before: Vec<PaymentId> = onchain_payments(&node_b).iter().map(|p| p.id).collect();
 	wait_for_outpoint_spend(&electrsd.client, funding_txo).await;
+	let expected_type =
+		TransactionType::Claim { counterparty_node_id: node_a.node_id(), channel_id };
 	let mut claim_txid = None;
 	for _ in 0..5 {
 		generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
@@ -1320,10 +1321,13 @@ async fn a_claim_is_classified_after_its_record_graduated() {
 		if let Some(claim) = new.first() {
 			assert_eq!(new.len(), 1, "node_b recorded more than its claim: {:?}", new);
 			assert_eq!(claim.direction, PaymentDirection::Inbound);
-			match claim.kind {
-				PaymentKind::Onchain { txid, tx_type: None, .. } => claim_txid = Some(txid),
-				ref kind => {
-					panic!("node_b's claim was classified before it was reported: {:?}", kind)
+			match &claim.kind {
+				PaymentKind::Onchain { txid, tx_type: Some(tx_type), .. } => {
+					assert_eq!(tx_type, &expected_type);
+					claim_txid = Some(*txid);
+				},
+				kind => {
+					panic!("node_b's claim was not classified at broadcast: {:?}", kind)
 				},
 			}
 			break;
@@ -1331,8 +1335,6 @@ async fn a_claim_is_classified_after_its_record_graduated() {
 	}
 	let claim_txid = claim_txid.expect("node_b never recorded its claim");
 
-	// The block that graduates the record reaches the wallet first, so the record graduates
-	// before the report of what the claim paid is recorded and used to classify it.
 	for _ in 0..6 {
 		if payment_of(&node_b, claim_txid).status == PaymentStatus::Succeeded {
 			break;
@@ -1342,24 +1344,10 @@ async fn a_claim_is_classified_after_its_record_graduated() {
 		node_b.sync_wallets().unwrap();
 	}
 	assert_eq!(payment_of(&node_b, claim_txid).status, PaymentStatus::Succeeded);
-
-	let classified = async {
-		loop {
-			if let PaymentKind::Onchain { tx_type: Some(tx_type), .. } =
-				payment_of(&node_b, claim_txid).kind
-			{
-				break tx_type;
-			}
-			tokio::time::sleep(Duration::from_millis(100)).await;
-		}
-	};
-	let tx_type = tokio::time::timeout(Duration::from_secs(10), classified)
-		.await
-		.expect("node_b never classified its claim from the report of what it paid");
-	assert_eq!(
-		tx_type,
-		TransactionType::Claim { counterparty_node_id: node_a.node_id(), channel_id }
-	);
+	assert!(matches!(
+		payment_of(&node_b, claim_txid).kind,
+		PaymentKind::Onchain { tx_type: Some(ref tx_type), .. } if tx_type == &expected_type
+	));
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();

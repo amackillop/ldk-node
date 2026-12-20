@@ -16,22 +16,96 @@ use lightning::chain::chaininterface::{
 use tokio::sync::Notify;
 
 use crate::logger::{log_trace, LdkLogger};
+use crate::payment::store::{Channel, TransactionType};
+use crate::wallet::provenance::{is_commitment, ChannelTxFacts};
 
 /// A package of transactions to broadcast together: everything LDK handed over in one
 /// `broadcast_transactions` call, or a single transaction the wallet broadcasts itself. Queued
 /// until the background task sends it. Built only from one such source, so unrelated transactions
 /// can't be grouped into one package by accident.
-pub(crate) struct BroadcastPackage(Vec<Transaction>);
+pub(crate) struct BroadcastPackage(Vec<(Transaction, Option<LdkTransactionType>)>);
 
 impl BroadcastPackage {
 	/// The txids of the packaged transactions, identifying the package's effect on chain.
 	fn txids(&self) -> Vec<Txid> {
-		self.0.iter().map(Transaction::compute_txid).collect()
+		self.0.iter().map(|(tx, _)| tx.compute_txid()).collect()
+	}
+
+	/// Channel transaction facts derived from LDK's broadcast classifications, to record before
+	/// the package hits the network.
+	pub(crate) fn channel_tx_facts(&self) -> Vec<ChannelTxFacts> {
+		self.0
+			.iter()
+			.filter_map(|(tx, tx_type)| {
+				let self_role = self_role_from_broadcast(tx, tx_type.as_ref()?)?;
+				Some(ChannelTxFacts::new(tx.compute_txid()).with_self_role(self_role))
+			})
+			.collect()
 	}
 
 	/// Consumes the package into its transactions, ready for the chain client.
 	pub(crate) fn into_sorted_transactions(self) -> SortedTransactions {
-		SortedTransactions::sort_parents_child_package_topologically(self.0)
+		SortedTransactions::sort_parents_child_package_topologically(
+			self.0.into_iter().map(|(tx, _)| tx).collect(),
+		)
+	}
+}
+
+fn self_role_from_broadcast(
+	tx: &Transaction, tx_type: &LdkTransactionType,
+) -> Option<TransactionType> {
+	match tx_type {
+		LdkTransactionType::AnchorBump { counterparty_node_id, channel_id } => {
+			Some(TransactionType::AnchorBump {
+				counterparty_node_id: *counterparty_node_id,
+				channel_id: *channel_id,
+			})
+		},
+		LdkTransactionType::Claim { counterparty_node_id, channel_id } => {
+			// OnchainTxHandler also tags anchorless holder commitment txs as Claim
+			// (rust-lightning onchaintx.rs); leave those to funding-output provenance.
+			if is_commitment(tx) {
+				return None;
+			}
+			Some(TransactionType::Claim {
+				counterparty_node_id: *counterparty_node_id,
+				channel_id: *channel_id,
+			})
+		},
+		LdkTransactionType::CooperativeClose { counterparty_node_id, channel_id } => {
+			Some(TransactionType::CooperativeClose {
+				counterparty_node_id: *counterparty_node_id,
+				channel_id: *channel_id,
+			})
+		},
+		// LDK reuses Funding when rebroadcasting a 0-conf splice after splice_locked
+		// (rust-lightning chaininterface.rs), which would contradict InteractiveFunding.
+		LdkTransactionType::Funding { .. } => None,
+		LdkTransactionType::InteractiveFunding { candidates } => {
+			let txid = tx.compute_txid();
+			let candidate = candidates.iter().find(|candidate| candidate.txid == txid)?;
+			let channels = candidate
+				.channels
+				.iter()
+				.map(|channel| Channel {
+					counterparty_node_id: channel.counterparty_node_id,
+					channel_id: channel.channel_id,
+				})
+				.collect();
+			Some(TransactionType::InteractiveFunding { channels })
+		},
+		LdkTransactionType::Sweep { channels } => Some(TransactionType::Sweep {
+			channels: channels
+				.iter()
+				.map(|(counterparty_node_id, channel_id)| Channel {
+					counterparty_node_id: *counterparty_node_id,
+					channel_id: *channel_id,
+				})
+				.collect(),
+		}),
+		// BumpTransactionEventHandler::handle_htlc_resolution tags anchor HTLC claims as
+		// UnilateralClose (rust-lightning bump_transaction/mod.rs); leave both to provenance.
+		LdkTransactionType::UnilateralClose { .. } => None,
 	}
 }
 
@@ -134,7 +208,7 @@ where
 
 	/// Queues a transaction the wallet broadcasts on its own behalf.
 	pub(crate) fn broadcast(&self, tx: Transaction) {
-		self.queue_package(BroadcastPackage(vec![tx]));
+		self.queue_package(BroadcastPackage(vec![(tx, None)]));
 	}
 
 	fn queue_package(&self, package: BroadcastPackage) {
@@ -148,7 +222,9 @@ where
 	L::Target: LdkLogger,
 {
 	fn broadcast_transactions(&self, txs: &[(&Transaction, LdkTransactionType)]) {
-		self.queue_package(BroadcastPackage(txs.iter().map(|(tx, _)| (*tx).clone()).collect()));
+		self.queue_package(BroadcastPackage(
+			txs.iter().map(|(tx, tx_type)| ((*tx).clone(), Some(tx_type.clone()))).collect(),
+		));
 	}
 }
 
@@ -317,9 +393,9 @@ mod tests {
 		let (tx_a, tx_b) = (parent_tx(1), parent_tx(2));
 		let queue = BroadcastQueue::new();
 
-		queue.push(BroadcastPackage(vec![tx_a.clone()]));
-		queue.push(BroadcastPackage(vec![tx_b.clone()]));
-		queue.push(BroadcastPackage(vec![tx_a.clone()]));
+		queue.push(BroadcastPackage(vec![(tx_a.clone(), None)]));
+		queue.push(BroadcastPackage(vec![(tx_b.clone(), None)]));
+		queue.push(BroadcastPackage(vec![(tx_a.clone(), None)]));
 
 		assert_eq!(
 			drain(&queue).await,
@@ -340,7 +416,7 @@ mod tests {
 		let (_, next) = tokio::join!(
 			async {
 				tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-				queue.push(BroadcastPackage(vec![tx.clone()]));
+				queue.push(BroadcastPackage(vec![(tx.clone(), None)]));
 			},
 			tokio::time::timeout(std::time::Duration::from_secs(5), queue.next()),
 		);
@@ -348,6 +424,123 @@ mod tests {
 		assert_eq!(
 			handed_out.iter().map(Transaction::compute_txid).collect::<Vec<_>>(),
 			vec![tx.compute_txid()],
+		);
+	}
+
+	#[test]
+	fn broadcast_package_maps_self_roles_and_skips_mislabeled_or_reused_types() {
+		use bitcoin::absolute::LockTime;
+		use bitcoin::secp256k1::PublicKey;
+		use bitcoin::transaction::Version;
+		use lightning::chain::chaininterface::{
+			ChannelFunding, FundingCandidate, FundingPurpose, TransactionType as LdkTransactionType,
+		};
+		use lightning::ln::types::ChannelId;
+
+		use crate::payment::store::{Channel, TransactionType};
+
+		let cp = PublicKey::from_slice(&[2u8; 33]).unwrap();
+		let ch = ChannelId::from_bytes([0xaa; 32]);
+		let channel = Channel { counterparty_node_id: cp, channel_id: ch };
+
+		let claim_tx = parent_tx(1);
+		let commitment_tx = Transaction {
+			version: Version::TWO,
+			lock_time: LockTime::from_consensus(0x2000_0001),
+			input: vec![TxIn {
+				previous_output: OutPoint { txid: Txid::from_byte_array([9; 32]), vout: 0 },
+				script_sig: ScriptBuf::new(),
+				sequence: Sequence(0x8000_0001),
+				witness: Witness::new(),
+			}],
+			output: vec![txout(50_000)],
+		};
+		let close_tx = parent_tx(2);
+		let unilateral_tx = parent_tx(3);
+		let anchor_tx = parent_tx(4);
+		let sweep_tx = parent_tx(5);
+		let splice_tx = parent_tx(6);
+		let funding_tx = parent_tx(7);
+		let wallet_tx = parent_tx(8);
+
+		let package = BroadcastPackage(vec![
+			(
+				claim_tx.clone(),
+				Some(LdkTransactionType::Claim { counterparty_node_id: cp, channel_id: ch }),
+			),
+			(
+				commitment_tx.clone(),
+				Some(LdkTransactionType::Claim { counterparty_node_id: cp, channel_id: ch }),
+			),
+			(
+				close_tx.clone(),
+				Some(LdkTransactionType::CooperativeClose {
+					counterparty_node_id: cp,
+					channel_id: ch,
+				}),
+			),
+			(
+				unilateral_tx.clone(),
+				Some(LdkTransactionType::UnilateralClose {
+					counterparty_node_id: cp,
+					channel_id: ch,
+				}),
+			),
+			(
+				anchor_tx.clone(),
+				Some(LdkTransactionType::AnchorBump { counterparty_node_id: cp, channel_id: ch }),
+			),
+			(sweep_tx.clone(), Some(LdkTransactionType::Sweep { channels: vec![(cp, ch)] })),
+			(
+				splice_tx.clone(),
+				Some(LdkTransactionType::InteractiveFunding {
+					candidates: vec![FundingCandidate {
+						txid: splice_tx.compute_txid(),
+						channels: vec![ChannelFunding {
+							counterparty_node_id: cp,
+							channel_id: ch,
+							purpose: FundingPurpose::Splice,
+							contribution: None,
+						}],
+					}],
+				}),
+			),
+			(funding_tx.clone(), Some(LdkTransactionType::Funding { channels: vec![(cp, ch)] })),
+			(wallet_tx.clone(), None),
+		]);
+
+		let roles: Vec<(Txid, Option<TransactionType>)> = package
+			.channel_tx_facts()
+			.into_iter()
+			.map(|facts| (facts.txid, facts.self_role))
+			.collect();
+		assert_eq!(
+			roles,
+			vec![
+				(
+					claim_tx.compute_txid(),
+					Some(TransactionType::Claim { counterparty_node_id: cp, channel_id: ch }),
+				),
+				(
+					close_tx.compute_txid(),
+					Some(TransactionType::CooperativeClose {
+						counterparty_node_id: cp,
+						channel_id: ch,
+					}),
+				),
+				(
+					anchor_tx.compute_txid(),
+					Some(TransactionType::AnchorBump { counterparty_node_id: cp, channel_id: ch }),
+				),
+				(
+					sweep_tx.compute_txid(),
+					Some(TransactionType::Sweep { channels: vec![channel.clone()] }),
+				),
+				(
+					splice_tx.compute_txid(),
+					Some(TransactionType::InteractiveFunding { channels: vec![channel] }),
+				),
+			]
 		);
 	}
 }

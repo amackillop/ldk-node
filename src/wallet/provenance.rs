@@ -904,7 +904,7 @@ fn is_cooperative_close(tx: &Transaction) -> bool {
 /// Whether `tx` has the shape BOLT 3 gives a commitment transaction: the sole spend of the
 /// funding output, with the upper byte of its sequence and of its locktime set to the constants
 /// that mark the remainder of both as the obscured commitment number.
-fn is_commitment(tx: &Transaction) -> bool {
+pub(crate) fn is_commitment(tx: &Transaction) -> bool {
 	tx.input.len() == 1
 		&& (tx.input[0].sequence.0 >> 24) as u8 == 0x80
 		&& (tx.lock_time.to_consensus_u32() >> 24) as u8 == 0x20

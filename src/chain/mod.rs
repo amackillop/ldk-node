@@ -639,7 +639,7 @@ impl ChainSource {
 	}
 
 	pub(crate) async fn continuously_process_broadcast_queue(
-		&self, mut stop_tx_bcast_receiver: tokio::sync::watch::Receiver<()>,
+		&self, wallet: Arc<Wallet>, mut stop_tx_bcast_receiver: tokio::sync::watch::Receiver<()>,
 	) {
 		loop {
 			let package = tokio::select! {
@@ -655,6 +655,7 @@ impl ChainSource {
 				}
 				package = self.tx_broadcaster.next_package() => package,
 			};
+			wallet.record_broadcast_facts(&package).await;
 			self.broadcast(package).await;
 		}
 	}
