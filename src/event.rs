@@ -559,6 +559,9 @@ pub enum Event {
 		txids: Vec<Txid>,
 		/// The height of the wallet's chain tip after the sync.
 		tip_height: u32,
+		/// Each synced transaction's direction and channel classification as recorded during
+		/// the sync, in the same order as `txids`.
+		txs: Vec<OnchainSyncedTx>,
 	},
 	/// The on-chain status of a transaction of one of this node's splice-outs changed, as
 	/// [`Node::splice_tx_status`] reports it: it started being followed, confirmed, its
@@ -690,6 +693,7 @@ impl_writeable_tlv_based_enum!(Event,
 	(253, OnchainWalletSynced) => {
 		(0, txids, required_vec),
 		(2, tip_height, required),
+		(4, txs, optional_vec),
 	},
 	// The fork's own variant, kept clear of upstream's next numbers until it is renumbered upstream.
 	(251, SpliceTxStatusChanged) => {
@@ -703,6 +707,26 @@ impl_writeable_tlv_based_enum!(Event,
 		(1_000_001, user_splice_id, option), // Fork type; renumber when upstreamed
 	},
 );
+
+/// Direction and channel classification of a wallet transaction reported by
+/// [`Event::OnchainWalletSynced`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct OnchainSyncedTx {
+	/// The transaction id.
+	pub txid: Txid,
+	/// Whether the transaction moved funds into or out of the wallet.
+	pub direction: PaymentDirection,
+	/// What this node's channels make the transaction out to be, or `None` for an ordinary
+	/// on-chain payment.
+	pub tx_type: Option<TransactionType>,
+}
+
+impl_writeable_tlv_based!(OnchainSyncedTx, {
+	(0, txid, required),
+	(2, direction, required),
+	(4, tx_type, option),
+});
 
 /// Why a negotiated or signed channel splice round with local inputs or outputs was discarded
 /// without confirming, in [`Event::SpliceDiscarded`].
@@ -5838,5 +5862,59 @@ mod tests {
 		);
 		node.event_handled().unwrap();
 		assert_eq!(node.next_event(), None);
+	}
+
+	#[test]
+	fn onchain_wallet_synced_event_round_trips_txs_and_decodes_legacy_without_txs() {
+		use bitcoin::hashes::Hash as _;
+		use lightning::util::ser::{Readable, Writeable};
+
+		let deposit_txid = Txid::from_byte_array([0x11; 32]);
+		let close_txid = Txid::from_byte_array([0x22; 32]);
+		let counterparty = PublicKey::from_slice(&[2u8; 33]).unwrap();
+		let channel_id = ChannelId::from_bytes([0xaa; 32]);
+		let event = Event::OnchainWalletSynced {
+			txids: vec![deposit_txid, close_txid],
+			tip_height: 42,
+			txs: vec![
+				OnchainSyncedTx {
+					txid: deposit_txid,
+					direction: PaymentDirection::Inbound,
+					tx_type: None,
+				},
+				OnchainSyncedTx {
+					txid: close_txid,
+					direction: PaymentDirection::Inbound,
+					tx_type: Some(TransactionType::CooperativeClose {
+						counterparty_node_id: counterparty,
+						channel_id,
+					}),
+				},
+			],
+		};
+		let encoded = event.encode();
+		let decoded = Event::read(&mut &encoded[..]).unwrap();
+		assert_eq!(decoded, event);
+
+		// Legacy encoding of variant 253 with only TLV 0 (`txids`) and TLV 2 (`tip_height`).
+		let mut legacy = Vec::new();
+		(|| -> Result<(), lightning::io::Error> {
+			253u8.write(&mut legacy)?;
+			lightning::write_tlv_fields!(&mut legacy, {
+				(0, vec![deposit_txid], required_vec),
+				(2, 42u32, required),
+			});
+			Ok(())
+		})()
+		.unwrap();
+		let decoded_legacy = Event::read(&mut &legacy[..]).unwrap();
+		assert_eq!(
+			decoded_legacy,
+			Event::OnchainWalletSynced {
+				txids: vec![deposit_txid],
+				tip_height: 42,
+				txs: Vec::new(),
+			}
+		);
 	}
 }

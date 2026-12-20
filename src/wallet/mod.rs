@@ -66,7 +66,7 @@ use crate::config::{
 #[cfg(test)]
 use crate::data_store::{KeepAllEntries, KeepLeastRecentlyUsed};
 use crate::data_store::{StorableObject, UpdatableObject};
-use crate::event::{Event, EventQueue, SpliceDiscardReason};
+use crate::event::{Event, EventQueue, OnchainSyncedTx, SpliceDiscardReason};
 use crate::fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator};
 use crate::logger::{log_debug, log_error, log_info, log_trace, log_warn, LdkLogger, Logger};
 use crate::payment::store::{Channel, ConfirmationStatus, PaymentDetailsUpdate};
@@ -588,11 +588,12 @@ impl Wallet {
 				},
 			}
 		};
-		let synced = onchain_wallet_synced(&events, tip_height);
-		self.update_payment_store(events).await.map_err(|e| {
+		let txids = synced_event_txids(&events);
+		let synced_txs = self.update_payment_store(events).await.map_err(|e| {
 			log_error!(self.logger, "Failed to update payment store: {}", e);
 			Error::PersistenceFailed
 		})?;
+		let synced = onchain_wallet_synced(txids, &synced_txs, tip_height);
 		self.report_sync(synced).await.map_err(|e| {
 			log_error!(self.logger, "Failed to raise the on-chain sync event: {}", e);
 			Error::PersistenceFailed
@@ -786,11 +787,12 @@ impl Wallet {
 			(events, locked_wallet.latest_checkpoint().height())
 		};
 
-		let synced = onchain_wallet_synced(&events, tip_height);
-		self.update_payment_store(events).await.map_err(|e| {
+		let txids = synced_event_txids(&events);
+		let synced_txs = self.update_payment_store(events).await.map_err(|e| {
 			log_error!(self.logger, "Failed to update payment store: {}", e);
 			Error::PersistenceFailed
 		})?;
+		let synced = onchain_wallet_synced(txids, &synced_txs, tip_height);
 		self.report_sync(synced).await.map_err(|e| {
 			log_error!(self.logger, "Failed to raise the on-chain sync event: {}", e);
 			Error::PersistenceFailed
@@ -805,9 +807,12 @@ impl Wallet {
 		Ok(())
 	}
 
-	async fn update_payment_store(&self, mut events: Vec<WalletEvent>) -> Result<(), Error> {
+	async fn update_payment_store(
+		&self, mut events: Vec<WalletEvent>,
+	) -> Result<HashMap<Txid, OnchainSyncedTx>, Error> {
+		let mut synced_txs = HashMap::new();
 		if events.is_empty() {
-			return Ok(());
+			return Ok(synced_txs);
 		}
 
 		// Sort events to ensure proper sequencing for data consistency:
@@ -848,7 +853,12 @@ impl Wallet {
 						timestamp: block_time.confirmation_time,
 					};
 
-					self.record_wallet_tx(txid, &tx, payment_status, confirmation_status).await?;
+					if let Some(synced) = self
+						.record_wallet_tx(txid, &tx, payment_status, confirmation_status)
+						.await?
+					{
+						synced_txs.insert(txid, synced);
+					}
 				},
 				WalletEvent::ChainTipChanged { new_tip, .. } => {
 					// An entry whose transaction wallet sync has yet to observe doesn't have a
@@ -991,13 +1001,17 @@ impl Wallet {
 					}
 				},
 				WalletEvent::TxUnconfirmed { txid, tx, .. } => {
-					self.record_wallet_tx(
-						txid,
-						&tx,
-						PaymentStatus::Pending,
-						ConfirmationStatus::Unconfirmed,
-					)
-					.await?;
+					if let Some(synced) = self
+						.record_wallet_tx(
+							txid,
+							&tx,
+							PaymentStatus::Pending,
+							ConfirmationStatus::Unconfirmed,
+						)
+						.await?
+					{
+						synced_txs.insert(txid, synced);
+					}
 				},
 				WalletEvent::TxReplaced { txid, conflicts, .. } => {
 					// See `record_wallet_tx`: id resolution and the writes below must not
@@ -1034,6 +1048,9 @@ impl Wallet {
 						);
 						continue;
 					};
+					if let Some(synced) = synced_tx_from_payment(txid, &payment) {
+						synced_txs.insert(txid, synced);
+					}
 
 					// A terminal record means the entry is the leftover of an interrupted settle
 					// — the record write landed, the entry removal was lost to a crash — and this
@@ -1047,13 +1064,17 @@ impl Wallet {
 					self.upsert_tracked_payment(&stores, payment, conflict_txids).await?;
 				},
 				WalletEvent::TxDropped { txid, tx } => {
-					self.record_wallet_tx(
-						txid,
-						&tx,
-						PaymentStatus::Pending,
-						ConfirmationStatus::Unconfirmed,
-					)
-					.await?;
+					if let Some(synced) = self
+						.record_wallet_tx(
+							txid,
+							&tx,
+							PaymentStatus::Pending,
+							ConfirmationStatus::Unconfirmed,
+						)
+						.await?
+					{
+						synced_txs.insert(txid, synced);
+					}
 				},
 				_ => {
 					continue;
@@ -1061,7 +1082,7 @@ impl Wallet {
 			};
 		}
 
-		Ok(())
+		Ok(synced_txs)
 	}
 
 	/// Records the wallet transaction `txid` with the given status, resolving the payment it
@@ -1069,7 +1090,7 @@ impl Wallet {
 	async fn record_wallet_tx(
 		&self, txid: Txid, tx: &Transaction, payment_status: PaymentStatus,
 		confirmation_status: ConfirmationStatus,
-	) -> Result<(), Error> {
+	) -> Result<Option<OnchainSyncedTx>, Error> {
 		// Hold the cross-store lock from payment-id resolution through the last write:
 		// a funding-record write landing in between would leave the id resolved
 		// against a torn candidate index and the generic fallback below overwriting
@@ -1096,7 +1117,7 @@ impl Wallet {
 			)
 			.await?
 		{
-			FundingStatusUpdate::Applied => return Ok(()),
+			FundingStatusUpdate::Applied(synced) => return Ok(synced),
 			FundingStatusUpdate::NotFunding => {},
 			// Not part of the funding payment's history (e.g. a close spending the
 			// funding outpoint): record it under its own id below instead, unless a
@@ -1110,7 +1131,10 @@ impl Wallet {
 							"Skipping wallet event for transaction {} of a settled funding payment",
 							txid,
 						);
-						return Ok(());
+						let existing = stores.payment(&PaymentId(txid.to_byte_array())).await?;
+						return Ok(existing
+							.as_ref()
+							.and_then(|payment| synced_tx_from_payment(txid, payment)));
 					},
 				}
 			},
@@ -1135,6 +1159,7 @@ impl Wallet {
 			)
 		};
 
+		let synced = synced_tx_from_payment(txid, &payment);
 		stores.insert_or_update_payment(payment.clone()).await?;
 
 		if payment_status == PaymentStatus::Pending {
@@ -1148,7 +1173,7 @@ impl Wallet {
 			// of a graduated record does.
 			stores.remove_tracked_payment(&payment_id).await?;
 		}
-		Ok(())
+		Ok(synced)
 	}
 
 	/// Removes the entry of the payment `id` if its record is settled, as a write landing between
@@ -4173,7 +4198,7 @@ impl Wallet {
 					)
 					.await?
 				{
-					FundingStatusUpdate::Applied => {},
+					FundingStatusUpdate::Applied(_) => {},
 					// No classified funding record under `id` to adopt into: wallet sync
 					// hasn't seen any of this payment's rounds yet, or has only seen rounds this
 					// node didn't contribute to. The duplicate's record is the round's, so it moves
@@ -4496,13 +4521,14 @@ impl Wallet {
 		let Some(payment) = handled else {
 			return Ok(outcome);
 		};
+		let synced = synced_tx_from_payment(event_txid, &payment);
 		// The confirmed candidate may have become the record's transaction, which the pending entry
 		// then has to track; as on the default `TxConfirmed` path, the entry is written only if
 		// that changes it. An empty conflicting-txids list leaves any stored conflicts intact.
 		if payment.status == PaymentStatus::Pending {
 			self.upsert_tracked_payment(stores, payment, Vec::new()).await?;
 		}
-		Ok(FundingStatusUpdate::Applied)
+		Ok(FundingStatusUpdate::Applied(synced))
 	}
 
 	pub(crate) async fn bump_fee_rbf(
@@ -4956,9 +4982,17 @@ pub(crate) fn funding_candidates(
 		.collect()
 }
 
-/// The [`Event::OnchainWalletSynced`] for a sync that produced `events` and left the wallet's tip at
-/// `tip_height`, or `None` if the sync changed nothing.
-fn onchain_wallet_synced(events: &[WalletEvent], tip_height: u32) -> Option<Event> {
+fn synced_tx_from_payment(txid: Txid, payment: &PaymentDetails) -> Option<OnchainSyncedTx> {
+	match &payment.kind {
+		PaymentKind::Onchain { tx_type, .. } => {
+			Some(OnchainSyncedTx { txid, direction: payment.direction, tx_type: tx_type.clone() })
+		},
+		_ => None,
+	}
+}
+
+/// The deduplicated, sorted txids reported by a sync that produced `events`, or `None` if empty.
+fn synced_event_txids(events: &[WalletEvent]) -> Option<Vec<Txid>> {
 	if events.is_empty() {
 		return None;
 	}
@@ -4974,7 +5008,17 @@ fn onchain_wallet_synced(events: &[WalletEvent], tip_height: u32) -> Option<Even
 		.collect();
 	txids.sort_unstable();
 	txids.dedup();
-	Some(Event::OnchainWalletSynced { txids, tip_height })
+	Some(txids)
+}
+
+/// The [`Event::OnchainWalletSynced`] for a sync with `txids`, per-tx classifications `synced_txs`,
+/// and `tip_height`, or `None` if the sync changed nothing.
+fn onchain_wallet_synced(
+	txids: Option<Vec<Txid>>, synced_txs: &HashMap<Txid, OnchainSyncedTx>, tip_height: u32,
+) -> Option<Event> {
+	let txids = txids?;
+	let txs = txids.iter().filter_map(|txid| synced_txs.get(txid).cloned()).collect();
+	Some(Event::OnchainWalletSynced { txids, tip_height, txs })
 }
 
 /// The transaction of a pending splice round, once it has one: a negotiated round's, or the
@@ -5102,8 +5146,8 @@ fn random_payment_id() -> PaymentId {
 /// The outcome of [`Wallet::apply_funding_status_update_locked`].
 enum FundingStatusUpdate {
 	/// The event's transaction belongs to the funding payment; its refreshed confirmation status
-	/// was applied (or was already current).
-	Applied,
+	/// was applied (or was already current), yielding its synced summary if on-chain.
+	Applied(Option<OnchainSyncedTx>),
 	/// The resolved payment is not a classified funding payment; the caller's default on-chain
 	/// handling applies under the resolved id.
 	NotFunding,
@@ -5174,11 +5218,15 @@ impl Listen for Wallet {
 				}
 			};
 
-			let synced = onchain_wallet_synced(&events, tip_height);
-			if let Err(e) = self.update_payment_store(events).await {
-				log_error!(self.logger, "Failed to update payment store: {}", e);
-				return;
-			}
+			let txids = synced_event_txids(&events);
+			let synced_txs = match self.update_payment_store(events).await {
+				Ok(synced_txs) => synced_txs,
+				Err(e) => {
+					log_error!(self.logger, "Failed to update payment store: {}", e);
+					return;
+				},
+			};
+			let synced = onchain_wallet_synced(txids, &synced_txs, tip_height);
 			if let Err(e) = self.report_sync(synced).await {
 				log_error!(self.logger, "Failed to raise the on-chain sync event: {}", e);
 				return;
@@ -8715,7 +8763,7 @@ mod tests {
 
 	#[test]
 	fn a_sync_that_changed_nothing_raises_no_event() {
-		assert_eq!(onchain_wallet_synced(&[], 7), None);
+		assert_eq!(onchain_wallet_synced(synced_event_txids(&[]), &HashMap::new(), 7), None);
 	}
 
 	#[test]
@@ -8739,9 +8787,28 @@ mod tests {
 		];
 		let mut txids = vec![first_txid, second_txid];
 		txids.sort_unstable();
+		let mut synced_txs = HashMap::new();
+		synced_txs.insert(
+			first_txid,
+			OnchainSyncedTx {
+				txid: first_txid,
+				direction: PaymentDirection::Inbound,
+				tx_type: None,
+			},
+		);
+		synced_txs.insert(
+			second_txid,
+			OnchainSyncedTx {
+				txid: second_txid,
+				direction: PaymentDirection::Outbound,
+				tx_type: None,
+			},
+		);
+		let expected_txs =
+			txids.iter().map(|txid| synced_txs.get(txid).cloned().unwrap()).collect();
 		assert_eq!(
-			onchain_wallet_synced(&events, 7),
-			Some(Event::OnchainWalletSynced { txids, tip_height: 7 })
+			onchain_wallet_synced(synced_event_txids(&events), &synced_txs, 7),
+			Some(Event::OnchainWalletSynced { txids, tip_height: 7, txs: expected_txs })
 		);
 	}
 
@@ -8749,8 +8816,216 @@ mod tests {
 	fn a_sync_that_only_moved_the_tip_reports_no_txids() {
 		let events = vec![WalletEvent::ChainTipChanged { old_tip: tip(6), new_tip: tip(7) }];
 		assert_eq!(
-			onchain_wallet_synced(&events, 7),
-			Some(Event::OnchainWalletSynced { txids: vec![], tip_height: 7 })
+			onchain_wallet_synced(synced_event_txids(&events), &HashMap::new(), 7),
+			Some(Event::OnchainWalletSynced { txids: vec![], tip_height: 7, txs: vec![] })
+		);
+	}
+
+	#[tokio::test]
+	async fn update_payment_store_reports_direction_and_tx_type_for_synced_transactions() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+
+		let external_addr = wallet.get_new_address().await.unwrap();
+		let internal_addr = wallet.next_unused_internal_address().await.unwrap();
+
+		// 1. External inbound deposit (unconfirmed, then RBF-replaced directly at ANTI_REORG_DELAY).
+		let funding_in = OutPoint::new(Txid::from_byte_array([0x01; 32]), 0);
+		let deposit_v1 = Arc::new(Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![bitcoin::TxIn { previous_output: funding_in, ..Default::default() }],
+			output: vec![TxOut {
+				value: Amount::from_sat(100_000),
+				script_pubkey: external_addr.script_pubkey(),
+			}],
+		});
+		let deposit_v1_txid = deposit_v1.compute_txid();
+		insert_unconfirmed_tx(&wallet, (*deposit_v1).clone());
+		let synced = wallet
+			.update_payment_store(vec![WalletEvent::TxUnconfirmed {
+				txid: deposit_v1_txid,
+				tx: Arc::clone(&deposit_v1),
+				old_block_time: None,
+			}])
+			.await
+			.unwrap();
+		assert_eq!(
+			synced.get(&deposit_v1_txid),
+			Some(&OnchainSyncedTx {
+				txid: deposit_v1_txid,
+				direction: PaymentDirection::Inbound,
+				tx_type: None,
+			})
+		);
+
+		let deposit_v2 = Arc::new(Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![bitcoin::TxIn { previous_output: funding_in, ..Default::default() }],
+			output: vec![TxOut {
+				value: Amount::from_sat(99_000),
+				script_pubkey: external_addr.script_pubkey(),
+			}],
+		});
+		let deposit_v2_txid = deposit_v2.compute_txid();
+		insert_confirmed_tx(&wallet, (*deposit_v2).clone(), 1);
+		// Tip at height 10 >= 1 + ANTI_REORG_DELAY - 1 so the payment settles and leaves the
+		// tracker in the same pass, yet still reports its classification in `synced`.
+		insert_confirmed_tx(&wallet, tx_paying(99).as_ref().clone(), 10);
+		let synced = wallet
+			.update_payment_store(vec![
+				WalletEvent::TxReplaced {
+					txid: deposit_v1_txid,
+					tx: deposit_v1,
+					conflicts: vec![(1, deposit_v2_txid)],
+				},
+				WalletEvent::TxConfirmed {
+					txid: deposit_v2_txid,
+					tx: Arc::clone(&deposit_v2),
+					block_time: ConfirmationBlockTime { block_id: tip(1), confirmation_time: 100 },
+					old_block_time: None,
+				},
+			])
+			.await
+			.unwrap();
+		assert_eq!(
+			synced.get(&deposit_v2_txid),
+			Some(&OnchainSyncedTx {
+				txid: deposit_v2_txid,
+				direction: PaymentDirection::Inbound,
+				tx_type: None,
+			})
+		);
+
+		// 2. Outbound send with internal change.
+		let send_tx = Arc::new(Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![bitcoin::TxIn {
+				previous_output: OutPoint::new(deposit_v2_txid, 0),
+				..Default::default()
+			}],
+			output: vec![
+				TxOut {
+					value: Amount::from_sat(60_000),
+					script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([9; 20])),
+				},
+				TxOut {
+					value: Amount::from_sat(38_000),
+					script_pubkey: internal_addr.script_pubkey(),
+				},
+			],
+		});
+		let send_txid = send_tx.compute_txid();
+		insert_unconfirmed_tx(&wallet, (*send_tx).clone());
+		let synced = wallet
+			.update_payment_store(vec![WalletEvent::TxUnconfirmed {
+				txid: send_txid,
+				tx: send_tx,
+				old_block_time: None,
+			}])
+			.await
+			.unwrap();
+		assert_eq!(
+			synced.get(&send_txid),
+			Some(&OnchainSyncedTx {
+				txid: send_txid,
+				direction: PaymentDirection::Outbound,
+				tx_type: None,
+			})
+		);
+
+		// 3. Cooperative close payout spending a recorded channel funding output.
+		let channel = Channel {
+			counterparty_node_id: PublicKey::from_slice(&[2u8; 33]).unwrap(),
+			channel_id: ChannelId::from_bytes([0xcc; 32]),
+		};
+		let chan_funding_txid = Txid::from_byte_array([0x44; 32]);
+		wallet
+			.record_channel_tx_facts(ChannelTxFacts::new(chan_funding_txid).with_outputs(
+				&channel,
+				None,
+				ChannelOutputRole::Funding,
+				[0],
+			))
+			.await
+			.unwrap();
+		let close_tx = Arc::new(Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![bitcoin::TxIn {
+				previous_output: OutPoint::new(chan_funding_txid, 0),
+				sequence: Sequence::MAX,
+				..Default::default()
+			}],
+			output: vec![TxOut {
+				value: Amount::from_sat(80_000),
+				script_pubkey: external_addr.script_pubkey(),
+			}],
+		});
+		let close_txid = close_tx.compute_txid();
+		insert_unconfirmed_tx(&wallet, (*close_tx).clone());
+		let synced = wallet
+			.update_payment_store(vec![WalletEvent::TxUnconfirmed {
+				txid: close_txid,
+				tx: close_tx,
+				old_block_time: None,
+			}])
+			.await
+			.unwrap();
+		assert_eq!(
+			synced.get(&close_txid),
+			Some(&OnchainSyncedTx {
+				txid: close_txid,
+				direction: PaymentDirection::Inbound,
+				tx_type: Some(TransactionType::CooperativeClose {
+					counterparty_node_id: channel.counterparty_node_id,
+					channel_id: channel.channel_id,
+				}),
+			})
+		);
+
+		// 4. LDK sweep spending a recorded spendable output.
+		let commitment_txid = Txid::from_byte_array([0x55; 32]);
+		wallet
+			.record_channel_tx_facts(ChannelTxFacts::new(commitment_txid).with_outputs(
+				&channel,
+				None,
+				ChannelOutputRole::Spendable,
+				[0],
+			))
+			.await
+			.unwrap();
+		let sweep_tx = Arc::new(Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![bitcoin::TxIn {
+				previous_output: OutPoint::new(commitment_txid, 0),
+				..Default::default()
+			}],
+			output: vec![TxOut {
+				value: Amount::from_sat(70_000),
+				script_pubkey: internal_addr.script_pubkey(),
+			}],
+		});
+		let sweep_txid = sweep_tx.compute_txid();
+		insert_unconfirmed_tx(&wallet, (*sweep_tx).clone());
+		let synced = wallet
+			.update_payment_store(vec![WalletEvent::TxUnconfirmed {
+				txid: sweep_txid,
+				tx: sweep_tx,
+				old_block_time: None,
+			}])
+			.await
+			.unwrap();
+		assert_eq!(
+			synced.get(&sweep_txid),
+			Some(&OnchainSyncedTx {
+				txid: sweep_txid,
+				direction: PaymentDirection::Inbound,
+				tx_type: Some(TransactionType::Sweep { channels: vec![channel] }),
+			})
 		);
 	}
 
