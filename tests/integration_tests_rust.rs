@@ -10763,3 +10763,103 @@ async fn wallet_birthday_margin_handles_short_chains() {
 		}
 	}
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn clean_restart_does_not_requeue_payment_received_while_monitor_holds_preimage() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+
+	let config_a = random_config();
+	let node_a = setup_node(&chain_source, config_a);
+	let config_b = random_config();
+	let build_node_b = || {
+		let logs = Arc::new(CollectingLogWriter::new());
+		setup_builder!(builder_b, config_b.node_config.clone());
+		builder_b.set_custom_logger(logs.clone());
+		configure_chain_source(&chain_source, &mut builder_b, &config_b);
+		let node = builder_b.build(config_b.node_entropy.into()).unwrap();
+		node.start().unwrap();
+		(node, logs)
+	};
+	let (node_b, logs_b_before) = build_node_b();
+
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![
+			node_a.onchain_payment().new_address().unwrap(),
+			node_b.onchain_payment().new_address().unwrap(),
+		],
+		Amount::from_sat(1_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	open_channel(&node_a, &node_b, 200_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	let amount_1 = 20_000_000;
+	let desc_1 = Bolt11InvoiceDescription::Direct(Description::new("first".into()).unwrap());
+	let inv_1 = node_b.bolt11_payment().receive(amount_1, &desc_1.into(), 3600).unwrap();
+	let send_1 = node_a.bolt11_payment().send(&inv_1, None).unwrap();
+	let pay_id_1 = expect_payment_received_event!(node_b, amount_1);
+	expect_payment_successful_event!(node_a, send_1, None);
+	assert_eq!(node_b.payment(&pay_id_1).unwrap().unwrap().status, PaymentStatus::Succeeded);
+	assert_eq!(logs_b_before.count("Claimed payment with ID"), 1);
+
+	// Clean restart with no subsequent commitment updates, so node_b's ChannelMonitor still holds
+	// the preimage and ChannelManager::read re-queues LdkEvent::PaymentClaimed on load.
+	node_b.stop().unwrap();
+	let (node_b, logs_b_after) = build_node_b();
+	node_b
+		.connect(node_a.node_id(), node_a.listening_addresses().unwrap().remove(0), true)
+		.unwrap();
+	tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), async {
+		while !node_b.list_channels().iter().all(|c| c.is_usable)
+			|| !node_a.list_channels().iter().all(|c| c.is_usable)
+		{
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.expect("channel should become usable after restart");
+
+	// Prove ChannelManager::read actually replayed PaymentClaimed after restart and deduped it.
+	assert!(
+		logs_b_after.wait_for("Skipping duplicate PaymentReceived").await,
+		"expected replayed PaymentClaimed to be skipped after restart"
+	);
+	assert_eq!(
+		logs_b_after.count("Skipping duplicate PaymentReceived"),
+		1,
+		"expected exactly one skipped PaymentReceived replay after restart"
+	);
+	assert_eq!(
+		logs_b_after.count("Claimed payment with ID"),
+		1,
+		"expected ChannelManager::read to replay PaymentClaimed once after restart"
+	);
+
+	// Any replayed PaymentReceived for inv_1 would precede inv_2's PaymentReceived.
+	let amount_2 = 15_000_000;
+	let desc_2 = Bolt11InvoiceDescription::Direct(Description::new("second".into()).unwrap());
+	let inv_2 = node_b.bolt11_payment().receive(amount_2, &desc_2.into(), 3600).unwrap();
+	let send_2 = node_a.bolt11_payment().send(&inv_2, None).unwrap();
+	let pay_id_2 = expect_payment_received_event!(node_b, amount_2);
+	expect_payment_successful_event!(node_a, send_2, None);
+	assert_ne!(pay_id_2, pay_id_1);
+	assert_eq!(node_b.next_event(), None);
+	assert_eq!(
+		logs_b_after.count("Claimed payment with ID"),
+		2,
+		"expected one replayed inv_1 and one fresh inv_2 PaymentClaimed after restart"
+	);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}

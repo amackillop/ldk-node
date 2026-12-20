@@ -2675,6 +2675,7 @@ fn build_with_store_internal(
 		om_mailbox,
 		async_payments_role,
 		pending_funding_fee_rates: Arc::new(Mutex::new(std::collections::HashMap::new())),
+		claim_lock: Arc::new(tokio::sync::Mutex::new(())),
 		#[cfg(feature = "unified-payments")]
 		hrn_resolver,
 		prober,

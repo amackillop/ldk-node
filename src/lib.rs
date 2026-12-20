@@ -285,6 +285,7 @@ pub struct Node {
 	om_mailbox: Option<Arc<OnionMessageMailbox>>,
 	async_payments_role: Option<AsyncPaymentsRole>,
 	pending_funding_fee_rates: Arc<Mutex<std::collections::HashMap<u128, bitcoin::FeeRate>>>,
+	claim_lock: Arc<tokio::sync::Mutex<()>>,
 	#[cfg(feature = "unified-payments")]
 	hrn_resolver: HRNResolver,
 	prober: Option<Arc<Prober>>,
@@ -806,6 +807,7 @@ impl Node {
 			Arc::clone(&self.logger),
 			Arc::clone(&self.config),
 			Arc::clone(&self.pending_funding_fee_rates),
+			Arc::clone(&self.claim_lock),
 		));
 
 		if let Some(prober) = self.prober.clone() {
@@ -2813,7 +2815,10 @@ impl Node {
 
 	/// Remove the payment with the given id from the store.
 	pub fn remove_payment(&self, payment_id: &PaymentId) -> Result<(), Error> {
-		self.runtime.block_on(self.wallet.remove_payment(payment_id))
+		self.runtime.block_on(async {
+			let _claim_guard = self.claim_lock.lock().await;
+			self.wallet.remove_payment(payment_id).await
+		})
 	}
 
 	/// Retrieves an overview of all known balances.

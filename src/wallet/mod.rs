@@ -13760,4 +13760,48 @@ mod tests {
 			.await
 			.is_ok());
 	}
+
+	#[tokio::test]
+	async fn wallet_mutate_payment_preserves_emitted_claim_ids() {
+		use crate::payment::store::StoredPaymentDetails;
+
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+
+		let id = PaymentId([0x71; 32]);
+		let claim_id = PaymentId([0x72; 32]);
+		let details = PaymentDetails::new(
+			id,
+			PaymentKind::Onchain {
+				txid: Txid::from_byte_array([0x73; 32]),
+				status: ConfirmationStatus::Unconfirmed,
+				tx_type: None,
+			},
+			Some(50_000),
+			None,
+			PaymentDirection::Inbound,
+			PaymentStatus::Pending,
+		);
+		wallet
+			.payment_stores
+			.payment_store()
+			.insert_stored(StoredPaymentDetails::new_with_emitted_claim(details, claim_id))
+			.await
+			.unwrap();
+
+		let stores = wallet.payment_stores.lock().await;
+		stores
+			.mutate_payment(&id, |existing| {
+				let mut updated = existing?.clone();
+				updated.status = PaymentStatus::Succeeded;
+				Some(updated)
+			})
+			.await
+			.unwrap();
+		drop(stores);
+
+		let stored = wallet.payment_stores.payment_store().get_stored(&id).await.unwrap().unwrap();
+		assert_eq!(stored.details.status, PaymentStatus::Succeeded);
+		assert_eq!(stored.emitted_claim_ids, vec![claim_id]);
+	}
 }

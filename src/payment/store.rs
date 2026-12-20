@@ -5,6 +5,8 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
+use std::ops::Deref;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bitcoin::secp256k1::PublicKey;
@@ -21,8 +23,13 @@ use lightning::{
 use lightning_types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
 use lightning_types::string::UntrustedString;
 
-use crate::data_store::{StorableObject, StorableObjectId, StorableObjectUpdate, UpdatableObject};
-use crate::hex_utils;
+use crate::data_store::{
+	DataStore, DataStorePage, DataStoreUpdateResult, KeepLeastRecentlyUsed, StorableObject,
+	StorableObjectId, StorableObjectUpdate, UpdatableObject,
+};
+use crate::logger::{LdkLogger, Logger};
+use crate::types::DynStore;
+use crate::{hex_utils, Error};
 
 /// An opaque token used to continue a paginated listing.
 ///
@@ -103,110 +110,288 @@ impl PaymentDetails {
 	}
 }
 
+// Odd TLV so older binaries skip it when reading stored payment records.
+const EMITTED_CLAIM_IDS_TLV_TYPE: u64 = 11;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoredPaymentDetails {
+	pub(crate) details: PaymentDetails,
+	pub(crate) emitted_claim_ids: Vec<PaymentId>,
+}
+
+impl StoredPaymentDetails {
+	pub(crate) fn new_unemitted(details: PaymentDetails) -> Self {
+		Self { details, emitted_claim_ids: Vec::new() }
+	}
+
+	pub(crate) fn new_with_emitted_claim(details: PaymentDetails, claim_id: PaymentId) -> Self {
+		Self { details, emitted_claim_ids: vec![claim_id] }
+	}
+}
+
+fn write_payment_details_tlv<W: lightning::util::ser::Writer>(
+	details: &PaymentDetails, emitted_claim_ids: &[PaymentId], writer: &mut W,
+) -> Result<(), lightning::io::Error> {
+	// Pending BOLT11 amounts have historically been gross on disk. Keep that encoding
+	// so reads can always subtract the fee exactly once, including after a restart.
+	let mut amount_msat = details.amount_msat;
+	if details.direction == PaymentDirection::Inbound && details.status == PaymentStatus::Pending {
+		if let (
+			Some(amount),
+			PaymentKind::Bolt11 { counterparty_skimmed_fee_msat: Some(fee), .. },
+		) = (amount_msat, &details.kind)
+		{
+			amount_msat = Some(amount.saturating_add(*fee));
+		}
+	}
+	write_tlv_fields!(writer, {
+		(0, details.id, required), // Used to be `hash` for v0.2.1 and prior
+		// 2 used to be `preimage` before it was moved to `kind` in v0.3.0
+		(2, None::<Option<PaymentPreimage>>, required),
+		(3, details.kind, required),
+		// 4 used to be `secret` before it was moved to `kind` in v0.3.0
+		(4, None::<Option<PaymentSecret>>, required),
+		(5, details.latest_update_timestamp, required),
+		(6, amount_msat, required),
+		(7, details.fee_paid_msat, option),
+		(8, details.direction, required),
+		(10, details.status, required),
+		(EMITTED_CLAIM_IDS_TLV_TYPE, *emitted_claim_ids, optional_vec)
+	});
+	Ok(())
+}
+
+fn read_payment_details_tlv<R: lightning::io::Read>(
+	reader: &mut R,
+) -> Result<StoredPaymentDetails, DecodeError> {
+	let unix_time_secs =
+		SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::from_secs(0)).as_secs();
+	_init_and_read_len_prefixed_tlv_fields!(reader, {
+		(0, id, required), // Used to be `hash`
+		(2, preimage, required),
+		(3, kind_opt, option),
+		(4, secret, required),
+		(5, latest_update_timestamp, (default_value, unix_time_secs)),
+		(6, amount_msat, required),
+		(7, fee_paid_msat, option),
+		(8, direction, required),
+		(10, status, required),
+		(EMITTED_CLAIM_IDS_TLV_TYPE, emitted_claim_ids, optional_vec)
+	});
+
+	let id: PaymentId = id.0.ok_or(DecodeError::InvalidValue)?;
+	let preimage: Option<PaymentPreimage> = preimage.0.ok_or(DecodeError::InvalidValue)?;
+	let secret: Option<PaymentSecret> = secret.0.ok_or(DecodeError::InvalidValue)?;
+	let latest_update_timestamp: u64 =
+		latest_update_timestamp.0.ok_or(DecodeError::InvalidValue)?;
+	let mut amount_msat: Option<u64> = amount_msat.0.ok_or(DecodeError::InvalidValue)?;
+	let direction: PaymentDirection = direction.0.ok_or(DecodeError::InvalidValue)?;
+	let status: PaymentStatus = status.0.ok_or(DecodeError::InvalidValue)?;
+
+	let kind = if let Some(kind) = kind_opt {
+		// If we serialized the payment kind, use it.
+		// This will always be the case for any version after v0.2.1.
+		kind
+	} else {
+		// Otherwise we persisted with v0.2.1 or before, and puzzle together the kind from the
+		// provided fields.
+
+		// We used to track everything by hash, but switched to track everything by id
+		// post-v0.2.1. As both are serialized identically, we just switched the `0`-type field above
+		// from `PaymentHash` to `PaymentId` and serialize a separate `PaymentHash` in
+		// `PaymentKind` when needed. Here, for backwards compat, we can just re-create the
+		// `PaymentHash` from the id, as 'back then' `payment_hash == payment_id` was always
+		// true.
+		let hash = PaymentHash(id.0);
+
+		if secret.is_some() {
+			PaymentKind::Bolt11 { hash, preimage, secret, counterparty_skimmed_fee_msat: None }
+		} else {
+			PaymentKind::Spontaneous { hash, preimage }
+		}
+	};
+
+	// Only pending inbound BOLT11 records use the historical gross encoding.
+	// Completed amounts already exclude the fee and must not be adjusted again.
+	if direction == PaymentDirection::Inbound && status == PaymentStatus::Pending {
+		if let (
+			Some(amount),
+			PaymentKind::Bolt11 { counterparty_skimmed_fee_msat: Some(fee), .. },
+		) = (amount_msat, &kind)
+		{
+			amount_msat = Some(amount.saturating_sub(*fee));
+		}
+	}
+
+	let details = PaymentDetails {
+		id,
+		kind,
+		amount_msat,
+		fee_paid_msat,
+		direction,
+		status,
+		latest_update_timestamp,
+	};
+	Ok(StoredPaymentDetails { details, emitted_claim_ids: emitted_claim_ids.unwrap_or_default() })
+}
+
 impl Writeable for PaymentDetails {
 	fn write<W: lightning::util::ser::Writer>(
 		&self, writer: &mut W,
 	) -> Result<(), lightning::io::Error> {
-		// Pending BOLT11 amounts have historically been gross on disk. Keep that encoding
-		// so reads can always subtract the fee exactly once, including after a restart.
-		let mut amount_msat = self.amount_msat;
-		if self.direction == PaymentDirection::Inbound && self.status == PaymentStatus::Pending {
-			if let (
-				Some(amount),
-				PaymentKind::Bolt11 { counterparty_skimmed_fee_msat: Some(fee), .. },
-			) = (amount_msat, &self.kind)
-			{
-				amount_msat = Some(amount.saturating_add(*fee));
-			}
-		}
-		write_tlv_fields!(writer, {
-			(0, self.id, required), // Used to be `hash` for v0.2.1 and prior
-			// 2 used to be `preimage` before it was moved to `kind` in v0.3.0
-			(2, None::<Option<PaymentPreimage>>, required),
-			(3, self.kind, required),
-			// 4 used to be `secret` before it was moved to `kind` in v0.3.0
-			(4, None::<Option<PaymentSecret>>, required),
-			(5, self.latest_update_timestamp, required),
-			(6, amount_msat, required),
-			(7, self.fee_paid_msat, option),
-			(8, self.direction, required),
-			(10, self.status, required)
-		});
-		Ok(())
+		write_payment_details_tlv(self, &[], writer)
 	}
 }
 
 impl Readable for PaymentDetails {
 	fn read<R: lightning::io::Read>(reader: &mut R) -> Result<PaymentDetails, DecodeError> {
-		let unix_time_secs = SystemTime::now()
-			.duration_since(UNIX_EPOCH)
-			.unwrap_or(Duration::from_secs(0))
-			.as_secs();
-		_init_and_read_len_prefixed_tlv_fields!(reader, {
-			(0, id, required), // Used to be `hash`
-			(2, preimage, required),
-			(3, kind_opt, option),
-			(4, secret, required),
-			(5, latest_update_timestamp, (default_value, unix_time_secs)),
-			(6, amount_msat, required),
-			(7, fee_paid_msat, option),
-			(8, direction, required),
-			(10, status, required)
-		});
+		read_payment_details_tlv(reader).map(|stored| stored.details)
+	}
+}
 
-		let id: PaymentId = id.0.ok_or(DecodeError::InvalidValue)?;
-		let preimage: Option<PaymentPreimage> = preimage.0.ok_or(DecodeError::InvalidValue)?;
-		let secret: Option<PaymentSecret> = secret.0.ok_or(DecodeError::InvalidValue)?;
-		let latest_update_timestamp: u64 =
-			latest_update_timestamp.0.ok_or(DecodeError::InvalidValue)?;
-		let mut amount_msat: Option<u64> = amount_msat.0.ok_or(DecodeError::InvalidValue)?;
-		let direction: PaymentDirection = direction.0.ok_or(DecodeError::InvalidValue)?;
-		let status: PaymentStatus = status.0.ok_or(DecodeError::InvalidValue)?;
+impl Writeable for StoredPaymentDetails {
+	fn write<W: lightning::util::ser::Writer>(
+		&self, writer: &mut W,
+	) -> Result<(), lightning::io::Error> {
+		write_payment_details_tlv(&self.details, &self.emitted_claim_ids, writer)
+	}
+}
 
-		let kind = if let Some(kind) = kind_opt {
-			// If we serialized the payment kind, use it.
-			// This will always be the case for any version after v0.2.1.
-			kind
-		} else {
-			// Otherwise we persisted with v0.2.1 or before, and puzzle together the kind from the
-			// provided fields.
+impl Readable for StoredPaymentDetails {
+	fn read<R: lightning::io::Read>(reader: &mut R) -> Result<StoredPaymentDetails, DecodeError> {
+		read_payment_details_tlv(reader)
+	}
+}
 
-			// We used to track everything by hash, but switched to track everything by id
-			// post-v0.2.1. As both are serialized identically, we just switched the `0`-type field above
-			// from `PaymentHash` to `PaymentId` and serialize a separate `PaymentHash` in
-			// `PaymentKind` when needed. Here, for backwards compat, we can just re-create the
-			// `PaymentHash` from the id, as 'back then' `payment_hash == payment_id` was always
-			// true.
-			let hash = PaymentHash(id.0);
+impl StorableObject for StoredPaymentDetails {
+	type Id = PaymentId;
 
-			if secret.is_some() {
-				PaymentKind::Bolt11 { hash, preimage, secret, counterparty_skimmed_fee_msat: None }
-			} else {
-				PaymentKind::Spontaneous { hash, preimage }
-			}
-		};
+	fn id(&self) -> Self::Id {
+		self.details.id
+	}
+}
 
-		// Only pending inbound BOLT11 records use the historical gross encoding.
-		// Completed amounts already exclude the fee and must not be adjusted again.
-		if direction == PaymentDirection::Inbound && status == PaymentStatus::Pending {
-			if let (
-				Some(amount),
-				PaymentKind::Bolt11 { counterparty_skimmed_fee_msat: Some(fee), .. },
-			) = (amount_msat, &kind)
-			{
-				amount_msat = Some(amount.saturating_sub(*fee));
+impl UpdatableObject for StoredPaymentDetails {
+	type Update = PaymentDetailsUpdate;
+
+	fn update(&mut self, update: Self::Update) -> bool {
+		let emitted_claim_id = update.emitted_claim_id;
+		let mut updated = self.details.update(update);
+		if let Some(claim_id) = emitted_claim_id {
+			if !self.emitted_claim_ids.contains(&claim_id) {
+				self.emitted_claim_ids.push(claim_id);
+				updated = true;
 			}
 		}
+		updated
+	}
 
-		Ok(PaymentDetails {
-			id,
-			kind,
-			amount_msat,
-			fee_paid_msat,
-			direction,
-			status,
-			latest_update_timestamp,
+	fn to_update(&self) -> Self::Update {
+		self.details.to_update()
+	}
+}
+
+pub(crate) struct PaymentStore<L: Deref = Arc<Logger>>(
+	DataStore<StoredPaymentDetails, L, KeepLeastRecentlyUsed>,
+)
+where
+	L::Target: LdkLogger;
+
+impl<L: Deref> PaymentStore<L>
+where
+	L::Target: LdkLogger,
+{
+	pub(crate) fn new(
+		objects: Vec<StoredPaymentDetails>, cache_policy: KeepLeastRecentlyUsed,
+		primary_namespace: String, secondary_namespace: String, kv_store: Arc<DynStore>, logger: L,
+	) -> Self {
+		Self(DataStore::new(
+			objects,
+			cache_policy,
+			primary_namespace,
+			secondary_namespace,
+			kv_store,
+			logger,
+		))
+	}
+
+	pub(crate) async fn get(&self, id: &PaymentId) -> Result<Option<PaymentDetails>, Error> {
+		self.0.get(id).await.map(|opt| opt.map(|stored| stored.details))
+	}
+
+	pub(crate) async fn get_stored(
+		&self, id: &PaymentId,
+	) -> Result<Option<StoredPaymentDetails>, Error> {
+		self.0.get(id).await
+	}
+
+	pub(crate) async fn list_page(
+		&self, page_token: Option<lightning::util::persist::PageToken>,
+	) -> Result<DataStorePage<PaymentDetails>, Error> {
+		let page = self.0.list_page(page_token).await?;
+		Ok(DataStorePage {
+			objects: page.objects.into_iter().map(|stored| stored.details).collect(),
+			next_page_token: page.next_page_token,
 		})
+	}
+
+	pub(crate) async fn insert(&self, details: PaymentDetails) -> Result<(), Error> {
+		// Outbound records never carry `emitted_claim_ids`, so skip the lookup round trip.
+		if details.direction == PaymentDirection::Outbound {
+			return self.0.insert(StoredPaymentDetails::new_unemitted(details)).await;
+		}
+		let id = details.id;
+		self.0
+			.mutate(&id, |existing| {
+				Some(StoredPaymentDetails {
+					details,
+					emitted_claim_ids: existing
+						.map(|stored| stored.emitted_claim_ids.clone())
+						.unwrap_or_default(),
+				})
+			})
+			.await?;
+		Ok(())
+	}
+
+	pub(crate) async fn insert_stored(&self, stored: StoredPaymentDetails) -> Result<(), Error> {
+		self.0.insert(stored).await
+	}
+
+	pub(crate) async fn insert_or_update(&self, details: PaymentDetails) -> Result<bool, Error> {
+		self.0.insert_or_update(StoredPaymentDetails::new_unemitted(details)).await
+	}
+
+	pub(crate) async fn update(
+		&self, update: PaymentDetailsUpdate,
+	) -> Result<DataStoreUpdateResult, Error> {
+		self.0.update(update).await
+	}
+
+	pub(crate) async fn mutate<F>(
+		&self, id: &PaymentId, f: F,
+	) -> Result<Option<PaymentDetails>, Error>
+	where
+		F: FnOnce(Option<&PaymentDetails>) -> Option<PaymentDetails>,
+	{
+		self.0
+			.mutate(id, |existing| {
+				let preserved =
+					existing.map(|stored| stored.emitted_claim_ids.clone()).unwrap_or_default();
+				f(existing.map(|stored| &stored.details))
+					.map(|details| StoredPaymentDetails { details, emitted_claim_ids: preserved })
+			})
+			.await
+			.map(|opt| opt.map(|stored| stored.details))
+	}
+
+	pub(crate) async fn remove(&self, id: &PaymentId) -> Result<(), Error> {
+		self.0.remove(id).await
+	}
+
+	#[cfg(test)]
+	pub(crate) fn is_cached(&self, id: &PaymentId) -> bool {
+		self.0.is_cached(id)
 	}
 }
 
@@ -748,6 +933,7 @@ pub(crate) struct PaymentDetailsUpdate {
 	pub confirmation_status: Option<ConfirmationStatus>,
 	pub txid: Option<Txid>,
 	pub tx_type: Option<Option<TransactionType>>,
+	pub emitted_claim_id: Option<PaymentId>,
 }
 
 impl PaymentDetailsUpdate {
@@ -765,6 +951,7 @@ impl PaymentDetailsUpdate {
 			confirmation_status: None,
 			txid: None,
 			tx_type: None,
+			emitted_claim_id: None,
 		}
 	}
 }
@@ -807,12 +994,19 @@ impl From<&PaymentDetails> for PaymentDetailsUpdate {
 			confirmation_status,
 			txid,
 			tx_type,
+			emitted_claim_id: None,
 		}
 	}
 }
 
 impl StorableObjectUpdate<PaymentDetails> for PaymentDetailsUpdate {
 	fn id(&self) -> <PaymentDetails as StorableObject>::Id {
+		self.id
+	}
+}
+
+impl StorableObjectUpdate<StoredPaymentDetails> for PaymentDetailsUpdate {
+	fn id(&self) -> <StoredPaymentDetails as StorableObject>::Id {
 		self.id
 	}
 }
@@ -1416,5 +1610,165 @@ mod bounded_cache_tests {
 		// payments a node actually works with.
 		assert!(PAYMENT_CACHE_CAPACITY.get() >= 100);
 		assert!(PAYMENT_CACHE_CAPACITY.get() <= 10_000);
+	}
+
+	#[tokio::test]
+	async fn stored_payment_details_tlv_roundtrip_compat_and_write_preservation() {
+		use std::future::Future;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+
+		use lightning::util::persist::{KVStore, PaginatedKVStore, PaginatedListResponse};
+
+		#[derive(Clone)]
+		struct CountingStore {
+			inner: Arc<InMemoryStore>,
+			reads: Arc<AtomicUsize>,
+		}
+
+		impl KVStore for CountingStore {
+			fn read(
+				&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+			) -> impl Future<Output = Result<Vec<u8>, lightning::io::Error>> + Send + 'static {
+				self.reads.fetch_add(1, Ordering::SeqCst);
+				self.inner.read(primary_namespace, secondary_namespace, key)
+			}
+
+			fn write(
+				&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+			) -> impl Future<Output = Result<(), lightning::io::Error>> + Send + 'static {
+				self.inner.write(primary_namespace, secondary_namespace, key, buf)
+			}
+
+			fn remove(
+				&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+			) -> impl Future<Output = Result<(), lightning::io::Error>> + Send + 'static {
+				self.inner.remove(primary_namespace, secondary_namespace, key, lazy)
+			}
+
+			fn list(
+				&self, primary_namespace: &str, secondary_namespace: &str,
+			) -> impl Future<Output = Result<Vec<String>, lightning::io::Error>> + Send + 'static
+			{
+				self.inner.list(primary_namespace, secondary_namespace)
+			}
+		}
+
+		impl PaginatedKVStore for CountingStore {
+			fn list_paginated(
+				&self, primary_namespace: &str, secondary_namespace: &str,
+				page_token: Option<lightning::util::persist::PageToken>,
+			) -> impl Future<Output = Result<PaginatedListResponse, lightning::io::Error>> + Send + 'static
+			{
+				self.inner.list_paginated(primary_namespace, secondary_namespace, page_token)
+			}
+		}
+
+		let mut pending_inbound = bolt11_payment(5);
+		pending_inbound.direction = PaymentDirection::Inbound;
+		pending_inbound.status = PaymentStatus::Pending;
+
+		let unemitted = StoredPaymentDetails::new_unemitted(pending_inbound.clone());
+		assert_eq!(unemitted.encode(), pending_inbound.encode());
+		let decoded_pending =
+			StoredPaymentDetails::read(&mut unemitted.encode().as_slice()).unwrap();
+		assert_eq!(decoded_pending, unemitted);
+
+		let mut succeeded_inbound = pending_inbound;
+		succeeded_inbound.status = PaymentStatus::Succeeded;
+		let claim_1 = PaymentId([0x41; 32]);
+		let claim_2 = PaymentId([0x42; 32]);
+		let stored_multi = StoredPaymentDetails {
+			details: succeeded_inbound.clone(),
+			emitted_claim_ids: vec![claim_1, claim_2],
+		};
+		let encoded_multi = stored_multi.encode();
+		assert_eq!(
+			StoredPaymentDetails::read(&mut encoded_multi.as_slice()).unwrap(),
+			stored_multi
+		);
+
+		// Pre-v0.8 reader skips unknown odd TLV 11 (and later odd fields) and re-encoding drops
+		// them cleanly.
+		let old_read =
+			<ldk_node_070::payment::PaymentDetails as ldk_node_070::lightning::util::ser::Readable>::read(
+				&mut encoded_multi.as_slice(),
+			)
+			.unwrap();
+		assert_eq!(old_read.id.0, succeeded_inbound.id.0);
+		assert_eq!(old_read.amount_msat, succeeded_inbound.amount_msat);
+		let old_encoded = ldk_node_070::lightning::util::ser::Writeable::encode(&old_read);
+		let downgraded = StoredPaymentDetails::read(&mut old_encoded.as_slice()).unwrap();
+		assert_eq!(downgraded.details.id, succeeded_inbound.id);
+		assert_eq!(downgraded.details.amount_msat, succeeded_inbound.amount_msat);
+		assert_eq!(downgraded.details.status, PaymentStatus::Succeeded);
+		assert!(downgraded.emitted_claim_ids.is_empty());
+
+		let reads = Arc::new(AtomicUsize::new(0));
+		let kv_store: Arc<DynStore> = Arc::new(DynStoreWrapper(CountingStore {
+			inner: Arc::new(InMemoryStore::new()),
+			reads: Arc::clone(&reads),
+		}));
+		let store = PaymentStore::new(
+			Vec::new(),
+			KeepLeastRecentlyUsed::new(NonZeroUsize::new(8).unwrap()),
+			PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+			PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+			kv_store,
+			Arc::new(TestLogger::new()),
+		);
+
+		let outbound = bolt11_payment(9);
+		assert_eq!(outbound.direction, PaymentDirection::Outbound);
+		reads.store(0, Ordering::SeqCst);
+		store.insert(outbound.clone()).await.unwrap();
+		assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+		store.insert_stored(stored_multi.clone()).await.unwrap();
+
+		let mut no_claim_update = PaymentDetailsUpdate::new(succeeded_inbound.id);
+		no_claim_update.amount_msat = Some(Some(9_999));
+		assert_eq!(store.update(no_claim_update).await.unwrap(), DataStoreUpdateResult::Updated);
+		assert_eq!(
+			store.get_stored(&succeeded_inbound.id).await.unwrap().unwrap().emitted_claim_ids,
+			vec![claim_1, claim_2]
+		);
+
+		let mut merge_details = succeeded_inbound.clone();
+		merge_details.amount_msat = Some(8_888);
+		assert!(store.insert_or_update(merge_details).await.unwrap());
+		assert_eq!(
+			store.get_stored(&succeeded_inbound.id).await.unwrap().unwrap().emitted_claim_ids,
+			vec![claim_1, claim_2]
+		);
+
+		store
+			.mutate(&succeeded_inbound.id, |existing| {
+				let mut d = existing?.clone();
+				d.amount_msat = Some(7_777);
+				Some(d)
+			})
+			.await
+			.unwrap();
+		assert_eq!(
+			store.get_stored(&succeeded_inbound.id).await.unwrap().unwrap().emitted_claim_ids,
+			vec![claim_1, claim_2]
+		);
+
+		let mut overwrite_inbound = succeeded_inbound.clone();
+		overwrite_inbound.amount_msat = Some(6_666);
+		store.insert(overwrite_inbound).await.unwrap();
+		assert_eq!(
+			store.get_stored(&succeeded_inbound.id).await.unwrap().unwrap().emitted_claim_ids,
+			vec![claim_1, claim_2]
+		);
+
+		let mut claim_only_update = PaymentDetailsUpdate::new(succeeded_inbound.id);
+		let claim_3 = PaymentId([0x43; 32]);
+		claim_only_update.emitted_claim_id = Some(claim_3);
+		assert_eq!(store.update(claim_only_update).await.unwrap(), DataStoreUpdateResult::Updated);
+		assert_eq!(
+			store.get_stored(&succeeded_inbound.id).await.unwrap().unwrap().emitted_claim_ids,
+			vec![claim_1, claim_2, claim_3]
+		);
 	}
 }
