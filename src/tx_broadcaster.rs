@@ -17,7 +17,7 @@ use tokio::sync::Notify;
 
 use crate::logger::{log_trace, LdkLogger};
 use crate::payment::store::{Channel, TransactionType};
-use crate::wallet::provenance::{is_commitment, ChannelTxFacts};
+use crate::wallet::provenance::ChannelTxFacts;
 
 /// A package of transactions to broadcast together: everything LDK handed over in one
 /// `broadcast_transactions` call, or a single transaction the wallet broadcasts itself. Queued
@@ -37,8 +37,9 @@ impl BroadcastPackage {
 		self.0
 			.iter()
 			.filter_map(|(tx, tx_type)| {
-				let self_role = self_role_from_broadcast(tx, tx_type.as_ref()?)?;
-				Some(ChannelTxFacts::new(tx.compute_txid()).with_self_role(self_role))
+				let txid = tx.compute_txid();
+				let self_role = self_role_from_broadcast(txid, tx_type.as_ref()?)?;
+				Some(ChannelTxFacts::new(txid).with_self_role(self_role))
 			})
 			.collect()
 	}
@@ -51,9 +52,7 @@ impl BroadcastPackage {
 	}
 }
 
-fn self_role_from_broadcast(
-	tx: &Transaction, tx_type: &LdkTransactionType,
-) -> Option<TransactionType> {
+fn self_role_from_broadcast(txid: Txid, tx_type: &LdkTransactionType) -> Option<TransactionType> {
 	match tx_type {
 		LdkTransactionType::AnchorBump { counterparty_node_id, channel_id } => {
 			Some(TransactionType::AnchorBump {
@@ -62,11 +61,6 @@ fn self_role_from_broadcast(
 			})
 		},
 		LdkTransactionType::Claim { counterparty_node_id, channel_id } => {
-			// OnchainTxHandler also tags anchorless holder commitment txs as Claim
-			// (rust-lightning onchaintx.rs); leave those to funding-output provenance.
-			if is_commitment(tx) {
-				return None;
-			}
 			Some(TransactionType::Claim {
 				counterparty_node_id: *counterparty_node_id,
 				channel_id: *channel_id,
@@ -82,7 +76,6 @@ fn self_role_from_broadcast(
 		// (rust-lightning chaininterface.rs), which would contradict InteractiveFunding.
 		LdkTransactionType::Funding { .. } => None,
 		LdkTransactionType::InteractiveFunding { candidates } => {
-			let txid = tx.compute_txid();
 			let candidate = candidates.iter().find(|candidate| candidate.txid == txid)?;
 			let channels = candidate
 				.channels
@@ -103,9 +96,12 @@ fn self_role_from_broadcast(
 				})
 				.collect(),
 		}),
-		// BumpTransactionEventHandler::handle_htlc_resolution tags anchor HTLC claims as
-		// UnilateralClose (rust-lightning bump_transaction/mod.rs); leave both to provenance.
-		LdkTransactionType::UnilateralClose { .. } => None,
+		LdkTransactionType::UnilateralClose { counterparty_node_id, channel_id } => {
+			Some(TransactionType::UnilateralClose {
+				counterparty_node_id: *counterparty_node_id,
+				channel_id: *channel_id,
+			})
+		},
 	}
 }
 
@@ -428,10 +424,8 @@ mod tests {
 	}
 
 	#[test]
-	fn broadcast_package_maps_self_roles_and_skips_mislabeled_or_reused_types() {
-		use bitcoin::absolute::LockTime;
+	fn broadcast_package_maps_self_roles_and_skips_funding() {
 		use bitcoin::secp256k1::PublicKey;
-		use bitcoin::transaction::Version;
 		use lightning::chain::chaininterface::{
 			ChannelFunding, FundingCandidate, FundingPurpose, TransactionType as LdkTransactionType,
 		};
@@ -444,17 +438,6 @@ mod tests {
 		let channel = Channel { counterparty_node_id: cp, channel_id: ch };
 
 		let claim_tx = parent_tx(1);
-		let commitment_tx = Transaction {
-			version: Version::TWO,
-			lock_time: LockTime::from_consensus(0x2000_0001),
-			input: vec![TxIn {
-				previous_output: OutPoint { txid: Txid::from_byte_array([9; 32]), vout: 0 },
-				script_sig: ScriptBuf::new(),
-				sequence: Sequence(0x8000_0001),
-				witness: Witness::new(),
-			}],
-			output: vec![txout(50_000)],
-		};
 		let close_tx = parent_tx(2);
 		let unilateral_tx = parent_tx(3);
 		let anchor_tx = parent_tx(4);
@@ -466,10 +449,6 @@ mod tests {
 		let package = BroadcastPackage(vec![
 			(
 				claim_tx.clone(),
-				Some(LdkTransactionType::Claim { counterparty_node_id: cp, channel_id: ch }),
-			),
-			(
-				commitment_tx.clone(),
 				Some(LdkTransactionType::Claim { counterparty_node_id: cp, channel_id: ch }),
 			),
 			(
@@ -524,6 +503,13 @@ mod tests {
 				(
 					close_tx.compute_txid(),
 					Some(TransactionType::CooperativeClose {
+						counterparty_node_id: cp,
+						channel_id: ch,
+					}),
+				),
+				(
+					unilateral_tx.compute_txid(),
+					Some(TransactionType::UnilateralClose {
 						counterparty_node_id: cp,
 						channel_id: ch,
 					}),
