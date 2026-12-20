@@ -32,11 +32,6 @@ pub(crate) const PEER_INFO_PERSISTENCE_KEY: &str = "peers";
 /// The payment information will be persisted under this prefix.
 pub(crate) const PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE: &str = "payments";
 pub(crate) const PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE: &str = "";
-/// Claim IDs observed via the legacy `PaymentId(payment_hash)` fallback (own primary namespace
-/// so V0 `VssStore` `"payments#"` prefix scans never list markers as payments).
-pub(crate) const LEGACY_CLAIM_REPLAY_MARKER_PERSISTENCE_PRIMARY_NAMESPACE: &str =
-	"legacy_claim_markers";
-pub(crate) const LEGACY_CLAIM_REPLAY_MARKER_PERSISTENCE_SECONDARY_NAMESPACE: &str = "";
 
 /// Inbound BOLT11 payment-hash index entries and backfill metadata.
 pub(crate) const INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE: &str = "inbound_payments_by_hash";

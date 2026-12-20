@@ -15362,13 +15362,15 @@ async fn clean_restart_does_not_requeue_payment_received_while_monitor_holds_pre
 	let node_a = setup_node(&chain_source, config_a);
 	let config_b = random_config();
 	let build_node_b = || {
+		let logs = Arc::new(CollectingLogWriter::new());
 		setup_builder!(builder_b, config_b.node_config.clone());
+		builder_b.set_custom_logger(logs.clone());
 		configure_chain_source(&chain_source, &mut builder_b, &config_b);
 		let node = builder_b.build(config_b.node_entropy.into()).unwrap();
 		node.start().unwrap();
-		node
+		(node, logs)
 	};
-	let node_b = build_node_b();
+	let (node_b, logs_b_before) = build_node_b();
 
 	premine_and_distribute_funds(
 		&bitcoind.client,
@@ -15397,11 +15399,12 @@ async fn clean_restart_does_not_requeue_payment_received_while_monitor_holds_pre
 	let pay_id_1 = expect_payment_received_event!(node_b, amount_1);
 	expect_payment_successful_event!(node_a, send_1, None);
 	assert_eq!(node_b.payment(&pay_id_1).unwrap().unwrap().status, PaymentStatus::Succeeded);
+	assert_eq!(logs_b_before.count("Claimed payment with ID"), 1);
 
 	// Clean restart with no subsequent commitment updates, so node_b's ChannelMonitor still holds
 	// the preimage and ChannelManager::read re-queues LdkEvent::PaymentClaimed on load.
 	node_b.stop().unwrap();
-	let node_b = build_node_b();
+	let (node_b, logs_b_after) = build_node_b();
 	node_b
 		.connect(node_a.node_id(), node_a.listening_addresses().unwrap().remove(0), true)
 		.unwrap();
@@ -15415,6 +15418,16 @@ async fn clean_restart_does_not_requeue_payment_received_while_monitor_holds_pre
 	.await
 	.expect("channel should become usable after restart");
 
+	// Prove ChannelManager::read actually replayed PaymentClaimed after restart and deduped it.
+	assert!(
+		logs_b_after.wait_for("Skipping duplicate PaymentReceived").await,
+		"expected replayed PaymentClaimed to be skipped after restart"
+	);
+	assert!(
+		logs_b_after.count("Claimed payment with ID") >= 1,
+		"expected ChannelManager::read to replay PaymentClaimed after restart"
+	);
+
 	// Any replayed PaymentReceived for inv_1 would precede inv_2's PaymentReceived.
 	let amount_2 = 15_000_000;
 	let desc_2 = Bolt11InvoiceDescription::Direct(Description::new("second".into()).unwrap());
@@ -15424,6 +15437,10 @@ async fn clean_restart_does_not_requeue_payment_received_while_monitor_holds_pre
 	expect_payment_successful_event!(node_a, send_2, None);
 	assert_ne!(pay_id_2, pay_id_1);
 	assert_eq!(node_b.next_event(), None);
+	assert!(
+		logs_b_after.count("Claimed payment with ID") >= 2,
+		"expected both replayed inv_1 and fresh inv_2 PaymentClaimed after restart"
+	);
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();

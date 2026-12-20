@@ -49,7 +49,7 @@ use crate::liquidity::client::lsps2::router::LSPS2Router;
 use crate::logger::Logger;
 use crate::message_handler::NodeCustomMessageHandler;
 use crate::payment::{
-	ChannelPairForwardingStats, ForwardedPaymentDetails, NodeOffersMessageHandler, PaymentDetails,
+	ChannelPairForwardingStats, ForwardedPaymentDetails, NodeOffersMessageHandler,
 };
 use crate::runtime::RuntimeSpawner;
 use crate::wallet::payment_tracker::TrackedOnchainPayment;
@@ -346,7 +346,7 @@ pub(crate) type BumpTransactionEventHandler =
 		Arc<Logger>,
 	>;
 
-pub(crate) type PaymentStore = DataStore<PaymentDetails, Arc<Logger>, KeepLeastRecentlyUsed>;
+pub(crate) type PaymentStore = crate::payment::store::PaymentStore<Arc<Logger>>;
 pub(crate) type ForwardedPaymentStore =
 	DataStore<ForwardedPaymentDetails, Arc<Logger>, KeepNoEntries>;
 pub(crate) type ChannelForwardingStatsStore =
