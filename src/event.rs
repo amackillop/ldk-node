@@ -804,9 +804,11 @@ impl_writeable_tlv_based_enum!(PaymentReceiveFailureReason,
 );
 
 fn is_already_claimed(
-	details: &PaymentDetails, payment_hash: PaymentHash, purpose: &PaymentPurpose, amount_msat: u64,
+	details: &PaymentDetails, event_payment_id: Option<PaymentId>, payment_hash: PaymentHash,
+	purpose: &PaymentPurpose, amount_msat: u64,
 ) -> bool {
-	if details.direction != PaymentDirection::Inbound
+	if event_payment_id.is_some_and(|id| id != details.id)
+		|| details.direction != PaymentDirection::Inbound
 		|| details.status != PaymentStatus::Succeeded
 		|| details.amount_msat != Some(amount_msat)
 	{
@@ -870,7 +872,7 @@ where
 	}
 
 	/// Persists `event`, runs `after_persist`, then publishes `event` in memory and wakes waiters.
-	/// Crashes after persistence keep at-least-once delivery; live waiters see `after_persist`.
+	/// Once persisted, `event` is always published even if `after_persist` fails (at-least-once).
 	pub(crate) async fn add_event_then<F, Fut, E>(
 		&self, event: Event, after_persist: F,
 	) -> Result<(), EventQueueCommitError<E>>
@@ -889,13 +891,15 @@ where
 		let data = EventQueueSerWrapper(&next_queue).encode();
 
 		self.persist_queue(data).await.map_err(EventQueueCommitError::PersistQueue)?;
-		after_persist().await.map_err(EventQueueCommitError::AfterPersist)?;
+		let after_result = after_persist().await;
 
+		// Publish in memory once persisted even on `after_persist` failure: an ambiguous store
+		// error may have committed `Succeeded`, so leaving memory behind disk would drop `event`.
 		*self.queue.lock().expect("lock") = next_queue;
 		if let Some(waker) = self.waker.lock().expect("lock").take() {
 			waker.wake();
 		}
-		Ok(())
+		after_result.map_err(EventQueueCommitError::AfterPersist)
 	}
 
 	pub(crate) async fn add_events(
@@ -2165,7 +2169,7 @@ where
 				}
 			},
 			LdkEvent::PaymentClaimed {
-				payment_id,
+				payment_id: event_payment_id,
 				payment_hash,
 				purpose,
 				amount_msat,
@@ -2176,7 +2180,7 @@ where
 			} => {
 				let claim_guard = self.inbound_payment_hash_index.lock_claim().await;
 				let (payment_id, existing) =
-					self.resolve_inbound_payment_id(payment_id, &payment_hash).await?;
+					self.resolve_inbound_payment_id(event_payment_id, &payment_hash).await?;
 				log_info!(
 					self.logger,
 					"Claimed payment with ID {} from payment hash {} of {}msat.",
@@ -2209,7 +2213,13 @@ where
 				}
 
 				if existing.as_ref().is_some_and(|details| {
-					is_already_claimed(details, payment_hash, &purpose, amount_msat)
+					is_already_claimed(
+						details,
+						event_payment_id,
+						payment_hash,
+						&purpose,
+						amount_msat,
+					)
 				}) {
 					log_debug!(
 						self.logger,
@@ -5235,6 +5245,7 @@ mod tests {
 		inner: Arc<InMemoryStore>,
 		fail_index_writes: Arc<std::sync::atomic::AtomicBool>,
 		fail_payment_writes: Arc<std::sync::atomic::AtomicBool>,
+		fail_payment_writes_after_commit: Arc<std::sync::atomic::AtomicBool>,
 	}
 
 	impl SharedBarrierTestStore {
@@ -5243,6 +5254,9 @@ mod tests {
 				inner: Arc::new(InMemoryStore::new()),
 				fail_index_writes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
 				fail_payment_writes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+				fail_payment_writes_after_commit: Arc::new(std::sync::atomic::AtomicBool::new(
+					false,
+				)),
 			}
 		}
 	}
@@ -5257,23 +5271,33 @@ mod tests {
 		fn write(
 			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
 		) -> impl Future<Output = Result<(), lightning::io::Error>> + Send + 'static {
-			let fail = (primary_namespace
+			let fail_before = (primary_namespace
 				== crate::io::INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE
 				&& self.fail_index_writes.load(Ordering::SeqCst))
 				|| (primary_namespace == crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE
 					&& self.fail_payment_writes.load(Ordering::SeqCst));
+			let fail_after = primary_namespace
+				== crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE
+				&& self.fail_payment_writes_after_commit.load(Ordering::SeqCst);
 			let inner = Arc::clone(&self.inner);
 			let primary = primary_namespace.to_string();
 			let secondary = secondary_namespace.to_string();
 			let key = key.to_string();
 			async move {
-				if fail {
+				if fail_before {
 					return Err(lightning::io::Error::new(
 						lightning::io::ErrorKind::Other,
-						"injected index write failure",
+						"injected write failure",
 					));
 				}
-				inner.write(&primary, &secondary, &key, buf).await
+				inner.write(&primary, &secondary, &key, buf).await?;
+				if fail_after {
+					return Err(lightning::io::Error::new(
+						lightning::io::ErrorKind::Other,
+						"injected ambiguous post-commit write failure",
+					));
+				}
+				Ok(())
 			}
 		}
 
@@ -6157,20 +6181,20 @@ mod tests {
 			.unwrap();
 
 		let ev = bolt11_claimed_event(payment_id, hash, Some(preimage), secret, amount_msat);
-		store.fail_payment_writes.store(true, Ordering::SeqCst);
-		assert!(node.runtime.block_on(event_handler.handle_event(ev.clone())).is_err());
-
-		assert_eq!(node.next_event(), None);
-		assert_eq!(node.payment(&payment_id).unwrap().unwrap().status, PaymentStatus::Pending);
-
-		store.fail_payment_writes.store(false, Ordering::SeqCst);
-		let (restarted, restarted_handler) = node_and_event_handler_with_store(store);
 		let expected = Event::PaymentReceived {
 			payment_id,
 			payment_hash: hash,
 			amount_msat,
 			custom_records: Vec::new(),
 		};
+		store.fail_payment_writes.store(true, Ordering::SeqCst);
+		assert!(node.runtime.block_on(event_handler.handle_event(ev.clone())).is_err());
+
+		assert_eq!(node.next_event(), Some(expected.clone()));
+		assert_eq!(node.payment(&payment_id).unwrap().unwrap().status, PaymentStatus::Pending);
+
+		store.fail_payment_writes.store(false, Ordering::SeqCst);
+		let (restarted, restarted_handler) = node_and_event_handler_with_store(store);
 		assert_eq!(restarted.next_event(), Some(expected.clone()));
 		restarted.event_handled().unwrap();
 		assert_eq!(restarted.payment(&payment_id).unwrap().unwrap().status, PaymentStatus::Pending);
@@ -6185,5 +6209,139 @@ mod tests {
 
 		restarted.runtime.block_on(restarted_handler.handle_event(ev)).unwrap();
 		assert_eq!(restarted.next_event(), None);
+	}
+
+	#[test]
+	fn payment_claimed_ambiguous_store_write_failure_does_not_lose_event() {
+		use bitcoin::hashes::sha256::Hash as Sha256;
+		use bitcoin::hashes::Hash;
+
+		let store = SharedBarrierTestStore::new();
+		let (node, event_handler) = node_and_event_handler_with_store(store.clone());
+
+		let preimage = PaymentPreimage([0xb1; 32]);
+		let hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
+		let secret = PaymentSecret([0xb2; 32]);
+		let payment_id = PaymentId([0xb3; 32]);
+		let amount_msat = 65_000;
+
+		node.runtime
+			.block_on(node.payment_store.insert(PaymentDetails::new(
+				payment_id,
+				PaymentKind::Bolt11 {
+					hash,
+					preimage: Some(preimage),
+					secret: Some(secret),
+					counterparty_skimmed_fee_msat: None,
+				},
+				Some(amount_msat),
+				None,
+				PaymentDirection::Inbound,
+				PaymentStatus::Pending,
+			)))
+			.unwrap();
+
+		let ev = bolt11_claimed_event(payment_id, hash, Some(preimage), secret, amount_msat);
+		let expected = Event::PaymentReceived {
+			payment_id,
+			payment_hash: hash,
+			amount_msat,
+			custom_records: Vec::new(),
+		};
+
+		store.fail_payment_writes_after_commit.store(true, Ordering::SeqCst);
+		assert!(node.runtime.block_on(event_handler.handle_event(ev.clone())).is_err());
+		store.fail_payment_writes_after_commit.store(false, Ordering::SeqCst);
+
+		// A subsequent queue write must not overwrite the persisted PaymentReceived on disk.
+		let other_event = Event::ChannelReady {
+			channel_id: ChannelId([0xb4; 32]),
+			user_channel_id: UserChannelId(1),
+			counterparty_node_id: None,
+			funding_txo: None,
+		};
+		node.runtime.block_on(node.event_queue.add_event(other_event.clone())).unwrap();
+
+		// Rebuild on the same store so `payment_store` observes the ambiguously committed Succeeded.
+		let (restarted, restarted_handler) = node_and_event_handler_with_store(store);
+		assert_eq!(
+			restarted.payment(&payment_id).unwrap().unwrap().status,
+			PaymentStatus::Succeeded
+		);
+
+		restarted.runtime.block_on(restarted_handler.handle_event(ev)).unwrap();
+		assert_eq!(restarted.next_event(), Some(expected));
+		restarted.event_handled().unwrap();
+		assert_eq!(restarted.next_event(), Some(other_event));
+		restarted.event_handled().unwrap();
+		assert_eq!(restarted.next_event(), None);
+	}
+
+	#[test]
+	fn payment_claimed_repeat_payment_to_legacy_succeeded_record_still_emits() {
+		use bitcoin::hashes::sha256::Hash as Sha256;
+		use bitcoin::hashes::Hash;
+
+		let store = SharedBarrierTestStore::new();
+		let (node, event_handler) = node_and_event_handler_with_store(store);
+
+		let preimage = PaymentPreimage([0xc1; 32]);
+		let hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
+		let secret = PaymentSecret([0xc2; 32]);
+		let legacy_id = PaymentId(hash.0);
+		let amount_msat = 90_000;
+
+		node.runtime
+			.block_on(node.payment_store.insert(PaymentDetails::new(
+				legacy_id,
+				PaymentKind::Bolt11 {
+					hash,
+					preimage: Some(preimage),
+					secret: Some(secret),
+					counterparty_skimmed_fee_msat: None,
+				},
+				Some(amount_msat),
+				None,
+				PaymentDirection::Inbound,
+				PaymentStatus::Succeeded,
+			)))
+			.unwrap();
+
+		let legacy_none_ev = LdkEvent::PaymentClaimed {
+			receiver_node_id: None,
+			payment_hash: hash,
+			amount_msat,
+			purpose: PaymentPurpose::Bolt11InvoicePayment {
+				payment_preimage: Some(preimage),
+				payment_secret: secret,
+			},
+			htlcs: Vec::new(),
+			sender_intended_total_msat: Some(amount_msat),
+			onion_fields: None,
+			payment_id: None,
+		};
+		node.runtime.block_on(event_handler.handle_event(legacy_none_ev)).unwrap();
+		assert_eq!(node.next_event(), None);
+
+		let legacy_same_id_ev =
+			bolt11_claimed_event(legacy_id, hash, Some(preimage), secret, amount_msat);
+		node.runtime.block_on(event_handler.handle_event(legacy_same_id_ev)).unwrap();
+		assert_eq!(node.next_event(), None);
+
+		let repeat_id = PaymentId([0xd1; 32]);
+		assert_ne!(repeat_id, legacy_id);
+		let repeat_ev = bolt11_claimed_event(repeat_id, hash, Some(preimage), secret, amount_msat);
+		node.runtime.block_on(event_handler.handle_event(repeat_ev)).unwrap();
+		assert_eq!(
+			node.next_event(),
+			Some(Event::PaymentReceived {
+				payment_id: legacy_id,
+				payment_hash: hash,
+				amount_msat,
+				custom_records: Vec::new(),
+			}),
+		);
+		node.event_handled().unwrap();
+		assert_eq!(node.next_event(), None);
 	}
 }
