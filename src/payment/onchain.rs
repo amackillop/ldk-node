@@ -33,6 +33,9 @@ pub struct UnspentOutput {
 	pub confirmation_status: ConfirmationStatus,
 	/// Whether this output is locked for an in-flight funding or splice transaction.
 	pub is_locked: bool,
+	/// Whether this output belongs to the wallet's internal keychain (change or sweeps) rather
+	/// than an external receive address.
+	pub is_internal: bool,
 }
 
 /// Where a transaction known to the on-chain wallet stands on chain, as returned by

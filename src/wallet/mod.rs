@@ -2694,11 +2694,13 @@ impl Wallet {
 					ChainPosition::Unconfirmed { .. } => ConfirmationStatus::Unconfirmed,
 				};
 				let is_locked = locked_wallet.is_outpoint_locked(utxo.outpoint);
+				let is_internal = utxo.keychain == KeychainKind::Internal;
 				UnspentOutput {
 					outpoint: utxo.outpoint,
 					value_sats: utxo.txout.value.to_sat(),
 					confirmation_status,
 					is_locked,
+					is_internal,
 				}
 			})
 			.collect()
@@ -14381,6 +14383,7 @@ mod tests {
 				value_sats: 90_000,
 				confirmation_status: ConfirmationStatus::Unconfirmed,
 				is_locked: false,
+				is_internal: false,
 			}]
 		);
 
@@ -14396,6 +14399,7 @@ mod tests {
 					timestamp: 100,
 				},
 				is_locked: false,
+				is_internal: false,
 			}]
 		);
 
@@ -14411,16 +14415,46 @@ mod tests {
 					timestamp: 100,
 				},
 				is_locked: true,
+				is_internal: false,
+			}]
+		);
+
+		let internal_address = wallet.next_unused_internal_address().await.unwrap();
+		let change_spend = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![bitcoin::TxIn { previous_output: outpoint, ..Default::default() }],
+			output: vec![
+				TxOut {
+					value: Amount::from_sat(50_000),
+					script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([1; 20])),
+				},
+				TxOut {
+					value: Amount::from_sat(39_000),
+					script_pubkey: internal_address.script_pubkey(),
+				},
+			],
+		};
+		let change_outpoint = OutPoint::new(change_spend.compute_txid(), 1);
+		insert_unconfirmed_tx(&wallet, change_spend);
+		assert_eq!(
+			wallet.list_unspent(),
+			vec![UnspentOutput {
+				outpoint: change_outpoint,
+				value_sats: 39_000,
+				confirmation_status: ConfirmationStatus::Unconfirmed,
+				is_locked: false,
+				is_internal: true,
 			}]
 		);
 
 		let external_spend = Transaction {
 			version: bitcoin::transaction::Version::TWO,
 			lock_time: LockTime::ZERO,
-			input: vec![bitcoin::TxIn { previous_output: outpoint, ..Default::default() }],
+			input: vec![bitcoin::TxIn { previous_output: change_outpoint, ..Default::default() }],
 			output: vec![TxOut {
-				value: Amount::from_sat(89_000),
-				script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([1; 20])),
+				value: Amount::from_sat(38_000),
+				script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([2; 20])),
 			}],
 		};
 		insert_unconfirmed_tx(&wallet, external_spend);

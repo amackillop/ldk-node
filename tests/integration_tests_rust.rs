@@ -5660,6 +5660,7 @@ async fn onchain_list_unspent_follows_a_coin_through_confirmation_and_splice_in(
 			value_sats: deposit_sats,
 			confirmation_status: ConfirmationStatus::Unconfirmed,
 			is_locked: false,
+			is_internal: false,
 		}
 	);
 
