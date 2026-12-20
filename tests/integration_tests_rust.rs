@@ -14723,10 +14723,7 @@ async fn lsps2_splice_min_depth_policy() {
 	{
 		tokio::time::sleep(Duration::from_millis(50)).await;
 	}
-	// LDK may regenerate `PaymentClaimed` across a restart (best-effort dedup); drain it if so.
-	while matches!(client_node.next_event(), Some(Event::PaymentReceived { .. })) {
-		client_node.event_handled().unwrap();
-	}
+	assert_eq!(client_node.next_event(), None);
 
 	// 1) LSP-funded splice on the restarted pre-existing channel locks at 0-conf without mining.
 	service_node
@@ -15127,7 +15124,8 @@ async fn inbound_payment_by_hash_tracks_bolt11_receive_across_restart_and_remova
 		other => panic!("expected Claimed before start after restart, got {:?}", other),
 	}
 
-	// Start so the replayed `PaymentClaimed` from `ChannelMonitor` drains before removal.
+	// Start and settle a follow-up payment so `ChannelManager::read`'s replayed `PaymentClaimed`
+	// has drained (without emitting a duplicate `PaymentReceived`) before removal.
 	restarted_b.start().unwrap();
 	node_a
 		.connect(
@@ -15136,7 +15134,22 @@ async fn inbound_payment_by_hash_tracks_bolt11_receive_across_restart_and_remova
 			false,
 		)
 		.unwrap();
-	assert_eq!(expect_payment_received_event!(restarted_b, amount_msat), received_id);
+	tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), async {
+		while !restarted_b.list_channels().iter().all(|c| c.is_usable)
+			|| !node_a.list_channels().iter().all(|c| c.is_usable)
+		{
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.expect("channel should become usable after restart");
+	let drain_desc = Bolt11InvoiceDescription::Direct(Description::new("drain".into()).unwrap());
+	let drain_invoice =
+		restarted_b.bolt11_payment().receive(1_000, &drain_desc.into(), 3600).unwrap();
+	let drain_send = node_a.bolt11_payment().send(&drain_invoice, None).unwrap();
+	let drain_received = expect_payment_received_event!(restarted_b, 1_000);
+	expect_payment_successful_event!(node_a, drain_send, None);
+	assert_ne!(drain_received, received_id);
 
 	restarted_b.remove_payment(&received_id).unwrap();
 	tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), async {
@@ -15335,6 +15348,82 @@ async fn inbound_htlc_claim_consistent_across_holding_cell_and_async_monitor_wri
 	.await
 	.expect("fulfilled HTLC did not clear after monitor flush completed");
 	assert_eq!(node_b.list_channels()[0].outbound_capacity_msat, after_1 + amount_2);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn clean_restart_does_not_requeue_payment_received_while_monitor_holds_preimage() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+
+	let config_a = random_config();
+	let node_a = setup_node(&chain_source, config_a);
+	let config_b = random_config();
+	let build_node_b = || {
+		setup_builder!(builder_b, config_b.node_config.clone());
+		configure_chain_source(&chain_source, &mut builder_b, &config_b);
+		let node = builder_b.build(config_b.node_entropy.into()).unwrap();
+		node.start().unwrap();
+		node
+	};
+	let node_b = build_node_b();
+
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![
+			node_a.onchain_payment().new_address().unwrap(),
+			node_b.onchain_payment().new_address().unwrap(),
+		],
+		Amount::from_sat(1_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	open_channel(&node_a, &node_b, 200_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	let amount_1 = 20_000_000;
+	let desc_1 = Bolt11InvoiceDescription::Direct(Description::new("first".into()).unwrap());
+	let inv_1 = node_b.bolt11_payment().receive(amount_1, &desc_1.into(), 3600).unwrap();
+	let send_1 = node_a.bolt11_payment().send(&inv_1, None).unwrap();
+	let pay_id_1 = expect_payment_received_event!(node_b, amount_1);
+	expect_payment_successful_event!(node_a, send_1, None);
+	assert_eq!(node_b.payment(&pay_id_1).unwrap().unwrap().status, PaymentStatus::Succeeded);
+
+	// Clean restart with no subsequent commitment updates, so node_b's ChannelMonitor still holds
+	// the preimage and ChannelManager::read re-queues LdkEvent::PaymentClaimed on load.
+	node_b.stop().unwrap();
+	let node_b = build_node_b();
+	node_b
+		.connect(node_a.node_id(), node_a.listening_addresses().unwrap().remove(0), true)
+		.unwrap();
+	tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), async {
+		while !node_b.list_channels().iter().all(|c| c.is_usable)
+			|| !node_a.list_channels().iter().all(|c| c.is_usable)
+		{
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.expect("channel should become usable after restart");
+
+	// Any replayed PaymentReceived for inv_1 would precede inv_2's PaymentReceived.
+	let amount_2 = 15_000_000;
+	let desc_2 = Bolt11InvoiceDescription::Direct(Description::new("second".into()).unwrap());
+	let inv_2 = node_b.bolt11_payment().receive(amount_2, &desc_2.into(), 3600).unwrap();
+	let send_2 = node_a.bolt11_payment().send(&inv_2, None).unwrap();
+	let pay_id_2 = expect_payment_received_event!(node_b, amount_2);
+	expect_payment_successful_event!(node_a, send_2, None);
+	assert_ne!(pay_id_2, pay_id_1);
+	assert_eq!(node_b.next_event(), None);
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();

@@ -118,7 +118,7 @@ impl HashLruCache {
 pub(crate) struct InboundPaymentHashIndex {
 	kv_store: Arc<DynStore>,
 	cache: Mutex<HashLruCache>,
-	// Lock order: `claim_lock` -> `wallet.payment_stores` -> `payment_store` -> `ChannelManager`.
+	// Lock order: `claim_lock` -> `wallet.payment_stores` -> `event_queue` -> `payment_store` -> `ChannelManager`.
 	claim_lock: tokio::sync::Mutex<()>,
 	logger: Arc<Logger>,
 }
