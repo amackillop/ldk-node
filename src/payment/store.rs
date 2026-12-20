@@ -189,9 +189,21 @@ fn read_payment_details_tlv<R: lightning::io::Read>(
 	let status: PaymentStatus = status.0.ok_or(DecodeError::InvalidValue)?;
 
 	let kind = if let Some(kind) = kind_opt {
+		// If we serialized the payment kind, use it.
+		// This will always be the case for any version after v0.2.1.
 		kind
 	} else {
+		// Otherwise we persisted with v0.2.1 or before, and puzzle together the kind from the
+		// provided fields.
+
+		// We used to track everything by hash, but switched to track everything by id
+		// post-v0.2.1. As both are serialized identically, we just switched the `0`-type field above
+		// from `PaymentHash` to `PaymentId` and serialize a separate `PaymentHash` in
+		// `PaymentKind` when needed. Here, for backwards compat, we can just re-create the
+		// `PaymentHash` from the id, as 'back then' `payment_hash == payment_id` was always
+		// true.
 		let hash = PaymentHash(id.0);
+
 		if secret.is_some() {
 			PaymentKind::Bolt11 { hash, preimage, secret, counterparty_skimmed_fee_msat: None }
 		} else {
@@ -375,6 +387,11 @@ where
 
 	pub(crate) async fn remove(&self, id: &PaymentId) -> Result<(), Error> {
 		self.0.remove(id).await
+	}
+
+	#[cfg(test)]
+	pub(crate) fn is_cached(&self, id: &PaymentId) -> bool {
+		self.0.is_cached(id)
 	}
 }
 

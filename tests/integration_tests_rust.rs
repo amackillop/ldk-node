@@ -15423,9 +15423,15 @@ async fn clean_restart_does_not_requeue_payment_received_while_monitor_holds_pre
 		logs_b_after.wait_for("Skipping duplicate PaymentReceived").await,
 		"expected replayed PaymentClaimed to be skipped after restart"
 	);
-	assert!(
-		logs_b_after.count("Claimed payment with ID") >= 1,
-		"expected ChannelManager::read to replay PaymentClaimed after restart"
+	assert_eq!(
+		logs_b_after.count("Skipping duplicate PaymentReceived"),
+		1,
+		"expected exactly one skipped PaymentReceived replay after restart"
+	);
+	assert_eq!(
+		logs_b_after.count("Claimed payment with ID"),
+		1,
+		"expected ChannelManager::read to replay PaymentClaimed once after restart"
 	);
 
 	// Any replayed PaymentReceived for inv_1 would precede inv_2's PaymentReceived.
@@ -15437,9 +15443,10 @@ async fn clean_restart_does_not_requeue_payment_received_while_monitor_holds_pre
 	expect_payment_successful_event!(node_a, send_2, None);
 	assert_ne!(pay_id_2, pay_id_1);
 	assert_eq!(node_b.next_event(), None);
-	assert!(
-		logs_b_after.count("Claimed payment with ID") >= 2,
-		"expected both replayed inv_1 and fresh inv_2 PaymentClaimed after restart"
+	assert_eq!(
+		logs_b_after.count("Claimed payment with ID"),
+		2,
+		"expected one replayed inv_1 and one fresh inv_2 PaymentClaimed after restart"
 	);
 
 	node_a.stop().unwrap();

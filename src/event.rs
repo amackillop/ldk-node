@@ -825,8 +825,9 @@ where
 	/// order as the logical queue mutations. This is what makes failed enqueues/acks leave
 	/// memory intact and keeps built-in store write-version allocation strictly ordered.
 	operation_lock: tokio::sync::Mutex<()>,
-	/// Claims whose `after_persist` failed after queue persistence in this process, so replays
-	/// skip re-queuing even after `event_handled()` until `after_persist` succeeds.
+	/// Claims whose `after_persist` failed in this process after their event was already persisted
+	/// (either freshly pushed or loaded from disk and hit on the skip branch), so replays skip
+	/// re-queuing even after `event_handled()` until `after_persist` succeeds.
 	published_in_process_claims: Mutex<HashSet<PaymentId>>,
 	waker: Arc<Mutex<Option<Waker>>>,
 	kv_store: Arc<DynStore>,
@@ -6748,6 +6749,7 @@ mod tests {
 				.unwrap();
 		}
 
+		assert!(!node.payment_store.is_cached(&evict_id));
 		node.runtime.block_on(event_handler.handle_event(evict_ev)).unwrap();
 		assert!(node.event_queue.published_in_process_claims.lock().expect("lock").is_empty());
 		assert_eq!(node.next_event(), Some(evict_expected));
@@ -6936,7 +6938,7 @@ mod tests {
 							active_node.event_handled().unwrap();
 						}
 
-						let bound = match (shape, target, fault, ack) {
+						let expected_delivered = match (shape, target, fault, ack) {
 							(
 								Shape::Normal,
 								Target::Events,
@@ -6946,15 +6948,10 @@ mod tests {
 							(Shape::Legacy, Target::Events, Fault::CrashAfterCommit, _) => 2,
 							_ => 1,
 						};
-						assert!(
-							delivered >= 1 && delivered <= bound,
-							"case {:?}/{:?}/{:?}/{:?}: delivered {} (expected 1..={})",
-							shape,
-							target,
-							fault,
-							ack,
-							delivered,
-							bound
+						assert_eq!(
+							delivered, expected_delivered,
+							"case {:?}/{:?}/{:?}/{:?}: delivered {} (expected {})",
+							shape, target, fault, ack, delivered, expected_delivered
 						);
 
 						let stored = active_node
