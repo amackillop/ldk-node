@@ -2107,6 +2107,9 @@ pub enum InboundHTLCStateDetails {
 	/// HTLC correspondingly, or until we claim it as a payment. If it is part of a multipart
 	/// payment, it will only be claimed together with other required parts.
 	Committed,
+	/// We have received the preimage for this HTLC and queued it for fulfillment in the holding
+	/// cell, awaiting our commitment_signed to remove it from the remote commitment transaction.
+	AwaitingCommitmentToRemoveFulfill,
 	/// We have received the preimage for this HTLC and it is being removed by fulfilling it with
 	/// update_fulfill_htlc. This HTLC is still on both commitment transactions, but we are awaiting
 	/// the appropriate revoke_and_ack's from the remote before this HTLC is removed from the remote
