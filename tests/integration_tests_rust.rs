@@ -15156,3 +15156,186 @@ async fn inbound_payment_by_hash_tracks_bolt11_receive_across_restart_and_remova
 	restarted_b.stop().unwrap();
 	node_a.stop().unwrap();
 }
+
+#[cfg(feature = "chain-bitcoind")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn inbound_htlc_claim_consistent_across_holding_cell_and_async_monitor_write() {
+	use ldk_node::lightning::util::persist::{
+		CHANNEL_MANAGER_PERSISTENCE_KEY, CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE,
+	};
+	use ldk_node::{ChannelDetails, InboundHTLCStateDetails, LightningBalance};
+
+	let pending_inbound_msat = |chan: &ChannelDetails| -> u64 {
+		chan.pending_inbound_htlcs
+			.iter()
+			.filter(|htlc| {
+				matches!(
+					htlc.state,
+					Some(
+						InboundHTLCStateDetails::AwaitingRemoteRevokeToAdd
+							| InboundHTLCStateDetails::Committed
+							| InboundHTLCStateDetails::AwaitingCommitmentToRemoveFulfill
+					)
+				)
+			})
+			.map(|htlc| htlc.amount_msat)
+			.sum()
+	};
+
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::BitcoindRpcSync(&bitcoind);
+
+	let config_a = random_config();
+	setup_builder!(builder_a, config_a.node_config);
+	configure_chain_source(&chain_source, &mut builder_a, &config_a);
+	let node_a = builder_a.build(config_a.node_entropy.into()).unwrap();
+	node_a.start().unwrap();
+
+	let mut config_b = random_config();
+	config_b.node_config.manually_handle_unknown_bolt11_payments = true;
+	let store_b = ContendedStore {
+		inner: Arc::new(InMemoryStore::new()),
+		serializer: Arc::new(tokio::sync::RwLock::new(())),
+		block_writes: Arc::new(AtomicBool::new(false)),
+		wallet_write_started: Arc::new(tokio::sync::Notify::new()),
+		serialized: Some((
+			CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+			Some(CHANNEL_MANAGER_PERSISTENCE_KEY.to_string()),
+		)),
+		serialized_in_flight: Arc::new(AtomicUsize::new(0)),
+	};
+	setup_builder!(builder_b, config_b.node_config);
+	configure_chain_source(&chain_source, &mut builder_b, &config_b);
+	let node_b = builder_b.build_with_store(config_b.node_entropy.into(), store_b.clone()).unwrap();
+	node_b.start().unwrap();
+
+	let addr_a = node_a.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![addr_a],
+		Amount::from_sat(2_125_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	open_channel(&node_a, &node_b, 1_000_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	// Exceed node_b's 1% channel reserve (10,000 sat) so claims move outbound_capacity 1:1.
+	let warmup_desc = Bolt11InvoiceDescription::Direct(Description::new("warmup".into()).unwrap());
+	let warmup = node_b.bolt11_payment().receive(20_000_000, &warmup_desc.into(), 3600).unwrap();
+	let warmup_id = node_a.bolt11_payment().send(&warmup, None).unwrap();
+	expect_payment_received_event!(node_b, 20_000_000);
+	expect_payment_successful_event!(node_a, warmup_id, None);
+	let base_outbound = node_b.list_channels()[0].outbound_capacity_msat;
+	assert!(base_outbound > 0);
+
+	let preimage_1 = PaymentPreimage([0x11; 32]);
+	let hash_1 = PaymentHash(Sha256Hash::hash(&preimage_1.0).to_byte_array());
+	let amount_1 = 10_000_000;
+	let desc_1 = Bolt11InvoiceDescription::Direct(Description::new("held-1".into()).unwrap());
+	let inv_1 =
+		node_b.bolt11_payment().receive_for_hash(amount_1, &desc_1.into(), 3600, hash_1).unwrap();
+	let send_1 = node_a.bolt11_payment().send(&inv_1, None).unwrap();
+	let (pay_id_1, _) = expect_payment_claimable_event!(node_b, hash_1, amount_1);
+
+	let chan = &node_b.list_channels()[0];
+	assert_eq!(chan.outbound_capacity_msat, base_outbound);
+	assert_eq!(pending_inbound_msat(chan), amount_1);
+	assert_eq!(chan.pending_inbound_htlcs[0].state, Some(InboundHTLCStateDetails::Committed));
+
+	node_a.disconnect(node_b.node_id()).unwrap();
+	node_b.disconnect(node_a.node_id()).unwrap();
+	tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), async {
+		while node_b.list_channels()[0].is_usable {
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.expect("channel did not become unusable after disconnect");
+
+	node_b.bolt11_payment().claim_for_id(pay_id_1, preimage_1).unwrap();
+	expect_payment_received_event!(node_b, amount_1);
+	let chan = &node_b.list_channels()[0];
+	assert_eq!(chan.outbound_capacity_msat, base_outbound);
+	assert_eq!(
+		chan.pending_inbound_htlcs[0].state,
+		Some(InboundHTLCStateDetails::AwaitingCommitmentToRemoveFulfill),
+	);
+	assert_eq!(pending_inbound_msat(chan), amount_1);
+	assert_eq!(chan.outbound_capacity_msat + pending_inbound_msat(chan), base_outbound + amount_1);
+
+	node_a
+		.connect(
+			node_b.node_id(),
+			node_b.listening_addresses().unwrap().first().unwrap().clone(),
+			false,
+		)
+		.unwrap();
+	expect_payment_successful_event!(node_a, send_1, None);
+	tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), async {
+		while !node_b.list_channels()[0].pending_inbound_htlcs.is_empty() {
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.expect("holding-cell claim did not clear after reconnect");
+	let after_1 = base_outbound + amount_1;
+	assert_eq!(node_b.list_channels()[0].outbound_capacity_msat, after_1);
+
+	// Background persistence flushes deferred ChainMonitor ops only after writing ChannelManager
+	// (lightning-background-processor/src/lib.rs), holding the stale monitor balance window open.
+	let preimage_2 = PaymentPreimage([0x22; 32]);
+	let hash_2 = PaymentHash(Sha256Hash::hash(&preimage_2.0).to_byte_array());
+	let amount_2 = 15_000_000;
+	let desc_2 = Bolt11InvoiceDescription::Direct(Description::new("held-2".into()).unwrap());
+	let inv_2 =
+		node_b.bolt11_payment().receive_for_hash(amount_2, &desc_2.into(), 3600, hash_2).unwrap();
+	let send_2 = node_a.bolt11_payment().send(&inv_2, None).unwrap();
+	let (pay_id_2, _) = expect_payment_claimable_event!(node_b, hash_2, amount_2);
+
+	let manager_write_guard = store_b.serializer.write().await;
+	node_b.bolt11_payment().claim_for_id(pay_id_2, preimage_2).unwrap();
+	store_b.wait_for_serialized_write().await;
+
+	let chan = &node_b.list_channels()[0];
+	let balances = node_b.list_balances();
+	assert!(
+		balances.lightning_balances.iter().any(|bal| matches!(
+			bal,
+			LightningBalance::MaybePreimageClaimableHTLC { amount_satoshis, .. }
+				if *amount_satoshis == amount_2 / 1000
+		)),
+		"expected stale MaybePreimageClaimableHTLC while deferred monitor flush is held, got {:?}",
+		balances.lightning_balances,
+	);
+	assert_eq!(chan.outbound_capacity_msat, after_1 + amount_2);
+	assert_eq!(chan.pending_inbound_htlcs.len(), 1);
+	assert_eq!(
+		chan.pending_inbound_htlcs[0].state,
+		Some(InboundHTLCStateDetails::AwaitingRemoteRevokeToRemoveFulfill),
+	);
+	assert_eq!(pending_inbound_msat(chan), 0);
+	assert_eq!(chan.outbound_capacity_msat + pending_inbound_msat(chan), after_1 + amount_2);
+
+	drop(manager_write_guard);
+	expect_payment_received_event!(node_b, amount_2);
+	expect_payment_successful_event!(node_a, send_2, None);
+	tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), async {
+		while !node_b.list_channels()[0].pending_inbound_htlcs.is_empty() {
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.expect("fulfilled HTLC did not clear after monitor flush completed");
+	assert_eq!(node_b.list_channels()[0].outbound_capacity_msat, after_1 + amount_2);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
