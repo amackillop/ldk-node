@@ -15956,6 +15956,34 @@ mod tests {
 		assert!(matches!(test_send(&wallet, 10_000).await, Err(Error::InsufficientFunds)));
 	}
 
+	/// The splice can lock before the task applying its round runs; the promotion leaves the round
+	/// its payment's latest, so the queued pick still applies it.
+	#[tokio::test]
+	async fn a_round_that_locks_before_it_is_applied_is_applied_after() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let coin = locked_coin(&wallet, 1).await;
+		let round = round_spending(&wallet, coin, 39_000).await;
+		let txid = round.compute_txid();
+		sign_rounds(&wallet, &[&round]).await;
+		let package = broadcast_package(&wallet, &round).await;
+		wallet.queue_broadcast_rounds(wallet.pick_broadcast_rounds(&package), &[txid]);
+		let (_, channel_id) = test_counterparty_and_channel();
+
+		wallet.resolve_promoted_splice_round(channel_id, txid, Some(&[txid])).await.unwrap();
+
+		let id = wallet.find_payment_by_txid(txid).await.unwrap().expect("the signing's payment");
+		let entry = wallet.payment_stores.tracked_payment(&id).await.unwrap().unwrap();
+		assert_eq!(entry.locked_rounds(), [txid]);
+		assert!(is_listed(&wallet, coin));
+		assert!(all_locked(&wallet, &[coin]));
+		assert!(wallet.inner.lock().unwrap().tx_graph().get_tx(txid).is_none());
+		let queued = wallet.broadcast_rounds.receiver.lock().await.try_recv().unwrap();
+		wallet.apply_broadcast_rounds(queued).await.unwrap();
+		assert!(is_canonical(&wallet, txid));
+		assert!(!is_listed(&wallet, coin));
+	}
+
 	#[tokio::test]
 	async fn the_change_of_a_confirmed_round_is_spendable() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
