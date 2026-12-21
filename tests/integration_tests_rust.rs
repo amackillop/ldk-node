@@ -5000,6 +5000,161 @@ async fn splice_in_with_all_bump_fee_leaving_dust_fails() {
 	node_b.stop().unwrap();
 }
 
+/// Waits, without syncing the wallet, until `node`'s total on-chain balance satisfies `done`.
+async fn wait_for_onchain_total(node: &TestNode, done: impl Fn(u64) -> bool) -> u64 {
+	let poll = async {
+		loop {
+			let total = node.list_balances().total_onchain_balance_sats;
+			if done(total) {
+				return total;
+			}
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+	};
+	tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), poll)
+		.await
+		.expect("timed out waiting for the wallet's on-chain balance")
+}
+
+/// The node's pending outbound on-chain payments.
+fn pending_onchain_sends(node: &TestNode) -> Vec<PaymentDetails> {
+	node.list_payments_matching(|p| {
+		p.direction == PaymentDirection::Outbound
+			&& matches!(p.kind, PaymentKind::Onchain { .. })
+			&& p.status == PaymentStatus::Pending
+	})
+}
+
+/// Channel A to B, with B holding one confirmed coin of `coin_sats` and nothing else on chain.
+/// The test Esplora with background sync off, so the wallet learns of a transaction only from a
+/// `sync_wallets` call or from its own broadcast.
+async fn channel_and_one_coin(
+	bitcoind: &BitcoinD, electrsd: &ElectrsD, coin_sats: u64,
+) -> (TestNode, TestNode, UserChannelId) {
+	let chain_source = TestChainSource::Esplora(electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![node_a.onchain_payment().new_address().unwrap()],
+		Amount::from_sat(1_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	open_channel(&node_a, &node_b, 500_000, false, electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	let user_channel_id_b = expect_channel_ready_event!(node_b, node_a.node_id());
+
+	distribute_funds_unconfirmed(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![node_b.onchain_payment().new_address().unwrap()],
+		Amount::from_sat(coin_sats),
+	)
+	.await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_b.sync_wallets().unwrap();
+	assert_eq!(node_b.list_balances().total_onchain_balance_sats, coin_sats);
+	(node_a, node_b, user_channel_id_b)
+}
+
+/// A splice-in's coin leaves the wallet's balance once the splice is broadcast, with no wallet
+/// sync in between, and the splice is filed under its one funding payment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_inputs_leave_the_wallet_at_broadcast_before_any_sync() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let (node_a, node_b, user_channel_id_b) =
+		channel_and_one_coin(&bitcoind, &electrsd, 250_000).await;
+	// With no anchor reserve to keep back, the splice spends the whole coin and has no change.
+	assert_eq!(node_b.list_balances().total_anchor_channels_reserve_sats, 0);
+
+	node_b
+		.splice_in_with_all(
+			&user_channel_id_b,
+			node_a.node_id(),
+			Some(FeeRate::from_sat_per_vb(2).unwrap().into()),
+		)
+		.unwrap();
+	let splice_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
+	wait_for_onchain_total(&node_b, |total| total == 0).await;
+	wait_for_tx(&electrsd.client, splice_txo.txid).await;
+
+	let sends = pending_onchain_sends(&node_b);
+	assert_eq!(sends.len(), 1);
+	assert!(matches!(
+		sends[0].kind,
+		PaymentKind::Onchain {
+			txid,
+			status: ConfirmationStatus::Unconfirmed,
+			tx_type: Some(TransactionType::InteractiveFunding { .. }),
+		} if txid == splice_txo.txid
+	));
+	let splice_payment_id = sends[0].id;
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	assert!(pending_onchain_sends(&node_b).is_empty());
+	let payment = node_b.payment(&splice_payment_id).unwrap().expect("the splice's payment");
+	assert_eq!(payment.status, PaymentStatus::Succeeded);
+	assert_eq!(node_b.list_balances().total_onchain_balance_sats, 0);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+/// A fee bump of a splice-in replaces the first round in the wallet as soon as it is broadcast:
+/// the balance is the bump's change, before any wallet sync.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn an_rbf_splice_round_replaces_the_first_in_the_wallet_before_any_sync() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd_for_splice_rbf();
+	let coin_sats = 1_000_000;
+	let (node_a, node_b, user_channel_id_b) =
+		channel_and_one_coin(&bitcoind, &electrsd, coin_sats).await;
+
+	node_b.splice_in(&user_channel_id_b, node_a.node_id(), 300_000, None).unwrap();
+	let first = expect_splice_negotiated_event!(node_b, node_a.node_id()).txid;
+	let first_change = wait_for_onchain_total(&node_b, |total| total < coin_sats).await;
+	wait_for_tx(&electrsd.client, first).await;
+
+	node_b.bump_channel_funding_fee(&user_channel_id_b, node_a.node_id(), None).unwrap();
+	let bump = expect_splice_negotiated_event!(node_b, node_a.node_id()).txid;
+	assert_ne!(first, bump);
+	// The bump pays its higher fee from the change.
+	let bump_change = wait_for_onchain_total(&node_b, |total| total < first_change).await;
+	wait_for_tx(&electrsd.client, bump).await;
+
+	let sends = pending_onchain_sends(&node_b);
+	assert_eq!(sends.len(), 1);
+	assert!(matches!(
+		sends[0].kind,
+		PaymentKind::Onchain { txid, status: ConfirmationStatus::Unconfirmed, .. } if txid == bump
+	));
+	let splice_payment_id = sends[0].id;
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	let payment = node_b.payment(&splice_payment_id).unwrap().expect("the splice's payment");
+	assert_eq!(payment.status, PaymentStatus::Succeeded);
+	assert!(matches!(payment.kind, PaymentKind::Onchain { txid, .. } if txid == bump));
+	let balances = node_b.list_balances();
+	assert_eq!(balances.total_onchain_balance_sats, bump_change);
+	assert_eq!(balances.spendable_onchain_balance_sats, bump_change);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn funding_payment_graduates_without_channel_ready() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
