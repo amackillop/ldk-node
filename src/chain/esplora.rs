@@ -507,8 +507,10 @@ impl EsploraChainSource {
 		}
 	}
 
-	pub(crate) async fn process_transaction_broadcast(&self, txs: SortedTransactions) {
+	/// Broadcasts `txs` and returns the txids the Esplora server accepted.
+	pub(crate) async fn process_transaction_broadcast(&self, txs: SortedTransactions) -> Vec<Txid> {
 		let all_txs_are_v3 = txs.iter().all(|tx| tx.version == Version::non_standard(3));
+		let mut accepted = Vec::new();
 		match txs.len() {
 			2.. if all_txs_are_v3 => {
 				let txids: Vec<_> = txs.iter().map(|tx| tx.compute_txid()).collect();
@@ -530,6 +532,7 @@ impl EsploraChainSource {
 									"Successfully broadcast transactions {:?}",
 									result
 								);
+								accepted = txids;
 							} else {
 								self.log_broadcast_error(format!("{:?}", result), &txids, &txs);
 							}
@@ -556,6 +559,7 @@ impl EsploraChainSource {
 									"Successfully broadcast transaction {}",
 									txid
 								);
+								accepted.push(txid);
 							},
 							Err(e) => self.log_http_error(e, &[txid], &txs),
 						},
@@ -564,6 +568,7 @@ impl EsploraChainSource {
 				}
 			},
 		}
+		accepted
 	}
 }
 

@@ -722,8 +722,10 @@ impl BitcoindChainSource {
 		}
 	}
 
-	pub(crate) async fn process_transaction_broadcast(&self, txs: SortedTransactions) {
+	/// Broadcasts `txs` and returns the txids bitcoind accepted.
+	pub(crate) async fn process_transaction_broadcast(&self, txs: SortedTransactions) -> Vec<Txid> {
 		let all_txs_are_v3 = txs.iter().all(|tx| tx.version == Version::non_standard(3));
+		let mut accepted = Vec::new();
 		match txs.len() {
 			2.. if all_txs_are_v3 => {
 				let txids: Vec<_> = txs.iter().map(|tx| tx.compute_txid()).collect();
@@ -736,6 +738,7 @@ impl BitcoindChainSource {
 						Ok(result) => {
 							log_trace!(self.logger, "Successfully broadcast package {:?}", txids);
 							log_trace!(self.logger, "Successfully broadcast package {}", result);
+							accepted = txids;
 						},
 						Err(e) => self.log_broadcast_error(e, &txids, &txs),
 					},
@@ -758,6 +761,7 @@ impl BitcoindChainSource {
 									"Successfully broadcast transaction {}",
 									txid
 								);
+								accepted.push(txid);
 							},
 							Err(e) => self.log_broadcast_error(e, &[txid], &txs),
 						},
@@ -766,6 +770,7 @@ impl BitcoindChainSource {
 				}
 			},
 		}
+		accepted
 	}
 }
 

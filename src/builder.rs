@@ -2101,6 +2101,13 @@ fn build_with_store_internal(
 		},
 	};
 
+	let unreported_rounds = runtime
+		.block_on(Wallet::unreported_rounds_at_start(&bdk_wallet, &channel_tx_facts_store))
+		.map_err(|e| {
+			log_error!(logger, "Failed to read channel transaction facts from store: {}", e);
+			BuildError::ReadFailed
+		})?;
+
 	let wallet = Arc::new(Wallet::new(
 		bdk_wallet,
 		signers,
@@ -2115,6 +2122,7 @@ fn build_with_store_internal(
 		Arc::clone(&logger),
 		Arc::clone(&payment_tracker),
 		Arc::clone(&channel_tx_facts_store),
+		unreported_rounds,
 	));
 
 	// Fill the address pool up front so LDK's sync `SignerProvider` callbacks can hand out
