@@ -44,6 +44,11 @@ impl BroadcastPackage {
 			.collect()
 	}
 
+	/// The packaged transactions, in the order they were handed over.
+	pub(crate) fn transactions(&self) -> impl Iterator<Item = &Transaction> {
+		self.0.iter().map(|(tx, _)| tx)
+	}
+
 	/// Consumes the package into its transactions, ready for the chain client.
 	pub(crate) fn into_sorted_transactions(self) -> SortedTransactions {
 		SortedTransactions::sort_parents_child_package_topologically(

@@ -656,7 +656,9 @@ impl ChainSource {
 				package = self.tx_broadcaster.next_package() => package,
 			};
 			wallet.record_broadcast_facts(&package).await;
+			let rounds = wallet.pick_broadcast_rounds(&package);
 			self.broadcast(package).await;
+			wallet.queue_broadcast_rounds(rounds);
 		}
 	}
 }

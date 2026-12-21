@@ -215,6 +215,21 @@ pub(crate) struct Wallet {
 	// How far the dropping of recorded facts has walked the store, and how many records the
 	// store contains.
 	facts_retention: FactsRetention,
+	broadcast_rounds: BroadcastRounds,
+}
+
+/// A queue of picked broadcast transactions, drained in order by
+/// [`Wallet::continuously_apply_broadcast_rounds`].
+struct BroadcastRounds {
+	sender: tokio::sync::mpsc::UnboundedSender<Vec<Transaction>>,
+	receiver: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<Transaction>>>,
+}
+
+impl BroadcastRounds {
+	fn new() -> Self {
+		let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+		Self { sender, receiver: tokio::sync::Mutex::new(receiver) }
+	}
 }
 
 impl Wallet {
@@ -248,6 +263,7 @@ impl Wallet {
 			channel_liveness: OnceLock::new(),
 			event_queue: OnceLock::new(),
 			facts_retention: FactsRetention::new(),
+			broadcast_rounds: BroadcastRounds::new(),
 		}
 	}
 
@@ -352,6 +368,139 @@ impl Wallet {
 					e,
 				);
 			}
+		}
+	}
+
+	/// The transactions of `package` that spend an outpoint the wallet has locked, as this node's
+	/// funding rounds do: the candidates for [`Self::queue_broadcast_rounds`] once the package is
+	/// broadcast. Reads only the wallet's in-memory state.
+	pub(crate) fn pick_broadcast_rounds(&self, package: &BroadcastPackage) -> Vec<Transaction> {
+		let locked_wallet = self.inner.lock().expect("lock");
+		package
+			.transactions()
+			.filter(|tx| {
+				tx.input.iter().any(|txin| locked_wallet.is_outpoint_locked(txin.previous_output))
+			})
+			.cloned()
+			.collect()
+	}
+
+	/// Queues `rounds`, as [`Self::pick_broadcast_rounds`] picked them from a package that has
+	/// been broadcast, for [`Self::continuously_apply_broadcast_rounds`].
+	pub(crate) fn queue_broadcast_rounds(&self, rounds: Vec<Transaction>) {
+		if rounds.is_empty() {
+			return;
+		}
+		// The receiver is the wallet's own, so it is never dropped while the sender is used.
+		let _ = self.broadcast_rounds.sender.send(rounds);
+	}
+
+	/// Applies the queued rounds one pick at a time, in the order they were broadcast, until
+	/// `stop_receiver` fires. Picks live in memory only: those still queued when the process
+	/// exits are left to the next sync.
+	pub(crate) async fn continuously_apply_broadcast_rounds(
+		&self, mut stop_receiver: tokio::sync::watch::Receiver<()>,
+	) {
+		let mut receiver = self.broadcast_rounds.receiver.lock().await;
+		loop {
+			let rounds = tokio::select! {
+				biased;
+				_ = stop_receiver.changed() => return,
+				rounds = receiver.recv() => match rounds {
+					Some(rounds) => rounds,
+					None => return,
+				},
+			};
+			if let Err(e) = self.apply_broadcast_rounds(rounds).await {
+				log_error!(
+					self.logger,
+					"Failed to apply broadcast funding rounds to the wallet; the next sync reports them: {}",
+					e
+				);
+			}
+		}
+	}
+
+	/// Applies to the wallet, as unconfirmed, those of `rounds` that are the latest round of one of
+	/// this node's funding payments and that the wallet's graph does not hold yet. Writes nothing
+	/// when nothing is applied.
+	///
+	/// Re-applying a round the graph holds, or a round a later round followed, would put it above
+	/// the round that replaced it.
+	async fn apply_broadcast_rounds(&self, rounds: Vec<Transaction>) -> Result<(), Error> {
+		// Held from the reads through the writes, so that no sync takes this change set or takes
+		// in a later round in between.
+		let mut locked_persister = self.persister.lock().await;
+		let mut latest = Vec::new();
+		for tx in rounds {
+			if self.is_latest_own_funding_round(tx.compute_txid()).await {
+				latest.push(tx);
+			}
+		}
+		let (applied, events, change_set) = {
+			let mut locked_wallet = self.inner.lock().expect("lock");
+			let unseen: Vec<Transaction> = latest
+				.into_iter()
+				.filter(|tx| locked_wallet.tx_graph().get_tx(tx.compute_txid()).is_none())
+				.collect();
+			if unseen.is_empty() {
+				return Ok(());
+			}
+			let mut applied = Vec::new();
+			let mut events = Vec::new();
+			for tx in unseen {
+				let seen_at = Self::next_seen_at(&locked_wallet, &tx);
+				applied.push((tx.compute_txid(), seen_at));
+				events.extend(locked_wallet.apply_unconfirmed_txs_events([(tx, seen_at)]));
+			}
+			(applied, events, locked_wallet.take_staged().unwrap_or_default())
+		};
+		for (txid, _) in &applied {
+			log_debug!(self.logger, "Applied broadcast funding round {} to the wallet", txid);
+		}
+		// The wallet is written first, as for a send. Should either write fail, the rounds leave
+		// the wallet's view in memory, so a sync that reports them raises their events.
+		let recorded = async {
+			locked_persister.persist_changeset(change_set).await.map_err(|e| {
+				log_error!(self.logger, "Failed to persist wallet: {}", e);
+				Error::PersistenceFailed
+			})?;
+			self.update_payment_store(events).await.map_err(|e| {
+				log_error!(self.logger, "Failed to update payment store: {}", e);
+				Error::PersistenceFailed
+			})
+		}
+		.await;
+		if let Err(e) = recorded {
+			self.inner.lock().expect("lock").apply_evicted_txs(applied);
+			return Err(e);
+		}
+		Ok(())
+	}
+
+	/// Whether `txid` is the latest round of one of this node's funding payments: its recorded
+	/// facts name the payment, as the signing records them, and it is the last candidate of the
+	/// payment's tracker entry. A read that fails counts as no.
+	async fn is_latest_own_funding_round(&self, txid: Txid) -> bool {
+		let Some(figures) =
+			self.channel_tx_facts(&txid).await.and_then(|facts| facts.local_figures)
+		else {
+			return false;
+		};
+		match self.payment_stores.tracked_payment(&figures.funding_payment_id).await {
+			Ok(entry) => entry
+				.and_then(|entry| entry.candidates().last().map(|candidate| candidate.txid))
+				.is_some_and(|latest| latest == txid),
+			Err(e) => {
+				log_error!(
+					self.logger,
+					"Failed to read funding payment {} of broadcast round {}: {}",
+					figures.funding_payment_id,
+					txid,
+					e
+				);
+				false
+			},
 		}
 	}
 
@@ -15338,5 +15487,225 @@ mod tests {
 		let stored = wallet.payment_stores.payment_store().get_stored(&id).await.unwrap().unwrap();
 		assert_eq!(stored.details.status, PaymentStatus::Succeeded);
 		assert_eq!(stored.emitted_claim_ids, vec![claim_id]);
+	}
+
+	/// A confirmed coin of the wallet's, locked as coin selection for a splice locks it.
+	async fn locked_coin(wallet: &Wallet, seed: u8) -> OutPoint {
+		let coin = wallet_paying_tx(wallet, seed);
+		let outpoint = OutPoint::new(coin.compute_txid(), 0);
+		insert_confirmed_tx(wallet, coin, 7);
+		wallet.lock_outpoints(vec![outpoint]).await.unwrap();
+		outpoint
+	}
+
+	/// A signed splice-in round spending `coin` into a channel output and returning `change_sat`
+	/// to the wallet. Rounds with distinct `change_sat` conflict with each other.
+	async fn round_spending(wallet: &Wallet, coin: OutPoint, change_sat: u64) -> Transaction {
+		let change_address = wallet.next_unused_internal_address().await.unwrap();
+		let tx = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![bitcoin::TxIn { previous_output: coin, ..Default::default() }],
+			output: vec![
+				TxOut {
+					value: Amount::from_sat(50_000),
+					script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([2; 20])),
+				},
+				TxOut {
+					value: Amount::from_sat(change_sat),
+					script_pubkey: change_address.script_pubkey(),
+				},
+			],
+		};
+		sign_wallet_inputs(wallet, tx)
+	}
+
+	/// Records the signing of the last of `rounds`, each a round of ours, with the earlier ones as
+	/// the history LDK lists before it.
+	async fn sign_rounds(wallet: &Wallet, rounds: &[&Transaction]) {
+		let (counterparty_node_id, channel_id) = test_counterparty_and_channel();
+		let history: Vec<(Txid, Option<FundingContribution>)> = rounds
+			.iter()
+			.enumerate()
+			.map(|(index, tx)| (tx.compute_txid(), Some(splice_in_round(wallet, index as u8).1)))
+			.collect();
+		let candidates = splice_candidates(counterparty_node_id, channel_id, &history);
+		wallet.record_signed_funding(rounds.last().unwrap(), &candidates).await.unwrap();
+	}
+
+	/// The package the broadcaster hands its loop for `tx`.
+	async fn broadcast_package(wallet: &Wallet, tx: &Transaction) -> BroadcastPackage {
+		wallet.broadcaster.broadcast(tx.clone());
+		wallet.broadcaster.next_package().await
+	}
+
+	/// Lets the wallet see the signed round `tx` in the mempool at `seen_at`, as a sync would.
+	fn see_round(wallet: &Wallet, tx: &Transaction, seen_at: u64) {
+		wallet.inner.lock().unwrap().apply_unconfirmed_txs([(tx.clone(), seen_at)]);
+		assert!(is_canonical(wallet, tx.compute_txid()));
+	}
+
+	fn is_canonical(wallet: &Wallet, txid: Txid) -> bool {
+		wallet.inner.lock().unwrap().get_tx(txid).is_some()
+	}
+
+	fn is_listed(wallet: &Wallet, outpoint: OutPoint) -> bool {
+		wallet.list_unspent().iter().any(|unspent| unspent.outpoint == outpoint)
+	}
+
+	/// The latest round of ours leaves the wallet's unspent outputs once broadcast, before any
+	/// sync, its change listed in their place, and the wallet's event for it files it under the
+	/// funding payment its signing recorded rather than under a payment of its own.
+	#[tokio::test]
+	async fn a_broadcast_round_of_ours_spends_its_coin_in_the_wallet_before_any_sync() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let coin = locked_coin(&wallet, 1).await;
+		let round = round_spending(&wallet, coin, 39_000).await;
+		let txid = round.compute_txid();
+		sign_rounds(&wallet, &[&round]).await;
+		let id = wallet.find_payment_by_txid(txid).await.unwrap().expect("the signing's payment");
+
+		let package = broadcast_package(&wallet, &round).await;
+		let picked = wallet.pick_broadcast_rounds(&package);
+		assert_eq!(picked, vec![round.clone()]);
+		wallet.apply_broadcast_rounds(picked).await.unwrap();
+
+		assert!(is_canonical(&wallet, txid));
+		assert!(!is_listed(&wallet, coin));
+		assert!(is_listed(&wallet, OutPoint::new(txid, 1)));
+		let payments = wallet.payment_stores.payment_store().list_page(None).await.unwrap().objects;
+		assert_eq!(payments.len(), 1);
+		assert_eq!(payments[0].id, id);
+		assert!(matches!(
+			payments[0].kind,
+			PaymentKind::Onchain {
+				txid: recorded,
+				status: ConfirmationStatus::Unconfirmed,
+				tx_type: Some(TransactionType::InteractiveFunding { .. }),
+			} if recorded == txid
+		));
+	}
+
+	/// A round whose writes fail leaves the wallet's view again, its coin listed, so that a sync
+	/// that reports it raises the events that record its payment.
+	#[tokio::test]
+	async fn a_round_whose_writes_fail_is_evicted_again() {
+		let fail_store = FailSwitchStore::new();
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let coin = locked_coin(&wallet, 1).await;
+		let round = round_spending(&wallet, coin, 39_000).await;
+		sign_rounds(&wallet, &[&round]).await;
+
+		fail_store.fail_writes.store(true, Ordering::Release);
+		assert!(matches!(
+			wallet.apply_broadcast_rounds(vec![round.clone()]).await,
+			Err(Error::PersistenceFailed)
+		));
+
+		assert!(!is_canonical(&wallet, round.compute_txid()));
+		assert!(is_listed(&wallet, coin));
+	}
+
+	/// A transaction that spends no locked coin, as a claim paying the wallet or a send does not,
+	/// is not picked, so its package costs no store read.
+	#[tokio::test]
+	async fn a_transaction_spending_no_locked_coin_is_not_picked() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let coin_tx = wallet_paying_tx(&wallet, 1);
+		let coin = OutPoint::new(coin_tx.compute_txid(), 0);
+		insert_confirmed_tx(&wallet, coin_tx, 7);
+		let spend = round_spending(&wallet, coin, 39_000).await;
+
+		let package = broadcast_package(&wallet, &spend).await;
+		assert!(wallet.pick_broadcast_rounds(&package).is_empty());
+	}
+
+	/// An anchor bump may spend a locked coin, but has no funding facts of ours, so it is left to
+	/// wallet sync and nothing is written.
+	#[tokio::test]
+	async fn a_bump_spending_a_locked_coin_without_funding_facts_applies_nothing() {
+		let fail_store = FailSwitchStore::new();
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let coin = locked_coin(&wallet, 1).await;
+		let bump = round_spending(&wallet, coin, 39_000).await;
+
+		let package = broadcast_package(&wallet, &bump).await;
+		let picked = wallet.pick_broadcast_rounds(&package);
+		assert_eq!(picked, vec![bump.clone()]);
+		fail_store.fail_writes.store(true, Ordering::Release);
+		wallet.apply_broadcast_rounds(picked).await.unwrap();
+
+		assert!(wallet.inner.lock().unwrap().tx_graph().get_tx(bump.compute_txid()).is_none());
+		assert!(is_listed(&wallet, coin));
+	}
+
+	/// A round the wallet's graph holds, evicted and so not canonical, is not applied again when
+	/// LDK rebroadcasts it: checking only the canonical transactions would bring it back.
+	#[tokio::test]
+	async fn a_rebroadcast_of_a_round_the_graph_holds_applies_nothing() {
+		let fail_store = FailSwitchStore::new();
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let coin = locked_coin(&wallet, 1).await;
+		let round = round_spending(&wallet, coin, 39_000).await;
+		let txid = round.compute_txid();
+		sign_rounds(&wallet, &[&round]).await;
+		see_round(&wallet, &round, 100);
+		evict_tx(&wallet, txid);
+		assert!(!is_canonical(&wallet, txid));
+
+		fail_store.fail_writes.store(true, Ordering::Release);
+		wallet.apply_broadcast_rounds(vec![round]).await.unwrap();
+
+		assert!(!is_canonical(&wallet, txid));
+		assert!(is_listed(&wallet, coin));
+	}
+
+	/// A sync took in the bump before the first round's pick was applied. The first round is no
+	/// longer the latest round of its payment, so it is not applied over the bump.
+	#[tokio::test]
+	async fn a_round_a_later_round_followed_is_not_applied_over_it() {
+		let fail_store = FailSwitchStore::new();
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let coin = locked_coin(&wallet, 1).await;
+		let first = round_spending(&wallet, coin, 39_000).await;
+		let bump = round_spending(&wallet, coin, 38_000).await;
+		sign_rounds(&wallet, &[&first]).await;
+		sign_rounds(&wallet, &[&first, &bump]).await;
+		let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+		see_round(&wallet, &bump, now);
+
+		fail_store.fail_writes.store(true, Ordering::Release);
+		wallet.apply_broadcast_rounds(vec![first.clone()]).await.unwrap();
+
+		assert!(is_canonical(&wallet, bump.compute_txid()));
+		assert!(wallet.inner.lock().unwrap().tx_graph().get_tx(first.compute_txid()).is_none());
+	}
+
+	/// The bump is applied above the round it replaces even when the wallet saw that round later
+	/// than the current time, as it would within the same second: the seen-at time decides.
+	#[tokio::test]
+	async fn a_bump_is_applied_above_the_round_it_replaces() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let coin = locked_coin(&wallet, 1).await;
+		let first = round_spending(&wallet, coin, 39_000).await;
+		let bump = round_spending(&wallet, coin, 38_000).await;
+		sign_rounds(&wallet, &[&first]).await;
+		sign_rounds(&wallet, &[&first, &bump]).await;
+		let later = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 3600;
+		see_round(&wallet, &first, later);
+
+		wallet.apply_broadcast_rounds(vec![bump.clone()]).await.unwrap();
+
+		assert!(is_canonical(&wallet, bump.compute_txid()));
+		assert!(!is_canonical(&wallet, first.compute_txid()));
+		assert!(is_listed(&wallet, OutPoint::new(bump.compute_txid(), 1)));
+		assert!(!is_listed(&wallet, OutPoint::new(first.compute_txid(), 1)));
 	}
 }

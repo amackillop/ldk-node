@@ -811,6 +811,12 @@ impl Node {
 			chain_source.continuously_process_broadcast_queue(wallet, stop_tx_bcast).await
 		});
 
+		let stop_rounds = self.stop_sender.subscribe();
+		let wallet = Arc::clone(&self.wallet);
+		self.runtime.spawn_background_task(async move {
+			wallet.continuously_apply_broadcast_rounds(stop_rounds).await
+		});
+
 		let retention_secs = self.forwarded_payment_aggregation_retention_secs;
 		let stop_aggregation = self.stop_sender.subscribe();
 		let forwarding_store = Arc::clone(&self.forwarding_store);
