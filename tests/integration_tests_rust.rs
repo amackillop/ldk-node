@@ -33,9 +33,10 @@ use common::{
 	open_channel_no_wait, open_channel_push_amt, open_channel_with_all,
 	premine_and_distribute_funds, premine_blocks, prepare_rbf, random_chain_source, random_config,
 	setup_bitcoind_and_electrsd, setup_bitcoind_and_electrsd_for_splice_rbf, setup_builder,
-	setup_node, setup_node_with_store, setup_two_nodes, splice_in_with_all, wait_for_block,
-	wait_for_channel_ready_to_send, wait_for_outpoint_spend, wait_for_tx, InMemoryStore,
-	NodePaymentExt, TestChainSource, TestConfig, TestNode, TestStoreType, TestSyncStore,
+	setup_node, setup_node_on_esplora_url, setup_node_with_store, setup_two_nodes,
+	splice_in_with_all, wait_for_block, wait_for_channel_ready_to_send, wait_for_outpoint_spend,
+	wait_for_tx, InMemoryStore, NodePaymentExt, TestChainSource, TestConfig, TestNode,
+	TestStoreType, TestSyncStore,
 };
 use electrsd::corepc_node::Node as BitcoinD;
 use electrsd::electrum_client::ElectrumApi;
@@ -5153,6 +5154,175 @@ async fn an_rbf_splice_round_replaces_the_first_in_the_wallet_before_any_sync() 
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();
+}
+
+/// An Esplora endpoint that sends broadcasts to one server and reads to another.
+struct SplitEsplora {
+	url: String,
+	reads: Arc<std::sync::Mutex<String>>,
+}
+
+impl SplitEsplora {
+	fn start(server: &ElectrsD) -> Self {
+		let broadcasts = server.esplora_url.clone().unwrap();
+		let reads = Arc::new(std::sync::Mutex::new(broadcasts.clone()));
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}", listener.local_addr().unwrap());
+		let read_target = Arc::clone(&reads);
+		std::thread::spawn(move || {
+			for client in listener.incoming().flatten() {
+				let broadcasts = broadcasts.clone();
+				let reads = read_target.lock().unwrap().clone();
+				std::thread::spawn(move || forward_one_request(client, &broadcasts, &reads));
+			}
+		});
+		Self { url, reads }
+	}
+
+	fn read_from(&self, server: &ElectrsD) {
+		*self.reads.lock().unwrap() = server.esplora_url.clone().unwrap();
+	}
+}
+
+/// Forwards one request from `client`, a `POST` to `broadcasts` and anything else to `reads`,
+/// and closes the connection once the answer is back.
+fn forward_one_request(mut client: std::net::TcpStream, broadcasts: &str, reads: &str) {
+	use std::io::{Read, Write};
+	let mut request = Vec::new();
+	let mut chunk = [0u8; 8192];
+	let head_end = loop {
+		let read = client.read(&mut chunk).unwrap_or(0);
+		if read == 0 {
+			return;
+		}
+		request.extend_from_slice(&chunk[..read]);
+		if let Some(at) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+			break at + 4;
+		}
+	};
+	let head = String::from_utf8_lossy(&request[..head_end]).into_owned();
+	let body_len = head
+		.lines()
+		.filter_map(|line| line.split_once(':'))
+		.find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+		.and_then(|(_, value)| value.trim().parse::<usize>().ok())
+		.unwrap_or(0);
+	while request.len() < head_end + body_len {
+		let read = client.read(&mut chunk).unwrap_or(0);
+		if read == 0 {
+			return;
+		}
+		request.extend_from_slice(&chunk[..read]);
+	}
+	let target = if head.starts_with("POST ") { broadcasts } else { reads };
+	let mut forwarded: String = head
+		.lines()
+		.filter(|line| !line.is_empty() && !line.to_ascii_lowercase().starts_with("connection:"))
+		.map(|line| format!("{line}\r\n"))
+		.collect();
+	forwarded.push_str("Connection: close\r\n\r\n");
+	let mut server = std::net::TcpStream::connect(target).unwrap();
+	server.write_all(forwarded.as_bytes()).unwrap();
+	server.write_all(&request[head_end..]).unwrap();
+	let mut response = Vec::new();
+	let _ = server.read_to_end(&mut response);
+	let _ = client.write_all(&response);
+}
+
+/// A second bitcoind and Esplora server holding `bitcoind`'s chain and none of its mempool: a
+/// backend that has not yet seen a fresh broadcast. The two bitcoinds share no peer.
+async fn lagging_backend(bitcoind: &BitcoinD) -> (BitcoinD, ElectrsD) {
+	let (lagging, lagging_electrsd) = setup_bitcoind_and_electrsd();
+	let tip = bitcoind.client.get_blockchain_info().unwrap().blocks;
+	for height in 1..=tip {
+		let hash = bitcoind.client.get_block_hash(height as u64).unwrap().block_hash().unwrap();
+		let block: String =
+			bitcoind.client.call("getblock", &[json!(hash.to_string()), json!(0)]).unwrap();
+		let _: Option<String> = lagging.client.call("submitblock", &[json!(block)]).unwrap();
+	}
+	assert_eq!(lagging.client.get_blockchain_info().unwrap().blocks, tip);
+	wait_for_block(&lagging.client, &lagging_electrsd.client, tip as usize).await;
+	(lagging, lagging_electrsd)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_send_cannot_spend_a_broadcast_rounds_change_before_a_sync_sees_the_round() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let esplora = SplitEsplora::start(&electrsd);
+	let node_a = setup_node(&TestChainSource::Esplora(&electrsd), random_config());
+	let node_b = setup_node_on_esplora_url(&electrsd, esplora.url.clone(), random_config());
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![node_a.onchain_payment().new_address().unwrap()],
+		Amount::from_sat(1_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	open_channel(&node_a, &node_b, 500_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	let user_channel_id_b = expect_channel_ready_event!(node_b, node_a.node_id());
+	let coin_sats = 1_000_000;
+	distribute_funds_unconfirmed(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![
+			node_b.onchain_payment().new_address().unwrap(),
+			node_b.onchain_payment().new_address().unwrap(),
+		],
+		Amount::from_sat(coin_sats),
+	)
+	.await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_b.sync_wallets().unwrap();
+	assert_eq!(node_b.list_balances().spendable_onchain_balance_sats, 2 * coin_sats);
+
+	node_b.splice_in(&user_channel_id_b, node_a.node_id(), 300_000, None).unwrap();
+	let round = expect_splice_negotiated_event!(node_b, node_a.node_id()).txid;
+	wait_for_onchain_total(&node_b, |total| total < 2 * coin_sats).await;
+	wait_for_tx(&electrsd.client, round).await;
+
+	let address = node_a.onchain_payment().new_address().unwrap();
+	assert_eq!(
+		node_b.onchain_payment().send_to_address(&address, 1_200_000, None),
+		Err(NodeError::InsufficientFunds)
+	);
+	let send = node_b.onchain_payment().send_to_address(&address, 50_000, None).unwrap();
+	wait_for_tx(&electrsd.client, send).await;
+	let inputs: serde_json::Value =
+		bitcoind.client.call("getrawtransaction", &[json!(send.to_string()), json!(true)]).unwrap();
+	let spent = inputs["vin"].as_array().unwrap();
+	assert_eq!(spent.len(), 1);
+	assert_ne!(spent[0]["txid"].as_str().unwrap(), round.to_string());
+
+	assert!(node_b.list_balances().total_onchain_balance_sats < 1_700_000);
+
+	let (_lagging, lagging_electrsd) = lagging_backend(&bitcoind).await;
+	esplora.read_from(&lagging_electrsd);
+	node_b.sync_wallets().unwrap();
+	let balances = node_b.list_balances();
+	assert!(
+		balances.total_onchain_balance_sats > 1_900_000,
+		"the round's coin is back and its change gone: {balances:?}"
+	);
+	assert!(
+		balances.spendable_onchain_balance_sats < 960_000,
+		"only the send's change is spendable: {balances:?}"
+	);
+	assert_eq!(
+		node_b.onchain_payment().send_to_address(&address, 960_000, None),
+		Err(NodeError::InsufficientFunds)
+	);
+
+	// bdk keeps a transaction evicted if seen again within its eviction's second
+	// (`bdk_chain` 0.23.4, `src/tx_graph.rs:1225`).
+	esplora.read_from(&electrsd);
+	tokio::time::sleep(Duration::from_secs(1)).await;
+	node_b.sync_wallets().unwrap();
+	node_b.onchain_payment().send_to_address(&address, 1_200_000, None).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

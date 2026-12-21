@@ -603,9 +603,9 @@ impl ChainSource {
 		}
 	}
 
-	/// Hands the package to the configured chain source, parents before their child so a CPFP
-	/// package a chain source submits one transaction at a time is still accepted.
-	async fn broadcast(&self, package: BroadcastPackage) {
+	/// Hands the package to the configured chain source, parents before their child for one that
+	/// submits a CPFP package a transaction at a time, and returns the txids it accepted.
+	async fn broadcast(&self, package: BroadcastPackage) -> Vec<Txid> {
 		let package = package.into_sorted_transactions();
 		match &self.kind {
 			#[cfg(feature = "chain-esplora")]
@@ -637,8 +637,8 @@ impl ChainSource {
 				package = self.tx_broadcaster.next_package() => package,
 			};
 			let rounds = wallet.pick_broadcast_rounds(&package);
-			self.broadcast(package).await;
-			wallet.queue_broadcast_rounds(rounds);
+			let accepted = self.broadcast(package).await;
+			wallet.queue_broadcast_rounds(rounds, &accepted);
 		}
 	}
 }
