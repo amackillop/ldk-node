@@ -38,7 +38,7 @@ use crate::payment::store::{
 };
 use crate::peer_store::{PeerInfo, PeerStore};
 use crate::runtime::Runtime;
-use crate::types::{ChannelManager, PaymentStore};
+use crate::types::{ChannelManager, PaymentStore, TombstoneStore};
 
 #[cfg(not(feature = "uniffi"))]
 type Bolt11Invoice = LdkBolt11Invoice;
@@ -63,6 +63,7 @@ pub struct Bolt11Payment {
 	connection_manager: Arc<ConnectionManager<Arc<Logger>>>,
 	liquidity_source: Arc<LiquiditySource<Arc<Logger>>>,
 	payment_store: Arc<PaymentStore>,
+	tombstones: Arc<TombstoneStore>,
 	inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
 	peer_store: Arc<PeerStore<Arc<Logger>>>,
 	config: Arc<Config>,
@@ -83,7 +84,7 @@ impl Bolt11Payment {
 		runtime: Arc<Runtime>, channel_manager: Arc<ChannelManager>,
 		connection_manager: Arc<ConnectionManager<Arc<Logger>>>,
 		liquidity_source: Arc<LiquiditySource<Arc<Logger>>>, payment_store: Arc<PaymentStore>,
-		inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
+		tombstones: Arc<TombstoneStore>, inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
 		peer_store: Arc<PeerStore<Arc<Logger>>>, config: Arc<Config>,
 		is_running: Arc<RwLock<bool>>, fail_stop: Arc<FailStopCell>, logger: Arc<Logger>,
 	) -> Self {
@@ -93,6 +94,7 @@ impl Bolt11Payment {
 			connection_manager,
 			liquidity_source,
 			payment_store,
+			tombstones,
 			inbound_payment_hash_index,
 			peer_store,
 			config,
@@ -177,7 +179,8 @@ impl Bolt11Payment {
 		let payment_hash = invoice.payment_hash();
 		let payment_id = PaymentId(invoice.payment_hash().0);
 		let existing = self.runtime.block_on(self.payment_store.get_stored(&payment_id))?;
-		let attempt = next_attempt(existing.as_ref()).map_err(|refusal| {
+		let removed = self.runtime.block_on(self.tombstones.get(&payment_id))?;
+		let attempt = next_attempt(existing.as_ref(), removed.as_ref()).map_err(|refusal| {
 			log_error!(
 				self.logger,
 				"Payment error: an invoice must not be paid twice: {:?}",

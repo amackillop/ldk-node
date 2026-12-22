@@ -24,11 +24,13 @@ use lightning_types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
 use lightning_types::string::UntrustedString;
 
 use crate::data_store::{
-	DataStore, DataStorePage, DataStoreUpdateResult, KeepLeastRecentlyUsed, StorableObject,
-	StorableObjectId, StorableObjectUpdate, UpdatableObject,
+	DataStore, DataStorePage, DataStoreUpdateResult, KeepLeastRecentlyUsed, Removal,
+	StorableObject, StorableObjectId, StorableObjectUpdate, UpdatableObject,
 };
 use crate::fail_stop::{FailStopCell, FailStopOperation};
 use crate::logger::{LdkLogger, Logger};
+use crate::payment::attempt::{plan_removal, RemovalPlan};
+use crate::payment::tombstone::TombstoneStore;
 use crate::types::DynStore;
 use crate::{hex_utils, Error};
 
@@ -426,6 +428,27 @@ where
 
 	pub(crate) async fn remove(&self, id: &PaymentId) -> Result<(), Error> {
 		self.0.remove(id).await
+	}
+
+	/// Removes the record under `id`. A finished outbound Lightning send leaves its tombstone,
+	/// written first, and the record is deleted only once that write is acknowledged (J8, J11);
+	/// one still in flight is refused with [`Error::PaymentInFlight`].
+	pub(crate) async fn remove_leaving_tombstone(
+		&self, id: &PaymentId, tombstones: &TombstoneStore<L>, fail_stop: &FailStopCell,
+	) -> Result<(), Error> {
+		self.0
+			.remove_with(id, fail_stop, *id, |stored| async move {
+				match plan_removal(&stored) {
+					RemovalPlan::InFlight => Err(Error::PaymentInFlight),
+					RemovalPlan::Plain => Ok(Removal::Plain),
+					RemovalPlan::Tombstone { attempt } => {
+						tombstones.record(*id, attempt, fail_stop).await?;
+						Ok(Removal::Guarded)
+					},
+				}
+			})
+			.await
+			.map(|_| ())
 	}
 
 	#[cfg(test)]

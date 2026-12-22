@@ -75,7 +75,7 @@ use crate::runtime::Runtime;
 use crate::splice_watch::SpliceWatch;
 use crate::types::{
 	ChainMonitor, CustomTlvRecord, DynStore, KeysManager, OnionMessenger, PaymentStore, Sweeper,
-	UserSpliceId, Wallet,
+	TombstoneStore, UserSpliceId, Wallet,
 };
 use crate::wallet::provenance::{ChannelOutputRole, ChannelTxFacts, FactsRecordOutcome};
 use crate::wallet::{
@@ -1111,6 +1111,7 @@ where
 	network_graph: Arc<Graph>,
 	liquidity_source: Arc<LiquiditySource<Arc<Logger>>>,
 	payment_store: Arc<PaymentStore>,
+	tombstones: Arc<TombstoneStore>,
 	inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
 	forwarding_store: Arc<ForwardingStore>,
 	peer_store: Arc<PeerStore<L>>,
@@ -1202,7 +1203,7 @@ where
 		connection_manager: Arc<ConnectionManager<L>>, output_sweeper: Arc<Sweeper>,
 		splice_watch: Arc<SpliceWatch>, network_graph: Arc<Graph>,
 		liquidity_source: Arc<LiquiditySource<Arc<Logger>>>, payment_store: Arc<PaymentStore>,
-		inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
+		tombstones: Arc<TombstoneStore>, inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
 		forwarding_store: Arc<ForwardingStore>, peer_store: Arc<PeerStore<L>>,
 		keys_manager: Arc<KeysManager>, static_invoice_store: Option<StaticInvoiceStore>,
 		onion_messenger: Arc<OnionMessenger>, om_mailbox: Option<Arc<OnionMessageMailbox>>,
@@ -1222,6 +1223,7 @@ where
 			network_graph,
 			liquidity_source,
 			payment_store,
+			tombstones,
 			inbound_payment_hash_index,
 			forwarding_store,
 			peer_store,
@@ -1413,7 +1415,27 @@ where
 			Some(key) => self.payment_store.get_stored(&key).await?,
 			None => None,
 		};
-		Ok(locate(by_id.as_ref(), by_hash.as_ref()))
+		match locate(by_id.as_ref(), by_hash.as_ref()) {
+			Located::Absent => self.locate_removed(event_id, hash).await,
+			found => Ok(found),
+		}
+	}
+
+	/// Whether the event's send was removed (I3): a tombstone under the event's ID, or under
+	/// `PaymentId(hash)` for one whose attempts handed the event's ID off.
+	async fn locate_removed(
+		&self, event_id: PaymentId, hash: Option<PaymentHash>,
+	) -> Result<Located, Error> {
+		if self.tombstones.get(&event_id).await?.is_some() {
+			return Ok(Located::Removed);
+		}
+		let Some(hash) = hash.filter(|hash| PaymentId(hash.0) != event_id) else {
+			return Ok(Located::Absent);
+		};
+		match self.tombstones.get(&PaymentId(hash.0)).await? {
+			Some(tombstone) if tombstone.names(event_id, &hash) => Ok(Located::Removed),
+			_ => Ok(Located::Absent),
+		}
 	}
 
 	async fn resolve_inbound_payment_id_stored(
@@ -2484,6 +2506,14 @@ where
 						);
 						return Ok(());
 					},
+					Ok(Located::Removed) => {
+						log_info!(
+							self.logger,
+							"Ignoring payment success with ID {}: its payment was removed.",
+							payment_id
+						);
+						return Ok(());
+					},
 					Err(e) => {
 						log_error!(self.logger, "Failed to access payment store: {}", e);
 						return Err(ReplayEvent());
@@ -2577,6 +2607,14 @@ where
 						log_info!(
 							self.logger,
 							"Ignoring payment failure with ID {}: it names no outbound Lightning payment.",
+							payment_id
+						);
+						return Ok(());
+					},
+					Ok(Located::Removed) => {
+						log_info!(
+							self.logger,
+							"Ignoring payment failure with ID {}: its payment was removed.",
 							payment_id
 						);
 						return Ok(());
@@ -4264,6 +4302,7 @@ mod tests {
 			Arc::clone(&node.network_graph),
 			Arc::clone(&node.liquidity_source),
 			Arc::clone(&node.payment_store),
+			Arc::clone(&node.tombstones),
 			Arc::clone(&node.inbound_payment_hash_index),
 			Arc::clone(&node.forwarding_store),
 			Arc::clone(&node.peer_store),
@@ -5415,6 +5454,15 @@ mod tests {
 		payment_write_barrier:
 			Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
 		payment_write_error: Arc<Mutex<lightning::io::ErrorKind>>,
+		fail_tombstone_writes: Arc<std::sync::atomic::AtomicBool>,
+		fail_tombstone_writes_after_commit: Arc<std::sync::atomic::AtomicBool>,
+		fail_tombstone_reads: Arc<std::sync::atomic::AtomicBool>,
+		fail_payment_removes: Arc<std::sync::atomic::AtomicBool>,
+		fail_payment_removes_after_commit: Arc<std::sync::atomic::AtomicBool>,
+		tombstone_write_barrier:
+			Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
+		payment_remove_barrier:
+			Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
 	}
 
 	impl SharedBarrierTestStore {
@@ -5433,6 +5481,17 @@ mod tests {
 				index_write_barrier: Arc::new(Mutex::new(None)),
 				payment_write_barrier: Arc::new(Mutex::new(None)),
 				payment_write_error: Arc::new(Mutex::new(lightning::io::ErrorKind::Other)),
+				fail_tombstone_writes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+				fail_tombstone_writes_after_commit: Arc::new(std::sync::atomic::AtomicBool::new(
+					false,
+				)),
+				fail_tombstone_reads: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+				fail_payment_removes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+				fail_payment_removes_after_commit: Arc::new(std::sync::atomic::AtomicBool::new(
+					false,
+				)),
+				tombstone_write_barrier: Arc::new(Mutex::new(None)),
+				payment_remove_barrier: Arc::new(Mutex::new(None)),
 			}
 		}
 
@@ -5443,6 +5502,11 @@ mod tests {
 			self.fail_event_writes_after_commit.store(false, Ordering::SeqCst);
 			self.fail_payment_writes.store(false, Ordering::SeqCst);
 			self.fail_payment_writes_after_commit.store(false, Ordering::SeqCst);
+			self.fail_tombstone_writes.store(false, Ordering::SeqCst);
+			self.fail_tombstone_writes_after_commit.store(false, Ordering::SeqCst);
+			self.fail_tombstone_reads.store(false, Ordering::SeqCst);
+			self.fail_payment_removes.store(false, Ordering::SeqCst);
+			self.fail_payment_removes_after_commit.store(false, Ordering::SeqCst);
 		}
 	}
 
@@ -5450,7 +5514,19 @@ mod tests {
 		fn read(
 			&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
 		) -> impl Future<Output = Result<Vec<u8>, lightning::io::Error>> + Send + 'static {
-			self.inner.read(primary_namespace, secondary_namespace, key)
+			let fail = primary_namespace
+				== crate::payment::tombstone::OUTBOUND_TOMBSTONES_PRIMARY_NAMESPACE
+				&& self.fail_tombstone_reads.load(Ordering::SeqCst);
+			let read = self.inner.read(primary_namespace, secondary_namespace, key);
+			async move {
+				if fail {
+					return Err(lightning::io::Error::new(
+						lightning::io::ErrorKind::Other,
+						"injected read failure",
+					));
+				}
+				read.await
+			}
 		}
 
 		fn write(
@@ -5463,15 +5539,22 @@ mod tests {
 				&& key == EVENT_QUEUE_PERSISTENCE_KEY;
 			let is_payments =
 				primary_namespace == crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE;
+			let is_tombstones = primary_namespace
+				== crate::payment::tombstone::OUTBOUND_TOMBSTONES_PRIMARY_NAMESPACE;
 
 			let fail_before = (is_index && self.fail_index_writes.load(Ordering::SeqCst))
 				|| (is_events && self.fail_event_writes.load(Ordering::SeqCst))
-				|| (is_payments && self.fail_payment_writes.load(Ordering::SeqCst));
+				|| (is_payments && self.fail_payment_writes.load(Ordering::SeqCst))
+				|| (is_tombstones && self.fail_tombstone_writes.load(Ordering::SeqCst));
 			let fail_after = (is_index
 				&& self.fail_index_writes_after_commit.load(Ordering::SeqCst))
 				|| (is_events && self.fail_event_writes_after_commit.load(Ordering::SeqCst))
-				|| (is_payments && self.fail_payment_writes_after_commit.load(Ordering::SeqCst));
-			let barrier = if is_events {
+				|| (is_payments && self.fail_payment_writes_after_commit.load(Ordering::SeqCst))
+				|| (is_tombstones
+					&& self.fail_tombstone_writes_after_commit.load(Ordering::SeqCst));
+			let barrier = if is_tombstones {
+				self.tombstone_write_barrier.lock().expect("lock").take()
+			} else if is_events {
 				self.event_write_barrier.lock().expect("lock").take()
 			} else if is_index {
 				self.index_write_barrier.lock().expect("lock").take()
@@ -5511,7 +5594,40 @@ mod tests {
 		fn remove(
 			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
 		) -> impl Future<Output = Result<(), lightning::io::Error>> + Send + 'static {
-			self.inner.remove(primary_namespace, secondary_namespace, key, lazy)
+			let is_payments =
+				primary_namespace == crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE;
+			let fail_before = is_payments && self.fail_payment_removes.load(Ordering::SeqCst);
+			let fail_after =
+				is_payments && self.fail_payment_removes_after_commit.load(Ordering::SeqCst);
+			let barrier = if is_payments {
+				self.payment_remove_barrier.lock().expect("lock").take()
+			} else {
+				None
+			};
+			let inner = Arc::clone(&self.inner);
+			let primary = primary_namespace.to_string();
+			let secondary = secondary_namespace.to_string();
+			let key = key.to_string();
+			async move {
+				if let Some((entered, release)) = barrier {
+					entered.notify_one();
+					release.notified().await;
+				}
+				if fail_before {
+					return Err(lightning::io::Error::new(
+						lightning::io::ErrorKind::Other,
+						"injected remove failure",
+					));
+				}
+				inner.remove(&primary, &secondary, &key, lazy).await?;
+				if fail_after {
+					return Err(lightning::io::Error::new(
+						lightning::io::ErrorKind::Other,
+						"injected ambiguous post-commit remove failure",
+					));
+				}
+				Ok(())
+			}
 		}
 
 		fn list(
@@ -5582,6 +5698,7 @@ mod tests {
 			Arc::clone(&node.network_graph),
 			Arc::clone(&node.liquidity_source),
 			Arc::clone(&node.payment_store),
+			Arc::clone(&node.tombstones),
 			Arc::clone(&node.inbound_payment_hash_index),
 			Arc::clone(&node.forwarding_store),
 			Arc::clone(&node.peer_store),
@@ -7393,6 +7510,309 @@ mod tests {
 	}
 
 	#[cfg(not(feature = "uniffi"))]
+	mod tombstones {
+		use bitcoin::hashes::sha256::Hash as Sha256;
+		use bitcoin::hashes::Hash;
+
+		use super::*;
+		use crate::fail_stop::FailStopCause;
+		use crate::payment::attempt::attempt_id;
+		use crate::payment::tombstone::{
+			OutboundTombstone, OUTBOUND_TOMBSTONES_PRIMARY_NAMESPACE,
+			OUTBOUND_TOMBSTONES_SECONDARY_NAMESPACE,
+		};
+
+		const PREIMAGE: PaymentPreimage = PaymentPreimage([0x51; 32]);
+
+		fn hash() -> PaymentHash {
+			PaymentHash(Sha256::hash(&PREIMAGE.0).to_byte_array())
+		}
+
+		fn record_id() -> PaymentId {
+			PaymentId(hash().0)
+		}
+
+		fn seed(
+			node: &crate::Node, direction: PaymentDirection, status: PaymentStatus,
+			attempt: Option<u32>,
+		) {
+			let kind = PaymentKind::Bolt11 {
+				hash: hash(),
+				preimage: None,
+				secret: None,
+				counterparty_skimmed_fee_msat: None,
+			};
+			let details =
+				PaymentDetails::new(record_id(), kind, Some(5_000), None, direction, status);
+			let stored =
+				StoredPaymentDetails { attempt, ..StoredPaymentDetails::new_unemitted(details) };
+			node.runtime.block_on(node.payment_store.insert_stored(stored)).unwrap();
+		}
+
+		/// What the KV store holds, past every cache.
+		fn persisted(store: &SharedBarrierTestStore) -> (bool, Option<OutboundTombstone>) {
+			let key = hex_utils::to_string(&record_id().0);
+			let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+			let record = runtime
+				.block_on(store.inner.read(
+					crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+					crate::io::PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+					&key,
+				))
+				.is_ok();
+			let tombstone = runtime
+				.block_on(store.inner.read(
+					OUTBOUND_TOMBSTONES_PRIMARY_NAMESPACE,
+					OUTBOUND_TOMBSTONES_SECONDARY_NAMESPACE,
+					&key,
+				))
+				.ok()
+				.map(|bytes| OutboundTombstone::read(&mut &bytes[..]).unwrap());
+			(record, tombstone)
+		}
+
+		fn tombstone_at(attempt: u32) -> Option<OutboundTombstone> {
+			Some(OutboundTombstone { id: record_id(), attempt })
+		}
+
+		fn sent(payment_id: PaymentId) -> LdkEvent {
+			LdkEvent::PaymentSent {
+				payment_id: Some(payment_id),
+				payment_preimage: PREIMAGE,
+				payment_hash: hash(),
+				amount_msat: None,
+				fee_paid_msat: Some(7),
+				bolt12_invoice: None,
+			}
+		}
+
+		fn failed(payment_id: PaymentId) -> LdkEvent {
+			LdkEvent::PaymentFailed {
+				payment_id,
+				payment_hash: Some(hash()),
+				reason: Some(PaymentFailureReason::RecipientRejected),
+			}
+		}
+
+		fn no_events(node: &crate::Node) -> bool {
+			node.event_queue.next_event().is_none()
+		}
+
+		#[test]
+		fn a_removal_leaves_a_tombstone_at_the_last_attempt_then_deletes() {
+			let store = SharedBarrierTestStore::new();
+			let (node, _) = node_and_event_handler_with_store(store.clone());
+			seed(&node, PaymentDirection::Outbound, PaymentStatus::Succeeded, Some(2));
+			node.remove_payment(&record_id()).unwrap();
+			assert_eq!(persisted(&store), (false, tombstone_at(2)));
+			assert_eq!(node.payment(&record_id()).unwrap(), None);
+			// A repeated removal finds no record and changes nothing.
+			node.remove_payment(&record_id()).unwrap();
+			assert_eq!(persisted(&store), (false, tombstone_at(2)));
+
+			// A record from older code leaves attempt 0, and never lowers a larger one (H1).
+			seed(&node, PaymentDirection::Outbound, PaymentStatus::Failed, None);
+			node.remove_payment(&record_id()).unwrap();
+			assert_eq!(persisted(&store), (false, tombstone_at(2)));
+			let store = SharedBarrierTestStore::new();
+			let (node, _) = node_and_event_handler_with_store(store.clone());
+			seed(&node, PaymentDirection::Outbound, PaymentStatus::Failed, None);
+			node.remove_payment(&record_id()).unwrap();
+			assert_eq!(persisted(&store), (false, tombstone_at(0)));
+		}
+
+		#[test]
+		fn a_removal_refuses_only_an_outbound_send_in_flight() {
+			let store = SharedBarrierTestStore::new();
+			let (node, _) = node_and_event_handler_with_store(store.clone());
+			seed(&node, PaymentDirection::Outbound, PaymentStatus::Pending, Some(0));
+			assert_eq!(node.remove_payment(&record_id()), Err(Error::PaymentInFlight));
+			assert_eq!(persisted(&store), (true, None));
+			assert!(node.fail_stop().is_none());
+
+			seed(&node, PaymentDirection::Inbound, PaymentStatus::Pending, None);
+			node.remove_payment(&record_id()).unwrap();
+			assert_eq!(persisted(&store), (false, None));
+		}
+
+		#[test]
+		fn a_removal_deletes_only_after_its_tombstone_is_acknowledged() {
+			for after_commit in [false, true] {
+				let store = SharedBarrierTestStore::new();
+				let (node, _) = node_and_event_handler_with_store(store.clone());
+				seed(&node, PaymentDirection::Outbound, PaymentStatus::Succeeded, Some(1));
+				let flag = if after_commit {
+					&store.fail_tombstone_writes_after_commit
+				} else {
+					&store.fail_tombstone_writes
+				};
+				flag.store(true, Ordering::SeqCst);
+				assert_eq!(node.remove_payment(&record_id()), Err(Error::PersistenceFailed));
+				let stop = node.fail_stop().unwrap();
+				assert_eq!(stop.operation, FailStopOperation::TombstoneWrite);
+				let tombstone = if after_commit { tombstone_at(1) } else { None };
+				assert_eq!(persisted(&store), (true, tombstone.clone()));
+
+				store.reset_faults();
+				assert_eq!(node.remove_payment(&record_id()), Err(Error::FailStopped));
+				assert_eq!(persisted(&store), (true, tombstone));
+				drop(node);
+
+				let (rebuilt, _) = node_and_event_handler_with_store(store.clone());
+				rebuilt.remove_payment(&record_id()).unwrap();
+				assert_eq!(persisted(&store), (false, tombstone_at(1)));
+			}
+		}
+
+		#[test]
+		fn a_failed_record_delete_after_its_tombstone_fail_stops_the_node() {
+			for after_commit in [false, true] {
+				let store = SharedBarrierTestStore::new();
+				let (node, _) = node_and_event_handler_with_store(store.clone());
+				seed(&node, PaymentDirection::Outbound, PaymentStatus::Failed, Some(1));
+				let flag = if after_commit {
+					&store.fail_payment_removes_after_commit
+				} else {
+					&store.fail_payment_removes
+				};
+				flag.store(true, Ordering::SeqCst);
+				assert_eq!(node.remove_payment(&record_id()), Err(Error::PersistenceFailed));
+				let stop = node.fail_stop().unwrap();
+				assert_eq!(stop.operation, FailStopOperation::RecordDelete);
+				assert_eq!(persisted(&store), (!after_commit, tombstone_at(1)));
+			}
+		}
+
+		#[test]
+		fn a_dropped_removal_fail_stops_the_node_as_cancelled() {
+			for delete in [false, true] {
+				let store = SharedBarrierTestStore::new();
+				let (node, _) = node_and_event_handler_with_store(store.clone());
+				seed(&node, PaymentDirection::Outbound, PaymentStatus::Failed, Some(0));
+				let entered = Arc::new(tokio::sync::Notify::new());
+				let release = Arc::new(tokio::sync::Notify::new());
+				let barrier = if delete {
+					&store.payment_remove_barrier
+				} else {
+					&store.tombstone_write_barrier
+				};
+				*barrier.lock().unwrap() = Some((Arc::clone(&entered), Arc::clone(&release)));
+
+				let id = record_id();
+				node.runtime.block_on(async {
+					let removal = node.wallet.remove_payment_leaving_tombstone(
+						&id,
+						&node.tombstones,
+						&node.fail_stop,
+					);
+					tokio::select! {
+						_ = removal => panic!("the store call was held"),
+						_ = entered.notified() => {},
+					}
+				});
+				let stop = node.fail_stop().unwrap();
+				let operation = if delete {
+					FailStopOperation::RecordDelete
+				} else {
+					FailStopOperation::TombstoneWrite
+				};
+				assert_eq!(stop.operation, operation);
+				assert_eq!(stop.cause, FailStopCause::Cancelled);
+				assert_eq!(node.remove_payment(&record_id()), Err(Error::FailStopped));
+			}
+		}
+
+		#[test]
+		fn an_event_of_a_removed_send_changes_and_emits_nothing() {
+			for attempt in [0, 1] {
+				let store = SharedBarrierTestStore::new();
+				let (node, handler) = node_and_event_handler_with_store(store.clone());
+				seed(&node, PaymentDirection::Outbound, PaymentStatus::Succeeded, Some(attempt));
+				node.remove_payment(&record_id()).unwrap();
+
+				let handoff = attempt_id(&hash(), attempt);
+				node.runtime.block_on(handler.handle_event(sent(handoff))).unwrap();
+				node.runtime.block_on(handler.handle_event(failed(handoff))).unwrap();
+				assert_eq!(node.payment(&record_id()).unwrap(), None);
+				assert_eq!(node.payment(&handoff).unwrap(), None);
+				assert!(no_events(&node));
+			}
+		}
+
+		#[test]
+		fn a_queued_failure_of_a_removed_attempt_never_binds_the_next_one() {
+			let store = SharedBarrierTestStore::new();
+			let (node, handler) = node_and_event_handler_with_store(store.clone());
+			seed(&node, PaymentDirection::Outbound, PaymentStatus::Failed, Some(0));
+			node.remove_payment(&record_id()).unwrap();
+			// The next send's record, at the attempt above the tombstone.
+			seed(&node, PaymentDirection::Outbound, PaymentStatus::Pending, Some(1));
+
+			node.runtime.block_on(handler.handle_event(failed(attempt_id(&hash(), 0)))).unwrap();
+			let stored = node.runtime.block_on(node.payment_store.get_stored(&record_id()));
+			let stored = stored.unwrap().unwrap();
+			assert_eq!((stored.attempt, stored.details.status), (Some(1), PaymentStatus::Pending));
+			assert!(no_events(&node));
+		}
+
+		#[test]
+		fn a_failed_tombstone_read_replays_the_event() {
+			let store = SharedBarrierTestStore::new();
+			let (node, _) = node_and_event_handler_with_store(store.clone());
+			seed(&node, PaymentDirection::Outbound, PaymentStatus::Succeeded, Some(1));
+			node.remove_payment(&record_id()).unwrap();
+			drop(node);
+
+			// A new build reads the tombstone from the KV store.
+			let (node, handler) = node_and_event_handler_with_store(store.clone());
+			store.fail_tombstone_reads.store(true, Ordering::SeqCst);
+			let event = sent(attempt_id(&hash(), 1));
+			assert!(node.runtime.block_on(handler.handle_event(event.clone())).is_err());
+			assert!(no_events(&node));
+
+			store.reset_faults();
+			node.runtime.block_on(handler.handle_event(event)).unwrap();
+			assert!(no_events(&node));
+			assert_eq!(node.payment(&record_id()).unwrap(), None);
+		}
+
+		#[test]
+		fn a_success_with_no_record_and_no_tombstone_emits_as_before() {
+			let store = SharedBarrierTestStore::new();
+			let (node, handler) = node_and_event_handler_with_store(store.clone());
+			node.runtime.block_on(handler.handle_event(sent(record_id()))).unwrap();
+			match node.event_queue.next_event() {
+				Some(Event::PaymentSuccessful { payment_id, .. }) => {
+					assert_eq!(payment_id, record_id())
+				},
+				other => panic!("expected PaymentSuccessful, got {:?}", other),
+			}
+			assert_eq!(node.payment(&record_id()).unwrap(), None);
+		}
+
+		#[test]
+		fn an_inbound_payment_for_a_removed_sends_hash_is_not_circular() {
+			let store = SharedBarrierTestStore::new();
+			let (node, handler) = node_and_event_handler_with_store(store.clone());
+			seed(&node, PaymentDirection::Outbound, PaymentStatus::Succeeded, Some(0));
+			node.remove_payment(&record_id()).unwrap();
+
+			let event = bolt11_claimable_event(
+				record_id(),
+				hash(),
+				Some(PREIMAGE),
+				PaymentSecret([0x52; 32]),
+				90_000,
+				None,
+				0,
+			);
+			let _ = node.channel_manager.get_and_clear_needs_persistence();
+			node.runtime.block_on(handler.handle_event(event)).unwrap();
+			assert!(node.channel_manager.get_and_clear_needs_persistence());
+		}
+	}
+
+	#[cfg(not(feature = "uniffi"))]
 	mod fail_stop_events {
 		use std::sync::atomic::AtomicBool;
 
@@ -7773,7 +8193,7 @@ mod tests {
 			assert_eq!((stored.details.status, stored.attempt), (PaymentStatus::Pending, Some(1)));
 			assert!(take_events(&node).is_empty());
 			assert_eq!(
-				next_attempt(Some(&stored)),
+				next_attempt(Some(&stored), None),
 				Err(SendRefusal::InFlightOrSucceeded {
 					attempt: 1,
 					status: PaymentStatus::Pending

@@ -57,6 +57,15 @@ pub(crate) trait StorableObjectUpdate<SO: StorableObject> {
 	fn id(&self) -> SO::Id;
 }
 
+/// How [`DataStore::remove_with`] deletes the object once its closure allows it.
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+pub(crate) enum Removal {
+	/// As a payment-path delete (J11): guarded, and refused once the node is fail-stopped.
+	Guarded,
+	/// As any other delete.
+	Plain,
+}
+
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub(crate) enum DataStoreUpdateResult {
 	Updated,
@@ -476,6 +485,62 @@ where
 		self.persist(&new_object).await?;
 		self.cache.lock().expect("lock").insert(new_object.id(), new_object.clone());
 		Ok(Some(new_object))
+	}
+
+	/// Removes the object under `id` if `f`, awaited on it under the mutation lock, allows it, so
+	/// no writer can land between the decision and the delete. Returns whether it removed one.
+	pub(crate) async fn remove_with<F, Fut>(
+		&self, id: &SO::Id, fail_stop: &FailStopCell, payment_id: PaymentId, f: F,
+	) -> Result<bool, Error>
+	where
+		F: FnOnce(SO) -> Fut,
+		Fut: Future<Output = Result<Removal, Error>>,
+	{
+		let _guard = self.mutation_lock.write().await;
+		let Some(current) = self.lookup(id).await? else {
+			return Ok(false);
+		};
+		let removal = f(current).await?;
+
+		let store_key = id.encode_to_hex_str();
+		let removed = match removal {
+			Removal::Guarded => {
+				fail_stop.admit()?;
+				let armed = fail_stop.arm(FailStopOperation::RecordDelete, payment_id);
+				let removed = KVStore::remove(
+					&*self.kv_store,
+					&self.primary_namespace,
+					&self.secondary_namespace,
+					&store_key,
+					false,
+				)
+				.await;
+				armed.observe(removed)
+			},
+			Removal::Plain => {
+				KVStore::remove(
+					&*self.kv_store,
+					&self.primary_namespace,
+					&self.secondary_namespace,
+					&store_key,
+					false,
+				)
+				.await
+			},
+		};
+		removed.map_err(|e| {
+			log_error!(
+				self.logger,
+				"Removing object data for key {}/{}/{} failed due to: {}",
+				&self.primary_namespace,
+				&self.secondary_namespace,
+				store_key,
+				e
+			);
+			Error::PersistenceFailed
+		})?;
+		self.cache.lock().expect("lock").remove(id);
+		Ok(true)
 	}
 
 	/// Like [`Self::mutate`], for a payment-path write (J11): refused with

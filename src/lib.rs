@@ -208,7 +208,8 @@ use splice_watch::SpliceWatch;
 pub use tokio;
 use types::{
 	Broadcaster, BumpTransactionEventHandler, ChainMonitor, ChannelManager, DynStore, Graph,
-	KeysManager, OnionMessenger, PaymentStore, PeerManager, Router, Scorer, Sweeper, Wallet,
+	KeysManager, OnionMessenger, PaymentStore, PeerManager, Router, Scorer, Sweeper,
+	TombstoneStore, Wallet,
 };
 pub use types::{
 	ChannelCounterparty, ChannelDetails, CustomTlvRecord, ExpectedSpliceInContribution,
@@ -294,6 +295,7 @@ pub struct Node {
 	scorer: Arc<Mutex<Scorer>>,
 	peer_store: Arc<PeerStore<Arc<Logger>>>,
 	payment_store: Arc<PaymentStore>,
+	tombstones: Arc<TombstoneStore>,
 	inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
 	forwarding_store: Arc<ForwardingStore>,
 	forwarded_payment_aggregation_retention_secs: u64,
@@ -864,6 +866,7 @@ impl Node {
 			Arc::clone(&self.network_graph),
 			Arc::clone(&self.liquidity_source),
 			Arc::clone(&self.payment_store),
+			Arc::clone(&self.tombstones),
 			Arc::clone(&self.inbound_payment_hash_index),
 			Arc::clone(&self.forwarding_store),
 			Arc::clone(&self.peer_store),
@@ -1246,6 +1249,7 @@ impl Node {
 			Arc::clone(&self.connection_manager),
 			Arc::clone(&self.liquidity_source),
 			Arc::clone(&self.payment_store),
+			Arc::clone(&self.tombstones),
 			Arc::clone(&self.inbound_payment_hash_index),
 			Arc::clone(&self.peer_store),
 			Arc::clone(&self.config),
@@ -1266,6 +1270,7 @@ impl Node {
 			Arc::clone(&self.connection_manager),
 			Arc::clone(&self.liquidity_source),
 			Arc::clone(&self.payment_store),
+			Arc::clone(&self.tombstones),
 			Arc::clone(&self.inbound_payment_hash_index),
 			Arc::clone(&self.peer_store),
 			Arc::clone(&self.config),
@@ -1323,6 +1328,7 @@ impl Node {
 			Arc::clone(&self.channel_manager),
 			Arc::clone(&self.keys_manager),
 			Arc::clone(&self.payment_store),
+			Arc::clone(&self.tombstones),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
 			Arc::clone(&self.fail_stop),
@@ -1338,6 +1344,7 @@ impl Node {
 			Arc::clone(&self.channel_manager),
 			Arc::clone(&self.keys_manager),
 			Arc::clone(&self.payment_store),
+			Arc::clone(&self.tombstones),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
 			Arc::clone(&self.fail_stop),
@@ -3202,6 +3209,10 @@ impl Node {
 	}
 
 	/// Remove the payment with the given id from the store.
+	///
+	/// An outbound Lightning payment still in flight is refused with
+	/// [`Error::PaymentInFlight`]. Removing a send forgets it: a later send to the same invoice is
+	/// a new payment, and may pay again.
 	pub fn remove_payment(&self, payment_id: &PaymentId) -> Result<(), Error> {
 		self.fail_stop.admit()?;
 		self.runtime.block_on(async {
@@ -3216,7 +3227,9 @@ impl Node {
 			};
 			// Delete the payment record before the hash index: a failure in between leaves a
 			// dangling index entry that reconciles on lookup rather than hiding a paid record.
-			self.wallet.remove_payment(payment_id).await?;
+			self.wallet
+				.remove_payment_leaving_tombstone(payment_id, &self.tombstones, &self.fail_stop)
+				.await?;
 			if let Some(hash) = inbound_bolt11_hash {
 				self.inbound_payment_hash_index
 					.remove_if_pointing_to_locked(&claim_guard, &hash, *payment_id)
@@ -4261,6 +4274,46 @@ mod fail_stop_tests {
 		stopped.recv_timeout(DEADLINE).unwrap();
 		assert!(!*is_running.read().unwrap());
 		wait_until("the stop task exits", || peer_manager.strong_count() == 0);
+	}
+
+	#[test]
+	fn a_send_after_a_removal_begins_above_its_tombstone() {
+		use crate::payment::store::{PaymentStatus, StoredPaymentDetails};
+
+		let (payee, _) = Setup::new(10).build();
+		payee.start().unwrap();
+		let (node, _) = Setup::new(11).build();
+		node.start().unwrap();
+		for (removed_at, next) in [(Some(1), 2), (None, 1)] {
+			let invoice = invoice_from(&payee);
+			let hash = invoice.payment_hash();
+			let id = PaymentId(hash.0);
+			let kind = PaymentKind::Bolt11 {
+				hash,
+				preimage: None,
+				secret: None,
+				counterparty_skimmed_fee_msat: None,
+			};
+			let details = PaymentDetails::new(
+				id,
+				kind,
+				Some(10_000),
+				None,
+				PaymentDirection::Outbound,
+				PaymentStatus::Succeeded,
+			);
+			let stored = StoredPaymentDetails {
+				attempt: removed_at,
+				..StoredPaymentDetails::new_unemitted(details)
+			};
+			node.runtime.block_on(node.payment_store.insert_stored(stored)).unwrap();
+			node.remove_payment(&id).unwrap();
+
+			let _ = node.bolt11_payment().send(&invoice, None);
+			let stored =
+				node.runtime.block_on(node.payment_store.get_stored(&id)).unwrap().unwrap();
+			assert_eq!(stored.attempt, Some(next));
+		}
 	}
 
 	#[test]

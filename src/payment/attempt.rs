@@ -19,6 +19,7 @@ use lightning::ln::channelmanager::PaymentId;
 use lightning_types::payment::PaymentHash;
 
 use crate::payment::store::{PaymentDirection, PaymentKind, PaymentStatus, StoredPaymentDetails};
+use crate::payment::tombstone::OutboundTombstone;
 
 /// The payment ID attempt `attempt` of the payment for `hash` is handed off under.
 ///
@@ -52,6 +53,30 @@ fn hand_off_id(record: &StoredPaymentDetails, attempt: u32) -> Option<PaymentId>
 	}
 }
 
+/// What removing a stored record takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemovalPlan {
+	/// An outbound Lightning send still in flight, which a removal would forget while LDK may
+	/// still pay it.
+	InFlight,
+	/// A record of any other kind, removed as it always was.
+	Plain,
+	/// A finished outbound Lightning send, whose last attempt must outlive it (J8).
+	Tombstone { attempt: u32 },
+}
+
+pub(crate) fn plan_removal(record: &StoredPaymentDetails) -> RemovalPlan {
+	if !is_outbound_lightning(record) {
+		return RemovalPlan::Plain;
+	}
+	match record.details.status {
+		PaymentStatus::Pending => RemovalPlan::InFlight,
+		PaymentStatus::Failed | PaymentStatus::Succeeded => {
+			RemovalPlan::Tombstone { attempt: record.attempt.unwrap_or(0) }
+		},
+	}
+}
+
 fn is_outbound_lightning(record: &StoredPaymentDetails) -> bool {
 	record.details.direction == PaymentDirection::Outbound
 		&& record.details.kind.is_lightning_payment()
@@ -75,22 +100,29 @@ impl From<SendRefusal> for crate::error::Error {
 	}
 }
 
-/// The attempt a BOLT11 or spontaneous send begins, given the record under its key.
+/// The attempt a BOLT11 or spontaneous send begins, given the record and the tombstone under its
+/// key: above every attempt either has handed off (J8).
 ///
 /// A record that is not an outbound Lightning payment is overwritten by the send, as before
-/// attempts were numbered, so it starts at attempt 0.
-pub(crate) fn next_attempt(existing: Option<&StoredPaymentDetails>) -> Result<u32, SendRefusal> {
-	let record = match existing {
-		Some(record) if is_outbound_lightning(record) => record,
-		_ => return Ok(0),
-	};
-	let attempt = current_attempt(record);
-	match record.details.status {
-		PaymentStatus::Failed => attempt.checked_add(1).ok_or(SendRefusal::AttemptsExhausted),
-		status @ (PaymentStatus::Pending | PaymentStatus::Succeeded) => {
-			Err(SendRefusal::InFlightOrSucceeded { attempt, status })
+/// attempts were numbered, so it adds no floor of its own.
+pub(crate) fn next_attempt(
+	existing: Option<&StoredPaymentDetails>, removed: Option<&OutboundTombstone>,
+) -> Result<u32, SendRefusal> {
+	let after = |attempt: u32| attempt.checked_add(1).ok_or(SendRefusal::AttemptsExhausted);
+	let from_record = match existing {
+		Some(record) if is_outbound_lightning(record) => {
+			let attempt = current_attempt(record);
+			match record.details.status {
+				PaymentStatus::Failed => after(attempt)?,
+				status @ (PaymentStatus::Pending | PaymentStatus::Succeeded) => {
+					return Err(SendRefusal::InFlightOrSucceeded { attempt, status });
+				},
+			}
 		},
-	}
+		_ => 0,
+	};
+	let from_tombstone = removed.map(|tombstone| after(tombstone.attempt)).transpose()?;
+	Ok(from_tombstone.map_or(from_record, |floor| floor.max(from_record)))
 }
 
 /// Which stored record, if any, an outbound payment event is about.
@@ -103,6 +135,8 @@ pub(crate) enum Located {
 	NotOutbound,
 	/// No record at all.
 	Absent,
+	/// No record, but a tombstone of a removed send that handed the event's ID off.
+	Removed,
 }
 
 /// Finds an event's record: first under the event's payment ID, then under `PaymentId(hash)`,
@@ -243,11 +277,11 @@ mod tests {
 
 	#[test]
 	fn a_send_begins_the_attempt_after_a_failed_one() {
-		assert_eq!(next_attempt(None), Ok(0));
-		assert_eq!(next_attempt(Some(&outbound(PaymentStatus::Failed, None))), Ok(1));
-		assert_eq!(next_attempt(Some(&outbound(PaymentStatus::Failed, Some(3)))), Ok(4));
+		assert_eq!(next_attempt(None, None), Ok(0));
+		assert_eq!(next_attempt(Some(&outbound(PaymentStatus::Failed, None)), None), Ok(1));
+		assert_eq!(next_attempt(Some(&outbound(PaymentStatus::Failed, Some(3))), None), Ok(4));
 		assert_eq!(
-			next_attempt(Some(&outbound(PaymentStatus::Failed, Some(u32::MAX)))),
+			next_attempt(Some(&outbound(PaymentStatus::Failed, Some(u32::MAX))), None),
 			Err(SendRefusal::AttemptsExhausted)
 		);
 	}
@@ -256,7 +290,7 @@ mod tests {
 	fn a_send_is_refused_while_an_attempt_is_pending_or_succeeded() {
 		for status in [PaymentStatus::Pending, PaymentStatus::Succeeded] {
 			assert_eq!(
-				next_attempt(Some(&outbound(status, Some(2)))),
+				next_attempt(Some(&outbound(status, Some(2))), None),
 				Err(SendRefusal::InFlightOrSucceeded { attempt: 2, status })
 			);
 		}
@@ -265,7 +299,28 @@ mod tests {
 	#[test]
 	fn a_send_over_a_record_that_is_not_an_outbound_lightning_payment_starts_at_zero() {
 		let inbound = bolt11(PaymentDirection::Inbound, PaymentStatus::Failed, None);
-		assert_eq!(next_attempt(Some(&inbound)), Ok(0));
+		assert_eq!(next_attempt(Some(&inbound), None), Ok(0));
+	}
+
+	#[test]
+	fn a_send_begins_above_the_tombstone_of_a_removed_one() {
+		let removed = |attempt| OutboundTombstone { id: PaymentId(HASH.0), attempt };
+		assert_eq!(next_attempt(None, Some(&removed(1))), Ok(2));
+		let inbound = bolt11(PaymentDirection::Inbound, PaymentStatus::Failed, None);
+		assert_eq!(next_attempt(Some(&inbound), Some(&removed(0))), Ok(1));
+		// A delete that failed after its tombstone leaves both, and the larger attempt wins.
+		let failed = outbound(PaymentStatus::Failed, Some(1));
+		assert_eq!(next_attempt(Some(&failed), Some(&removed(1))), Ok(2));
+		assert_eq!(next_attempt(Some(&failed), Some(&removed(4))), Ok(5));
+		let succeeded = outbound(PaymentStatus::Succeeded, Some(1));
+		assert_eq!(
+			next_attempt(Some(&succeeded), Some(&removed(1))),
+			Err(SendRefusal::InFlightOrSucceeded { attempt: 1, status: PaymentStatus::Succeeded })
+		);
+		assert_eq!(
+			next_attempt(None, Some(&removed(u32::MAX))),
+			Err(SendRefusal::AttemptsExhausted)
+		);
 	}
 
 	#[test]
@@ -342,5 +397,21 @@ mod tests {
 		assert_eq!(bind_success(Some(&inbound), PaymentId(HASH.0)), SuccessBinding::NotOutbound);
 		assert_eq!(bind_failure(None, PaymentId(HASH.0)), FailureBinding::Absent);
 		assert_eq!(bind_success(None, PaymentId(HASH.0)), SuccessBinding::Absent);
+	}
+
+	#[test]
+	fn a_removal_refuses_a_send_in_flight_and_tombstones_a_finished_one() {
+		assert_eq!(plan_removal(&outbound(PaymentStatus::Pending, Some(1))), RemovalPlan::InFlight);
+		assert_eq!(
+			plan_removal(&outbound(PaymentStatus::Failed, Some(3))),
+			RemovalPlan::Tombstone { attempt: 3 }
+		);
+		assert_eq!(
+			plan_removal(&outbound(PaymentStatus::Succeeded, None)),
+			RemovalPlan::Tombstone { attempt: 0 }
+		);
+		let inbound = bolt11(PaymentDirection::Inbound, PaymentStatus::Pending, None);
+		assert_eq!(plan_removal(&inbound), RemovalPlan::Plain);
+		assert_eq!(plan_removal(&bolt12(PaymentStatus::Pending)), RemovalPlan::InFlight);
 	}
 }

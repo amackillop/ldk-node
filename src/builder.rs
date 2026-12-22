@@ -65,7 +65,7 @@ use crate::config::{
 	DEFAULT_LOG_LEVEL, PAYMENT_CACHE_CAPACITY, PAYMENT_CACHE_WARMUP_COUNT, RGS_SYNC_TIMEOUT_SECS,
 };
 use crate::connection::ConnectionManager;
-use crate::data_store::{KeepAllEntries, KeepLeastRecentlyUsed};
+use crate::data_store::{DataStore, KeepAllEntries, KeepLeastRecentlyUsed};
 use crate::entropy::NodeEntropy;
 use crate::event::EventQueue;
 use crate::fail_stop::{FailStop, FailStopCell, FailStopHandler};
@@ -101,6 +101,9 @@ use crate::message_handler::NodeCustomMessageHandler;
 use crate::payment::asynchronous::om_mailbox::OnionMessageMailbox;
 use crate::payment::forwarding_store::ForwardingStore;
 use crate::payment::inbound_hash_index::InboundPaymentHashIndex;
+use crate::payment::tombstone::{
+	OUTBOUND_TOMBSTONES_PRIMARY_NAMESPACE, OUTBOUND_TOMBSTONES_SECONDARY_NAMESPACE,
+};
 #[cfg(feature = "unified-payments")]
 use crate::payment::HRNResolver;
 use crate::payment::NodeOffersMessageHandler;
@@ -115,7 +118,7 @@ use crate::tx_broadcaster::TransactionBroadcaster;
 use crate::types::{
 	AsyncPersister, ChainMonitor, ChannelManager, ChannelTxFactsStore, DynStore, DynStoreRef,
 	DynStoreWrapper, GossipSync, Graph, KeysManager, MessageRouter, OnchainPaymentTracker,
-	OnionMessenger, PaymentStore, PeerManager,
+	OnionMessenger, PaymentStore, PeerManager, TombstoneStore,
 };
 use crate::wallet::persist::{read_address_pool, KVStoreWalletPersister};
 use crate::wallet::provenance::NodeChannelLiveness;
@@ -1781,6 +1784,15 @@ fn build_with_store_internal(
 		},
 	};
 
+	let tombstones = Arc::new(TombstoneStore::new(DataStore::new(
+		Vec::new(),
+		KeepLeastRecentlyUsed::new(PAYMENT_CACHE_CAPACITY),
+		OUTBOUND_TOMBSTONES_PRIMARY_NAMESPACE.to_string(),
+		OUTBOUND_TOMBSTONES_SECONDARY_NAMESPACE.to_string(),
+		Arc::clone(&kv_store),
+		Arc::clone(&logger),
+	)));
+
 	let inbound_payment_hash_index = Arc::new(InboundPaymentHashIndex::new(
 		Arc::clone(&kv_store),
 		PAYMENT_CACHE_CAPACITY,
@@ -2849,6 +2861,7 @@ fn build_with_store_internal(
 		scorer,
 		peer_store,
 		payment_store,
+		tombstones,
 		inbound_payment_hash_index,
 		forwarding_store,
 		forwarded_payment_aggregation_retention_secs,

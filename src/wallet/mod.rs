@@ -67,6 +67,7 @@ use crate::config::{
 use crate::data_store::{KeepAllEntries, KeepLeastRecentlyUsed};
 use crate::data_store::{StorableObject, UpdatableObject};
 use crate::event::{Event, EventQueue, OnchainSyncedTx, SpliceDiscardReason};
+use crate::fail_stop::FailStopCell;
 use crate::fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator};
 use crate::logger::{log_debug, log_error, log_info, log_trace, log_warn, LdkLogger, Logger};
 use crate::payment::store::{Channel, ConfirmationStatus, PaymentDetailsUpdate};
@@ -77,7 +78,8 @@ use crate::payment::{
 use crate::runtime::Runtime;
 use crate::tx_broadcaster::BroadcastPackage;
 use crate::types::{
-	Broadcaster, ChannelTxFactsStore, OnchainPaymentTracker, PaymentStore, UserSpliceId,
+	Broadcaster, ChannelTxFactsStore, OnchainPaymentTracker, PaymentStore, TombstoneStore,
+	UserSpliceId,
 };
 use crate::wallet::payment_tracker::{tracks_channel, FundingTxCandidate, TrackedOnchainPayment};
 use crate::wallet::provenance::{
@@ -4635,6 +4637,16 @@ impl Wallet {
 		let stores = self.payment_stores.lock().await;
 		stores.remove_tracked_payment(payment_id).await?;
 		stores.remove_payment(payment_id).await
+	}
+
+	/// Like [`Self::remove_payment`], for a removal the user asked for: a finished outbound
+	/// Lightning send leaves its tombstone, and one in flight is refused.
+	pub(crate) async fn remove_payment_leaving_tombstone(
+		&self, payment_id: &PaymentId, tombstones: &TombstoneStore, fail_stop: &FailStopCell,
+	) -> Result<(), Error> {
+		let stores = self.payment_stores.lock().await;
+		stores.remove_tracked_payment(payment_id).await?;
+		stores.remove_payment_leaving_tombstone(payment_id, tombstones, fail_stop).await
 	}
 
 	/// The payment the transaction `target_txid` belongs to, as far as anything on record says.

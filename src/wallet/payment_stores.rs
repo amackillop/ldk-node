@@ -13,8 +13,9 @@ use std::sync::Arc;
 
 use lightning::ln::channelmanager::PaymentId;
 
+use crate::fail_stop::FailStopCell;
 use crate::payment::PaymentDetails;
-use crate::types::{OnchainPaymentTracker, PaymentStore};
+use crate::types::{OnchainPaymentTracker, PaymentStore, TombstoneStore};
 use crate::wallet::payment_tracker::TrackedOnchainPayment;
 use crate::Error;
 
@@ -112,6 +113,14 @@ impl PaymentStoresGuard<'_> {
 	/// Removes the payment record stored under `id`, if any.
 	pub(super) async fn remove_payment(&self, id: &PaymentId) -> Result<(), Error> {
 		self.stores.payment_store.remove(id).await
+	}
+
+	/// Removes the payment record stored under `id`, if any, as
+	/// [`PaymentStore::remove_leaving_tombstone`] does.
+	pub(super) async fn remove_payment_leaving_tombstone(
+		&self, id: &PaymentId, tombstones: &TombstoneStore, fail_stop: &FailStopCell,
+	) -> Result<(), Error> {
+		self.stores.payment_store.remove_leaving_tombstone(id, tombstones, fail_stop).await
 	}
 
 	/// Transforms the payment record stored under `id` through `f` and persists the result, all

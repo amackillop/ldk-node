@@ -28,6 +28,10 @@ pub enum FailStopOperation {
 	PaymentFailedWrite,
 	/// The write that records a send as succeeded after LDK reported it.
 	PaymentSentWrite,
+	/// A removal's delete of a send's record, after its tombstone was written.
+	RecordDelete,
+	/// A removal's write of a send's tombstone.
+	TombstoneWrite,
 }
 
 /// Why a payment-path store call has no known outcome.
@@ -60,6 +64,8 @@ impl fmt::Display for FailStopOperation {
 		let name = match self {
 			Self::PaymentFailedWrite => "payment failure write",
 			Self::PaymentSentWrite => "payment success write",
+			Self::RecordDelete => "payment record delete",
+			Self::TombstoneWrite => "tombstone write",
 		};
 		f.write_str(name)
 	}

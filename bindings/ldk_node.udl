@@ -237,6 +237,7 @@ enum NodeError {
 	"InvalidSpliceId",
 	"InvalidOutpoint",
 	"SpliceContributionMismatch",
+	"PaymentInFlight",
 	"FailStopped",
 };
 

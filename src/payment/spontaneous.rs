@@ -25,7 +25,7 @@ use crate::logger::{log_error, log_info, LdkLogger, Logger};
 use crate::payment::attempt::{attempt_id, next_attempt};
 use crate::payment::store::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
 use crate::runtime::Runtime;
-use crate::types::{ChannelManager, CustomTlvRecord, KeysManager, PaymentStore};
+use crate::types::{ChannelManager, CustomTlvRecord, KeysManager, PaymentStore, TombstoneStore};
 
 // The default `final_cltv_expiry_delta` we apply when not set.
 const LDK_DEFAULT_FINAL_CLTV_EXPIRY_DELTA: u32 = 144;
@@ -41,6 +41,7 @@ pub struct SpontaneousPayment {
 	channel_manager: Arc<ChannelManager>,
 	keys_manager: Arc<KeysManager>,
 	payment_store: Arc<PaymentStore>,
+	tombstones: Arc<TombstoneStore>,
 	config: Arc<Config>,
 	is_running: Arc<RwLock<bool>>,
 	fail_stop: Arc<FailStopCell>,
@@ -50,14 +51,16 @@ pub struct SpontaneousPayment {
 impl SpontaneousPayment {
 	pub(crate) fn new(
 		runtime: Arc<Runtime>, channel_manager: Arc<ChannelManager>,
-		keys_manager: Arc<KeysManager>, payment_store: Arc<PaymentStore>, config: Arc<Config>,
-		is_running: Arc<RwLock<bool>>, fail_stop: Arc<FailStopCell>, logger: Arc<Logger>,
+		keys_manager: Arc<KeysManager>, payment_store: Arc<PaymentStore>,
+		tombstones: Arc<TombstoneStore>, config: Arc<Config>, is_running: Arc<RwLock<bool>>,
+		fail_stop: Arc<FailStopCell>, logger: Arc<Logger>,
 	) -> Self {
 		Self {
 			runtime,
 			channel_manager,
 			keys_manager,
 			payment_store,
+			tombstones,
 			config,
 			is_running,
 			fail_stop,
@@ -77,7 +80,8 @@ impl SpontaneousPayment {
 		let payment_id = PaymentId(payment_hash.0);
 
 		let existing = self.runtime.block_on(self.payment_store.get_stored(&payment_id))?;
-		let attempt = next_attempt(existing.as_ref()).map_err(|refusal| {
+		let removed = self.runtime.block_on(self.tombstones.get(&payment_id))?;
+		let attempt = next_attempt(existing.as_ref(), removed.as_ref()).map_err(|refusal| {
 			log_error!(
 				self.logger,
 				"Payment error: must not send duplicate payments: {:?}",

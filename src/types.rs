@@ -347,6 +347,7 @@ pub(crate) type BumpTransactionEventHandler =
 	>;
 
 pub(crate) type PaymentStore = crate::payment::store::PaymentStore<Arc<Logger>>;
+pub(crate) type TombstoneStore = crate::payment::tombstone::TombstoneStore<Arc<Logger>>;
 pub(crate) type ForwardedPaymentStore =
 	DataStore<ForwardedPaymentDetails, Arc<Logger>, KeepNoEntries>;
 pub(crate) type ChannelForwardingStatsStore =

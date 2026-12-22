@@ -20,6 +20,7 @@ mod metadata;
 mod onchain;
 mod spontaneous;
 pub(crate) mod store;
+pub(crate) mod tombstone;
 #[cfg(feature = "unified-payments")]
 mod unified;
 
