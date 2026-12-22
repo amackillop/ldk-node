@@ -1426,12 +1426,12 @@ where
 	async fn locate_outbound(
 		&self, event_id: PaymentId, hash: Option<PaymentHash>,
 	) -> Result<Located, Error> {
-		let by_id = self.payment_store.get_stored(&event_id).await?;
+		let by_id = self.payment_store.get_stored_admitted(&event_id, &self.fail_stop).await?;
 		if let found @ Located::Record(_) = locate(by_id.as_ref(), None, event_id, hash.as_ref()) {
 			return Ok(found);
 		}
 		let by_hash = match hash.map(|hash| PaymentId(hash.0)).filter(|key| *key != event_id) {
-			Some(key) => self.payment_store.get_stored(&key).await?,
+			Some(key) => self.payment_store.get_stored_admitted(&key, &self.fail_stop).await?,
 			None => None,
 		};
 		match locate(by_id.as_ref(), by_hash.as_ref(), event_id, hash.as_ref()) {
@@ -5559,6 +5559,10 @@ pub(crate) mod tests {
 			Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
 		payment_remove_barrier:
 			Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
+		/// Every `(primary namespace, key)` read, in order.
+		pub(crate) reads: Arc<Mutex<Vec<(String, String)>>>,
+		/// Every `(primary namespace, key)` removed, in order.
+		pub(crate) removes: Arc<Mutex<Vec<(String, String)>>>,
 	}
 
 	impl SharedBarrierTestStore {
@@ -5590,6 +5594,8 @@ pub(crate) mod tests {
 				)),
 				tombstone_write_barrier: Arc::new(Mutex::new(None)),
 				payment_remove_barrier: Arc::new(Mutex::new(None)),
+				reads: Arc::new(Mutex::new(Vec::new())),
+				removes: Arc::new(Mutex::new(Vec::new())),
 			}
 		}
 
@@ -5635,6 +5641,7 @@ pub(crate) mod tests {
 		fn read(
 			&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
 		) -> impl Future<Output = Result<Vec<u8>, lightning::io::Error>> + Send + 'static {
+			self.reads.lock().unwrap().push((primary_namespace.to_string(), key.to_string()));
 			let fail = primary_namespace
 				== crate::payment::tombstone::OUTBOUND_TOMBSTONES_PRIMARY_NAMESPACE
 				&& self.fail_tombstone_reads.load(Ordering::SeqCst);
@@ -5720,6 +5727,7 @@ pub(crate) mod tests {
 		fn remove(
 			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
 		) -> impl Future<Output = Result<(), lightning::io::Error>> + Send + 'static {
+			self.removes.lock().unwrap().push((primary_namespace.to_string(), key.to_string()));
 			let is_payments =
 				primary_namespace == crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE;
 			let fail_before = is_payments && self.fail_payment_removes.load(Ordering::SeqCst);
@@ -7773,6 +7781,19 @@ pub(crate) mod tests {
 			seed(&node, PaymentDirection::Inbound, PaymentStatus::Pending, None);
 			node.remove_payment(&record_id()).unwrap();
 			assert_eq!(persisted(&store), (false, None));
+		}
+
+		#[test]
+		fn a_fail_stopped_event_lookup_reads_nothing() {
+			let store = SharedBarrierTestStore::new();
+			let (node, handler) = node_and_event_handler_with_store(store.clone());
+			let error = lightning::io::Error::new(lightning::io::ErrorKind::Other, "injected");
+			let armed = node.fail_stop.arm(FailStopOperation::PaymentSentWrite, record_id());
+			let _ = armed.observe::<()>(Err(error));
+			let reads = store.reads.lock().unwrap().len();
+			let located = node.runtime.block_on(handler.locate_outbound(record_id(), Some(hash())));
+			assert_eq!(located.err(), Some(Error::FailStopped));
+			assert_eq!(store.reads.lock().unwrap()[reads..], []);
 		}
 
 		#[test]

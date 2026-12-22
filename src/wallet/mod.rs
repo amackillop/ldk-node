@@ -4645,6 +4645,7 @@ impl Wallet {
 		&self, payment_id: &PaymentId, tombstones: &TombstoneStore, fail_stop: &FailStopCell,
 	) -> Result<(), Error> {
 		let stores = self.payment_stores.lock().await;
+		fail_stop.admit()?;
 		stores.remove_tracked_payment(payment_id).await?;
 		stores.remove_payment_leaving_tombstone(payment_id, tombstones, fail_stop).await
 	}

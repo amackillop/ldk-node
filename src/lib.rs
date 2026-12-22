@@ -3237,7 +3237,9 @@ impl Node {
 		self.fail_stop.admit()?;
 		self.runtime.block_on(async {
 			let claim_guard = self.inbound_payment_hash_index.lock_claim().await;
-			let inbound_bolt11_hash = match self.payment_store.get(payment_id).await? {
+			let stored =
+				self.payment_store.get_stored_admitted(payment_id, &self.fail_stop).await?;
+			let inbound_bolt11_hash = match stored.map(|stored| stored.details) {
 				Some(PaymentDetails {
 					direction: PaymentDirection::Inbound,
 					kind: PaymentKind::Bolt11 { hash, .. },
@@ -5281,6 +5283,80 @@ mod fail_stop_tests {
 			reserved.1.notify_one();
 			assert_eq!(sending.join().unwrap(), Err(Error::RouteNotFound));
 			assert_eq!(stored(&store, id), (Some((Some(2), PaymentStatus::Failed)), None));
+		}
+
+		#[test]
+		fn a_removal_queued_behind_a_failing_write_reads_and_deletes_nothing() {
+			let cold = PaymentId([0x5c; 32]);
+			let key = cold.encode_to_hex_str();
+			let (payee, _) = Setup::new(156).build();
+			payee.start().unwrap();
+			let store = SharedBarrierTestStore::new();
+			let tracked = crate::wallet::payment_tracker::TrackedOnchainPayment {
+				id: cold,
+				txid: None,
+				conflicting_txids: Vec::new(),
+				funding: None,
+			};
+			let tracker = crate::io::ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_PRIMARY_NAMESPACE;
+			let bytes = lightning::util::ser::Writeable::encode(&tracked);
+			runtime().block_on(store.inner.write(tracker, "", &key, bytes)).unwrap();
+			let mut setup = Setup::new(157);
+			setup.store = Some(store.clone());
+			let (node, _) = setup.build();
+			node.start().unwrap();
+			let node = Arc::new(node);
+			let invoice = invoice_from(&payee);
+			let details = PaymentDetails::new(
+				cold,
+				PaymentKind::Spontaneous { hash: PaymentHash(cold.0), preimage: None },
+				Some(1_000),
+				None,
+				PaymentDirection::Inbound,
+				PaymentStatus::Succeeded,
+			);
+			let bytes = lightning::util::ser::Writeable::encode(
+				&StoredPaymentDetails::new_unemitted(details),
+			);
+			runtime().block_on(store.inner.write(PAYMENTS, "", &key, bytes)).unwrap();
+			assert!(!node.payment_store.is_cached(&cold));
+
+			let paused = store.gate(PAYMENTS, KvCall::Write);
+			store.fail(PAYMENTS, KvCall::Write, Fault::BeforeCommit);
+			let sending = send_in_thread(&node, &invoice);
+			arrive(&node, &paused);
+			let requested = node.payment_store.lock_requests();
+			let removing = {
+				let node = Arc::clone(&node);
+				std::thread::spawn(move || node.remove_payment(&cold))
+			};
+			wait_until("the removal waits on the payment lock", || {
+				node.payment_store.lock_requests() > requested
+			});
+			let reads = store.reads.lock().unwrap().len();
+			paused.1.notify_one();
+
+			assert_eq!(sending.join().unwrap(), Err(Error::PersistenceFailed));
+			assert_eq!(removing.join().unwrap(), Err(Error::FailStopped));
+			let reads = store.reads.lock().unwrap()[reads..].to_vec();
+			assert!(reads.iter().all(|(_, read)| *read != key), "{:?}", reads);
+			assert_eq!(*store.removes.lock().unwrap(), Vec::new());
+			assert_eq!(stored(&store, cold), (Some((None, PaymentStatus::Succeeded)), None));
+
+			let reads = store.reads.lock().unwrap().len();
+			let cell = &node.fail_stop;
+			let wallet_removal =
+				node.wallet.remove_payment_leaving_tombstone(&cold, &node.tombstones, cell);
+			assert_eq!(node.runtime.block_on(wallet_removal), Err(Error::FailStopped));
+			let removal =
+				node.payment_store.remove_leaving_tombstone(&cold, &node.tombstones, cell);
+			assert_eq!(node.runtime.block_on(removal), Err(Error::FailStopped));
+			let index = node.reservations.index();
+			let ended = crate::payment::reservation::Ended::Released;
+			let end = node.payment_store.end_reservation(&cold, 1, ended, index, cell);
+			assert_eq!(node.runtime.block_on(end), Err(Error::FailStopped));
+			assert_eq!(store.reads.lock().unwrap()[reads..], []);
+			assert_eq!(*store.removes.lock().unwrap(), Vec::new());
 		}
 
 		#[test]

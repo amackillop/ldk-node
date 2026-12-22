@@ -399,6 +399,13 @@ where
 		self.0.get(id).await
 	}
 
+	/// Like [`Self::get_stored`], refused with [`Error::FailStopped`] once `fail_stop` is set.
+	pub(crate) async fn get_stored_admitted(
+		&self, id: &PaymentId, fail_stop: &FailStopCell,
+	) -> Result<Option<StoredPaymentDetails>, Error> {
+		self.0.get_admitted(id, fail_stop).await
+	}
+
 	pub(crate) async fn list_page(
 		&self, page_token: Option<lightning::util::persist::PageToken>,
 	) -> Result<DataStorePage<PaymentDetails>, Error> {
@@ -565,7 +572,7 @@ where
 		let mut removed = false;
 		let removed_ref = &mut removed;
 		self.0
-			.mutate_with(id, |current| async move {
+			.mutate_with_guarded(id, fail_stop, *id, |current| async move {
 				if may_end(current.as_ref(), attempt, ended) {
 					*removed_ref = index.close(*id, attempt, fail_stop).await?;
 				}

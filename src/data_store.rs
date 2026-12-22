@@ -457,6 +457,18 @@ where
 		self.lookup(id).await
 	}
 
+	/// Like [`Self::get`], for a payment-path read (J11): refused with [`Error::FailStopped`]
+	/// once `fail_stop` is set, checked under the mutation lock before the lookup.
+	pub(crate) async fn get_admitted(
+		&self, id: &SO::Id, fail_stop: &FailStopCell,
+	) -> Result<Option<SO>, Error> {
+		#[cfg(test)]
+		self.lock_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		let _guard = self.mutation_lock.read().await;
+		fail_stop.admit()?;
+		self.lookup(id).await
+	}
+
 	/// Atomically transforms the entry for `id` through `f` and persists the result.
 	///
 	/// `f` receives the current entry (`None` when absent) and returns the new state to write;
@@ -511,6 +523,7 @@ where
 		#[cfg(test)]
 		self.lock_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 		let _guard = self.mutation_lock.write().await;
+		fail_stop.admit()?;
 		let Some(current) = self.lookup(id).await? else {
 			return Ok(false);
 		};
