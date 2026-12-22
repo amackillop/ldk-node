@@ -1122,8 +1122,9 @@ impl Node {
 	}
 
 	/// Returns why the node fail-stopped, if it has: the first payment-path store call of this
-	/// session whose outcome is unknown. Once set, payment operations return
-	/// [`Error::FailStopped`], the node stops itself, and only a new build recovers.
+	/// session whose outcome is unknown. Once set, every send, the on-chain ones included, and
+	/// [`Node::remove_payment`] return [`Error::FailStopped`], the node stops itself, and only a
+	/// new build recovers.
 	pub fn fail_stop(&self) -> Option<FailStop> {
 		self.fail_stop.get().cloned()
 	}
@@ -3231,8 +3232,8 @@ impl Node {
 	///
 	/// An outbound Lightning payment still in flight is refused with
 	/// [`Error::PaymentInFlight`]. Removing a send forgets it: a later send to the same invoice is
-	/// a new payment, and may pay again. While LDK still remembers the payment, for about eight
-	/// minutes of running time after it resolved, such a send is refused as a duplicate.
+	/// a new payment, and may pay again. While LDK still remembers a send that succeeded, for about
+	/// eight minutes of running time after it did, such a send is refused as a duplicate.
 	pub fn remove_payment(&self, payment_id: &PaymentId) -> Result<(), Error> {
 		self.fail_stop.admit()?;
 		self.runtime.block_on(async {
@@ -4701,7 +4702,6 @@ mod fail_stop_tests {
 			PaymentId(invoice.payment_hash().0)
 		}
 
-		/// The record's attempt and status, and the open entry's attempt.
 		fn runtime() -> tokio::runtime::Runtime {
 			tokio::runtime::Builder::new_current_thread().build().unwrap()
 		}

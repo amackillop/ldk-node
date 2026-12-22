@@ -422,7 +422,7 @@ impl Reservations {
 			ReserveOutcome::Repaired { attempt } => {
 				log_error!(
 					self.logger,
-					"Payment error: payment {} already succeeded at attempt {}, which its record now shows.",
+					"Payment error: payment {} already succeeded, and its record now shows it at attempt {}.",
 					id,
 					attempt
 				);

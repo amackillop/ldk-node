@@ -229,7 +229,7 @@ async fn a_removed_success_ldk_still_lists_refuses_the_next_send() {
 		removed.push((record_id, invoice));
 	}
 
-	// LDK persists what it lists, so a restart changes nothing.
+	// A stop and start keeps the same ChannelManager, so this checks no persistence.
 	payer.stop().unwrap();
 	payer.start().unwrap();
 	for (record_id, invoice) in removed {

@@ -109,8 +109,8 @@ impl From<SendRefusal> for crate::error::Error {
 /// The attempt a send begins, given the record and the tombstone under its key: above every
 /// attempt either has handed off (J8), and at least `first`.
 ///
-/// A record that is not an outbound Lightning payment is overwritten by the send, as before
-/// attempts were numbered, so it adds no floor of its own.
+/// A record that is not an outbound Lightning payment adds no floor of its own; the reserve
+/// refuses one before it asks.
 pub(crate) fn next_attempt(
 	existing: Option<&StoredPaymentDetails>, removed: Option<&OutboundTombstone>, first: u32,
 ) -> Result<u32, SendRefusal> {
