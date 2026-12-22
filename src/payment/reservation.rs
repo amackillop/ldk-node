@@ -207,7 +207,9 @@ pub(crate) fn decide_reserve(
 
 /// Writes Succeeded over a record older code lost or wrote Failed over a success, but only at an
 /// attempt whose hand-off ID LDK lists as fulfilled: a replayed `PaymentSent` then still binds
-/// (J3), and a later tombstone covers that ID (J8).
+/// (J3), and a later tombstone covers that ID (J8). Its amount is the invoice's own or `None`,
+/// since a caller's amount is not a fact about the hash, and its preimage is `None`, since
+/// `Fulfilled` carries none.
 fn repair(
 	existing: Option<&StoredPaymentDetails>, hash: &PaymentHash, payment_id: PaymentId,
 	fee_paid_msat: Option<u64>, template: &RepairTemplate,
@@ -224,13 +226,12 @@ fn repair(
 			record
 		},
 		None if payment_id == PaymentId(hash.0) => {
-			let mut details = template.record.clone();
-			details.amount_msat = template.invoice_amount_msat;
-			details.kind = without_preimage(details.kind);
-			StoredPaymentDetails::new_attempt(details, 0)
+			StoredPaymentDetails::new_attempt(template.record.clone(), 0)
 		},
 		None => return refuse,
 	};
+	record.details.amount_msat = template.invoice_amount_msat;
+	record.details.kind = without_preimage(record.details.kind);
 	record.details.status = PaymentStatus::Succeeded;
 	record.details.fee_paid_msat = fee_paid_msat;
 	record.failure_reason = None;
@@ -658,7 +659,7 @@ mod tests {
 		assert_eq!(record.attempt, Some(0));
 		assert_eq!(record.details.status, PaymentStatus::Succeeded);
 		assert_eq!(record.details.fee_paid_msat, Some(9));
-		assert_eq!(record.details.amount_msat, Some(1_000));
+		assert_eq!(record.details.amount_msat, Some(4_000));
 
 		let at_one = outbound(PaymentStatus::Failed, Some(1));
 		let ReserveDecision::Repair { record } = decide(Some(&at_one), None, &[fulfilled(1)])
@@ -666,6 +667,27 @@ mod tests {
 			panic!("expected a repair");
 		};
 		assert_eq!((record.attempt, record.details.status), (Some(1), PaymentStatus::Succeeded));
+	}
+
+	#[test]
+	fn a_repair_records_only_facts_about_the_hash() {
+		let mut failed = outbound(PaymentStatus::Failed, Some(2));
+		failed.details.kind = PaymentKind::Bolt11 {
+			hash: HASH,
+			preimage: Some(lightning_types::payment::PaymentPreimage([5; 32])),
+			secret: None,
+			counterparty_skimmed_fee_msat: None,
+		};
+		let amountless = RepairTemplate { invoice_amount_msat: None, ..template() };
+		let decision =
+			decide_reserve(Some(&failed), None, &[fulfilled(1)], Some(&HASH), &amountless);
+		let ReserveDecision::Repair { record } = decision else {
+			panic!("expected a repair");
+		};
+		assert_eq!(record.attempt, Some(2));
+		assert_eq!(record.details.fee_paid_msat, Some(9));
+		assert_eq!(record.details.amount_msat, None);
+		assert!(matches!(record.details.kind, PaymentKind::Bolt11 { preimage: None, .. }));
 	}
 
 	#[test]
