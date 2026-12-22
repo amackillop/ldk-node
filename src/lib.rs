@@ -1077,9 +1077,13 @@ impl Node {
 		Ok(())
 	}
 
-	/// Disconnects all peers, stops all running background tasks, and shuts down [`Node`].
+	/// Disconnects all peers, signals the running background tasks to stop, and shuts down
+	/// [`Node`].
 	///
-	/// After this returns most API methods will return [`Error::NotRunning`].
+	/// After this returns most API methods will return [`Error::NotRunning`]. Returning does not
+	/// mean this instance's writes have ended: a call admitted before `stop`, a background task
+	/// past its timeout, or a store write already submitted can still land. A new instance on the
+	/// same store must meet the [one-writer precondition](crate::Builder#one-writer).
 	pub fn stop(&self) -> Result<(), Error> {
 		let mut is_running_lock = self.is_running.write().expect("lock");
 		// Once the cause is set the stop task owns the shutdown, and runs it without this lock.
@@ -3529,6 +3533,8 @@ fn max_wallet_spend_sats(contribution: &FundingContribution) -> u64 {
 	inputs_sats.saturating_sub(min_change_sats)
 }
 
+/// Dropping a [`Node`] stops it as [`Node::stop`] does, and like `stop` does not mean its writes
+/// have ended.
 impl Drop for Node {
 	fn drop(&mut self) {
 		// The fail-stop task owns the shutdown, and this may run while unwinding.
@@ -4056,6 +4062,11 @@ mod fail_stop_tests {
 
 		/// A Testnet node on a fake Esplora, listening on a free local port if `listen` is set.
 		fn build(self) -> (Node, SocketAddress) {
+			let (node, address) = self.try_build();
+			(node.unwrap(), address)
+		}
+
+		fn try_build(self) -> (Result<Node, BuildError>, SocketAddress) {
 			let port = free_port();
 			let address = SocketAddress::TcpIpV4 { addr: [127, 0, 0, 1], port };
 			let mut config = Config::default();
@@ -4082,7 +4093,7 @@ mod fail_stop_tests {
 				Some(store) => builder.build_with_store(entropy, store),
 				None => builder.build_with_store(entropy, InMemoryStore::new()),
 			};
-			(node.unwrap(), address)
+			(node, address)
 		}
 	}
 
@@ -4584,14 +4595,19 @@ mod fail_stop_tests {
 		}
 
 		/// The record's attempt and status, and the open entry's attempt.
+		fn runtime() -> tokio::runtime::Runtime {
+			tokio::runtime::Builder::new_current_thread().build().unwrap()
+		}
+
 		/// What the next build would load: the persisted record's attempt and status, and the
 		/// persisted entry's attempt. Takes no lock, so it reads past a paused mutation.
-		fn state(
-			node: &Node, store: &SharedBarrierTestStore, id: PaymentId,
+		fn stored(
+			store: &SharedBarrierTestStore, id: PaymentId,
 		) -> (Option<(Option<u32>, PaymentStatus)>, Option<u32>) {
+			let runtime = runtime();
 			let read = |namespace: &str| {
 				let key = id.encode_to_hex_str();
-				match node.runtime.block_on(store.inner.read(namespace, "", &key)) {
+				match runtime.block_on(store.inner.read(namespace, "", &key)) {
 					Ok(bytes) => Some(bytes),
 					Err(e) if e.kind() == io::ErrorKind::NotFound => None,
 					Err(e) => panic!("reading {}/{}: {}", namespace, key, e),
@@ -4653,12 +4669,12 @@ mod fail_stop_tests {
 			let id = record_id(&invoice);
 
 			assert_eq!(node.bolt11_payment().send(&invoice, None), Err(Error::RouteNotFound));
-			assert_eq!(state(&node, &store, id), (Some((Some(0), PaymentStatus::Failed)), None));
+			assert_eq!(stored(&store, id), (Some((Some(0), PaymentStatus::Failed)), None));
 			assert_eq!(failures(&node), vec![(id, Some(PaymentFailureReason::RouteNotFound))]);
 
 			// The retry takes the next attempt, and LDK never saw it either.
 			assert_eq!(node.bolt11_payment().send(&invoice, None), Err(Error::RouteNotFound));
-			assert_eq!(state(&node, &store, id), (Some((Some(1), PaymentStatus::Failed)), None));
+			assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Failed)), None));
 			assert_eq!(failures(&node), vec![(id, Some(PaymentFailureReason::RouteNotFound))]);
 			assert_eq!(hand_offs(&node), 2);
 			assert!(node.channel_manager.list_recent_payments().is_empty());
@@ -4689,7 +4705,7 @@ mod fail_stop_tests {
 				assert_eq!(operation(&node), Some(failed));
 				assert_eq!(hand_offs(&node), 0);
 				store.reset_faults();
-				assert_eq!(state(&node, &store, record_id(&invoice)), left);
+				assert_eq!(stored(&store, record_id(&invoice)), left);
 				assert!(node.channel_manager.list_recent_payments().is_empty());
 				assert!(failures(&node).is_empty());
 			}
@@ -4729,7 +4745,7 @@ mod fail_stop_tests {
 				.unwrap();
 			reserved.1.notify_one();
 			assert_eq!(refunding.join().unwrap(), Err(Error::DuplicatePayment));
-			assert_eq!(state(&node, &store, id), (Some((Some(0), PaymentStatus::Pending)), None));
+			assert_eq!(stored(&store, id), (Some((Some(0), PaymentStatus::Pending)), None));
 			assert!(node.fail_stop().is_none());
 			assert!(failures(&node).is_empty());
 		}
@@ -4819,10 +4835,7 @@ mod fail_stop_tests {
 
 			// While the Failed write is paused, no failure is observable.
 			assert!(node.next_event().is_none());
-			assert_eq!(
-				state(&node, &store, id),
-				(Some((Some(0), PaymentStatus::Pending)), Some(0))
-			);
+			assert_eq!(stored(&store, id), (Some((Some(0), PaymentStatus::Pending)), Some(0)));
 
 			rollback.1.notify_one();
 			assert_eq!(sending.join().unwrap(), Err(Error::RouteNotFound));
@@ -4864,7 +4877,7 @@ mod fail_stop_tests {
 				let id = record_id(&invoice);
 				assert_eq!(sent, Err(Error::PersistenceFailed));
 				assert_eq!(operation(&pair.node), Some(FailStopOperation::RollbackWrite));
-				assert_eq!(state(&pair.node, &pair.store, id), (Some((Some(0), left)), Some(0)));
+				assert_eq!(stored(&pair.store, id), (Some((Some(0), left)), Some(0)));
 				assert!(failures(&pair.node).is_empty());
 			}
 		}
@@ -4877,18 +4890,12 @@ mod fail_stop_tests {
 			let id = record_id(&invoice);
 			assert_eq!(sent, Err(Error::PersistenceFailed));
 			assert!(pair.node.fail_stop().is_none());
-			assert_eq!(
-				state(&pair.node, &pair.store, id),
-				(Some((Some(0), PaymentStatus::Failed)), Some(0))
-			);
+			assert_eq!(stored(&pair.store, id), (Some((Some(0), PaymentStatus::Failed)), Some(0)));
 
 			// Nothing is in flight, so a retry reserves the next attempt over the stale entry.
 			let retried = pair.node.bolt11_payment().send(&invoice, None);
 			assert_eq!(retried, Err(Error::RouteNotFound));
-			assert_eq!(
-				state(&pair.node, &pair.store, id),
-				(Some((Some(1), PaymentStatus::Failed)), None)
-			);
+			assert_eq!(stored(&pair.store, id), (Some((Some(1), PaymentStatus::Failed)), None));
 		}
 
 		#[test]
@@ -4903,7 +4910,7 @@ mod fail_stop_tests {
 				assert_eq!(sent, Err(Error::RouteNotFound));
 				assert_eq!(operation(&pair.node), Some(FailStopOperation::IndexRemoval));
 				assert_eq!(
-					state(&pair.node, &pair.store, id),
+					stored(&pair.store, id),
 					(Some((Some(0), PaymentStatus::Failed)), entry)
 				);
 				assert_eq!(failures(&pair.node).len(), 1);
@@ -4922,10 +4929,7 @@ mod fail_stop_tests {
 			reserved.1.notify_one();
 			assert_eq!(sending.join().unwrap(), Err(Error::FailStopped));
 			assert_eq!(hand_offs(&node), 0);
-			assert_eq!(
-				state(&node, &store, id),
-				(Some((Some(0), PaymentStatus::Pending)), Some(0))
-			);
+			assert_eq!(stored(&store, id), (Some((Some(0), PaymentStatus::Pending)), Some(0)));
 			assert!(failures(&node).is_empty());
 		}
 
@@ -4938,10 +4942,7 @@ mod fail_stop_tests {
 			let sending = send_in_thread(&node, &invoice);
 			arrive(&node, &reserved);
 			assert_eq!(node.bolt11_payment().fail_for_id(id), Err(Error::InvalidPaymentId));
-			assert_eq!(
-				state(&node, &store, id),
-				(Some((Some(0), PaymentStatus::Pending)), Some(0))
-			);
+			assert_eq!(stored(&store, id), (Some((Some(0), PaymentStatus::Pending)), Some(0)));
 			reserved.1.notify_one();
 			assert_eq!(sending.join().unwrap(), Err(Error::RouteNotFound));
 		}
@@ -4954,26 +4955,20 @@ mod fail_stop_tests {
 			let ending = gate(&node.fail_stop.hooks.before_end_reservation);
 			let first = send_in_thread(&node, &invoice);
 			arrive(&node, &ending);
-			assert_eq!(state(&node, &store, id), (Some((Some(0), PaymentStatus::Failed)), Some(0)));
+			assert_eq!(stored(&store, id), (Some((Some(0), PaymentStatus::Failed)), Some(0)));
 
 			let reserved = gate(&node.fail_stop.hooks.after_reserve);
 			let retry = send_in_thread(&node, &invoice);
 			arrive(&node, &reserved);
-			assert_eq!(
-				state(&node, &store, id),
-				(Some((Some(1), PaymentStatus::Pending)), Some(1))
-			);
+			assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Pending)), Some(1)));
 
 			ending.1.notify_one();
 			assert_eq!(first.join().unwrap(), Err(Error::RouteNotFound));
-			assert_eq!(
-				state(&node, &store, id),
-				(Some((Some(1), PaymentStatus::Pending)), Some(1))
-			);
+			assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Pending)), Some(1)));
 
 			reserved.1.notify_one();
 			assert_eq!(retry.join().unwrap(), Err(Error::RouteNotFound));
-			assert_eq!(state(&node, &store, id), (Some((Some(1), PaymentStatus::Failed)), None));
+			assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Failed)), None));
 		}
 
 		#[test]
@@ -5016,13 +5011,10 @@ mod fail_stop_tests {
 			paused.1.notify_one();
 			assert_eq!(removing.join().unwrap(), Err(Error::PaymentInFlight));
 			arrive(&node, &reserved);
-			assert_eq!(
-				state(&node, &store, id),
-				(Some((Some(1), PaymentStatus::Pending)), Some(1))
-			);
+			assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Pending)), Some(1)));
 			reserved.1.notify_one();
 			assert_eq!(sending.join().unwrap(), Err(Error::RouteNotFound));
-			assert_eq!(state(&node, &store, id), (Some((Some(1), PaymentStatus::Failed)), None));
+			assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Failed)), None));
 		}
 
 		#[test]
@@ -5032,9 +5024,9 @@ mod fail_stop_tests {
 			let id = record_id(&invoice);
 			assert_eq!(node.bolt11_payment().send(&invoice, None), Err(Error::RouteNotFound));
 			node.remove_payment(&id).unwrap();
-			assert_eq!(state(&node, &store, id), (None, None));
+			assert_eq!(stored(&store, id), (None, None));
 			assert_eq!(node.bolt11_payment().send(&invoice, None), Err(Error::RouteNotFound));
-			assert_eq!(state(&node, &store, id), (Some((Some(1), PaymentStatus::Failed)), None));
+			assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Failed)), None));
 		}
 
 		#[test]
@@ -5152,7 +5144,7 @@ mod fail_stop_tests {
 				}
 			});
 			assert!(node.fail_stop().is_none());
-			assert_eq!(state(&node, &store, id), (Some((Some(0), PaymentStatus::Failed)), Some(0)));
+			assert_eq!(stored(&store, id), (Some((Some(0), PaymentStatus::Failed)), Some(0)));
 			let reserve = node.reservations.reserve(details, Some(hash), None);
 			assert_eq!(node.runtime.block_on(reserve), Ok(1));
 		}
@@ -5187,8 +5179,352 @@ mod fail_stop_tests {
 				assert_eq!(operation(&node), Some(FailStopOperation::IndexRemoval));
 				assert_eq!(hand_offs(&node), 1);
 				if bolt12 {
-					assert_eq!(state(&node, &store, record_id(&invoice)), (None, None));
+					assert_eq!(stored(&store, record_id(&invoice)), (None, None));
 				}
+			}
+		}
+
+		/// What the next build does with what an earlier session left (r3).
+		mod rebuilds {
+			use lightning::util::persist::MigratableKVStore;
+			use lightning::util::ser::Writeable;
+
+			use super::*;
+			use crate::builder::BuildError;
+
+			const HASH: PaymentHash = PaymentHash([0x33; 32]);
+			const SEED: u8 = 120;
+
+			fn record_id() -> PaymentId {
+				PaymentId(HASH.0)
+			}
+
+			fn record(
+				direction: PaymentDirection, status: PaymentStatus, attempt: Option<u32>,
+			) -> StoredPaymentDetails {
+				let kind = PaymentKind::Bolt11 {
+					hash: HASH,
+					preimage: None,
+					secret: None,
+					counterparty_skimmed_fee_msat: None,
+				};
+				let details =
+					PaymentDetails::new(record_id(), kind, Some(1_000), None, direction, status);
+				StoredPaymentDetails { attempt, ..StoredPaymentDetails::new_unemitted(details) }
+			}
+
+			fn outbound(status: PaymentStatus, attempt: Option<u32>) -> StoredPaymentDetails {
+				record(PaymentDirection::Outbound, status, attempt)
+			}
+
+			fn write(
+				store: &SharedBarrierTestStore, namespace: &str, id: PaymentId, bytes: Vec<u8>,
+			) {
+				let key = id.encode_to_hex_str();
+				runtime().block_on(store.inner.write(namespace, "", &key, bytes)).unwrap();
+			}
+
+			/// Writes `record` and an entry at `entry` straight into the store, as a session left
+			/// them.
+			fn plant(
+				store: &SharedBarrierTestStore, record: Option<&StoredPaymentDetails>,
+				entry: Option<u32>,
+			) {
+				if let Some(record) = record {
+					write(store, PAYMENTS, record.details.id, record.encode());
+				}
+				if let Some(attempt) = entry {
+					let entry = ReservationEntry { id: record_id(), attempt };
+					write(store, RESERVATIONS, record_id(), entry.encode());
+				}
+			}
+
+			fn rebuild_on(
+				seed: u8, store: &SharedBarrierTestStore,
+				handler: Option<Box<dyn Fn(&FailStop) + Send + Sync>>,
+			) -> Result<Node, BuildError> {
+				let mut setup = Setup::new(seed);
+				setup.store = Some(store.clone());
+				setup.handler = handler;
+				setup.try_build().0
+			}
+
+			fn rebuild(store: &SharedBarrierTestStore) -> Node {
+				rebuild_on(SEED, store, None).unwrap()
+			}
+
+			/// The `PaymentFailed` events queued for `id`, by reason.
+			fn released(node: &Node, id: PaymentId) -> Vec<Option<PaymentFailureReason>> {
+				failures(node)
+					.into_iter()
+					.filter(|(failed, _)| *failed == id)
+					.map(|(_, reason)| reason)
+					.collect()
+			}
+
+			fn stopped_by(built: Result<Node, BuildError>) -> FailStopOperation {
+				match built {
+					Err(BuildError::PaymentWriteFailed(stop)) => stop.operation,
+					Err(e) => panic!("expected PaymentWriteFailed, got {:?}", e),
+					Ok(_) => panic!("expected PaymentWriteFailed, got a node"),
+				}
+			}
+
+			#[test]
+			fn the_next_build_settles_each_open_entry() {
+				use PaymentStatus::{Failed, Pending, Succeeded};
+				let inbound = record(PaymentDirection::Inbound, Pending, Some(0));
+				let cases = [
+					// A reserve whose record write never committed.
+					(None, Some(0), None, 0),
+					// A reservation whose hand-off LDK never received.
+					(Some(outbound(Pending, Some(0))), Some(0), Some((Some(0), Failed)), 1),
+					// Releases whose entry removal never committed.
+					(Some(outbound(Failed, Some(0))), Some(0), Some((Some(0), Failed)), 0),
+					(Some(outbound(Succeeded, Some(1))), Some(1), Some((Some(1), Succeeded)), 0),
+					// An entry the attempt before the record's left behind.
+					(Some(outbound(Pending, Some(1))), Some(0), Some((Some(1), Pending)), 0),
+					// No entry: the hand-off duplicate's removal, or older code (J7).
+					(Some(outbound(Pending, Some(1))), None, Some((Some(1), Pending)), 0),
+					(Some(outbound(Pending, None)), None, Some((None, Pending)), 0),
+					(Some(inbound), Some(0), Some((Some(0), Pending)), 0),
+				];
+				for (i, (record, entry, left, published)) in cases.into_iter().enumerate() {
+					let store = SharedBarrierTestStore::new();
+					plant(&store, record.as_ref(), entry);
+					let node = rebuild(&store);
+					assert_eq!(stored(&store, record_id()), (left, None), "case {}", i);
+					assert_eq!(released(&node, record_id()), vec![None; published], "case {}", i);
+					assert!(node.fail_stop().is_none());
+				}
+			}
+
+			#[test]
+			fn a_build_whose_settling_write_fails_fails_and_the_next_one_decides_again() {
+				use FailStopOperation::{IndexRemoval, ReconcileWrite};
+				use PaymentStatus::{Failed, Pending};
+				let failed = |entry| (Some((Some(0), Failed)), entry);
+				let cases = [
+					(
+						PAYMENTS,
+						KvCall::Write,
+						Fault::BeforeCommit,
+						Pending,
+						ReconcileWrite,
+						(Some((Some(0), Pending)), Some(0)),
+						1,
+					),
+					(
+						PAYMENTS,
+						KvCall::Write,
+						Fault::AfterCommit,
+						Pending,
+						ReconcileWrite,
+						failed(Some(0)),
+						0,
+					),
+					(
+						RESERVATIONS,
+						KvCall::Remove,
+						Fault::BeforeCommit,
+						Pending,
+						IndexRemoval,
+						failed(Some(0)),
+						1,
+					),
+					(
+						RESERVATIONS,
+						KvCall::Remove,
+						Fault::AfterCommit,
+						Pending,
+						IndexRemoval,
+						failed(None),
+						1,
+					),
+					(
+						RESERVATIONS,
+						KvCall::Remove,
+						Fault::BeforeCommit,
+						Failed,
+						IndexRemoval,
+						failed(Some(0)),
+						0,
+					),
+					(
+						RESERVATIONS,
+						KvCall::Remove,
+						Fault::AfterCommit,
+						Failed,
+						IndexRemoval,
+						failed(None),
+						0,
+					),
+				];
+				for (i, (namespace, call, fault, status, operation, left, published)) in
+					cases.into_iter().enumerate()
+				{
+					let store = SharedBarrierTestStore::new();
+					plant(&store, Some(&outbound(status, Some(0))), Some(0));
+					store.fail(namespace, call, fault);
+					let calls = Arc::new(AtomicUsize::new(0));
+					let counted = Arc::clone(&calls);
+					let handler: Box<dyn Fn(&FailStop) + Send + Sync> = Box::new(move |_| {
+						counted.fetch_add(1, Ordering::SeqCst);
+					});
+					assert_eq!(
+						stopped_by(rebuild_on(SEED, &store, Some(handler))),
+						operation,
+						"case {}",
+						i
+					);
+					wait_until("the handler runs", || calls.load(Ordering::SeqCst) == 1);
+					store.reset_faults();
+					assert_eq!(stored(&store, record_id()), left, "case {}", i);
+
+					// The next build reads what the failed one left, and settles it.
+					let node = rebuild(&store);
+					assert_eq!(stored(&store, record_id()), failed(None), "case {}", i);
+					assert_eq!(released(&node, record_id()), vec![None; published], "case {}", i);
+				}
+			}
+
+			#[test]
+			fn a_build_whose_release_publish_fails_still_releases() {
+				let store = SharedBarrierTestStore::new();
+				plant(&store, Some(&outbound(PaymentStatus::Pending, Some(0))), Some(0));
+				store.fail_event_writes.store(true, Ordering::SeqCst);
+				let node = rebuild(&store);
+				store.reset_faults();
+				assert_eq!(
+					stored(&store, record_id()),
+					(Some((Some(0), PaymentStatus::Failed)), None)
+				);
+				assert!(released(&node, record_id()).is_empty());
+				assert!(node.fail_stop().is_none());
+			}
+
+			#[test]
+			fn a_build_settles_a_record_the_payment_cache_does_not_hold() {
+				let store = SharedBarrierTestStore::new();
+				plant(&store, Some(&outbound(PaymentStatus::Pending, Some(0))), Some(0));
+				for i in 0..=crate::config::PAYMENT_CACHE_CAPACITY.get() as u32 {
+					let mut id = [0xee; 32];
+					id[..4].copy_from_slice(&i.to_be_bytes());
+					let details = PaymentDetails::new(
+						PaymentId(id),
+						PaymentKind::Spontaneous { hash: PaymentHash(id), preimage: None },
+						Some(1),
+						None,
+						PaymentDirection::Inbound,
+						PaymentStatus::Succeeded,
+					);
+					write(
+						&store,
+						PAYMENTS,
+						PaymentId(id),
+						StoredPaymentDetails::new_unemitted(details).encode(),
+					);
+				}
+				let node = rebuild(&store);
+				assert_eq!(
+					stored(&store, record_id()),
+					(Some((Some(0), PaymentStatus::Failed)), None)
+				);
+				assert_eq!(released(&node, record_id()), vec![None]);
+			}
+
+			#[test]
+			fn a_reservation_a_fail_stop_strands_is_released_by_the_next_build_only() {
+				let Pair { payee, node, store } = pair(122);
+				let invoice = invoice_from(&payee);
+				let id = PaymentId(invoice.payment_hash().0);
+				let stopped = watch_stopped(&node);
+				let reserved = gate(&node.fail_stop.hooks.after_reserve);
+				let sending = send_in_thread(&node, &invoice);
+				arrive(&node, &reserved);
+				fail_a_write(&node.fail_stop);
+				reserved.1.notify_one();
+				assert_eq!(sending.join().unwrap(), Err(Error::FailStopped));
+				stopped.recv_timeout(DEADLINE).unwrap();
+				assert_eq!(node.start(), Err(Error::FailStopped));
+				assert_eq!(stored(&store, id), (Some((Some(0), PaymentStatus::Pending)), Some(0)));
+				drop(Arc::try_unwrap(node).ok().expect("the only handle"));
+
+				let node = rebuild_on(123, &store, None).unwrap();
+				assert_eq!(stored(&store, id), (Some((Some(0), PaymentStatus::Failed)), None));
+				assert_eq!(released(&node, id), vec![None]);
+			}
+
+			#[test]
+			fn a_send_across_stop_and_start_ends_its_own_reservation() {
+				let Pair { payee, node, store } = pair(124);
+				let invoice = invoice_from(&payee);
+				let id = PaymentId(invoice.payment_hash().0);
+				let reserved = gate(&node.fail_stop.hooks.after_reserve);
+				let sending = send_in_thread(&node, &invoice);
+				arrive(&node, &reserved);
+				node.stop().unwrap();
+				node.start().unwrap();
+				reserved.1.notify_one();
+				assert_eq!(sending.join().unwrap(), Err(Error::RouteNotFound));
+				assert_eq!(stored(&store, id), (Some((Some(0), PaymentStatus::Failed)), None));
+			}
+
+			/// Every key `store` holds, copied into a new store: a crash snapshot.
+			fn snapshot(store: &SharedBarrierTestStore) -> SharedBarrierTestStore {
+				let runtime = runtime();
+				let copy = SharedBarrierTestStore::new();
+				for (primary, secondary, key) in
+					runtime.block_on(store.inner.list_all_keys()).unwrap()
+				{
+					let bytes =
+						runtime.block_on(store.inner.read(&primary, &secondary, &key)).unwrap();
+					runtime.block_on(copy.inner.write(&primary, &secondary, &key, bytes)).unwrap();
+				}
+				copy
+			}
+
+			/// Copies `namespace` from `from` over `to`.
+			fn copy_namespace(
+				from: &SharedBarrierTestStore, to: &SharedBarrierTestStore, namespace: &str,
+			) {
+				let runtime = runtime();
+				for key in runtime.block_on(from.inner.list(namespace, "")).unwrap() {
+					let bytes = runtime.block_on(from.inner.read(namespace, "", &key)).unwrap();
+					runtime.block_on(to.inner.write(namespace, "", &key, bytes)).unwrap();
+				}
+			}
+
+			#[test]
+			fn a_build_keeps_a_reservation_the_restored_manager_lists() {
+				// `pair` builds the paying node from seed 127.
+				let Pair { node, store, .. } = pair(126);
+				let mut peer = Setup::new(128);
+				peer.listen = true;
+				let (peer, peer_address) = peer.build();
+				peer.start().unwrap();
+				node.connect(peer.node_id(), peer_address, false).unwrap();
+				let before = snapshot(&store);
+
+				node.bolt12_payment().initiate_refund(1_000, 3600, None, None, None).unwrap();
+				let payments = node.list_payments(None).unwrap().payments;
+				let [refund] = payments.as_slice() else { panic!("{:?}", payments) };
+				let id = refund.id;
+				node.stop().unwrap();
+				drop(Arc::try_unwrap(node).ok().expect("the only handle"));
+
+				// The manager written after the refund lists it, so the reservation stays (J0).
+				let rebuilt = rebuild_on(127, &store, None).unwrap();
+				assert_eq!(stored(&store, id), (Some((Some(0), PaymentStatus::Pending)), Some(0)));
+				assert!(released(&rebuilt, id).is_empty());
+				drop(rebuilt);
+
+				// A manager from before the refund does not, so the reservation is released.
+				copy_namespace(&store, &before, PAYMENTS);
+				copy_namespace(&store, &before, RESERVATIONS);
+				let stale = rebuild_on(127, &before, None).unwrap();
+				assert_eq!(stored(&before, id), (Some((Some(0), PaymentStatus::Failed)), None));
+				assert_eq!(released(&stale, id), vec![None]);
 			}
 		}
 	}

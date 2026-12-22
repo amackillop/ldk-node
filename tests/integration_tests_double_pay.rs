@@ -18,7 +18,7 @@ use common::{
 	expect_channel_ready_event, expect_payment_claimable_event, expect_payment_received_event,
 	expect_payment_successful_event, generate_blocks_and_wait, open_channel,
 	premine_and_distribute_funds, random_chain_source, random_config, setup_bitcoind_and_electrsd,
-	setup_node, TestNode,
+	setup_node, TestConfig, TestNode, TestStoreType,
 };
 use electrsd::{corepc_node::Node as BitcoinD, ElectrsD};
 use ldk_node::payment::PaymentStatus;
@@ -41,8 +41,15 @@ fn attempt_id(hash: &PaymentHash, attempt: u32) -> PaymentId {
 
 /// A payer with a 1M sat channel to a receiver that holds BOLT11 payments for manual claiming.
 async fn payer_and_holder(bitcoind: &BitcoinD, electrsd: &ElectrsD) -> (TestNode, TestNode) {
+	payer_and_holder_with_config(bitcoind, electrsd, random_config()).await
+}
+
+/// Like [`payer_and_holder`], with the payer built from `payer_config`.
+async fn payer_and_holder_with_config(
+	bitcoind: &BitcoinD, electrsd: &ElectrsD, payer_config: TestConfig,
+) -> (TestNode, TestNode) {
 	let chain_source = random_chain_source(bitcoind, electrsd);
-	let payer = setup_node(&chain_source, random_config());
+	let payer = setup_node(&chain_source, payer_config);
 	let mut config = random_config();
 	config.node_config.manually_handle_unknown_bolt11_payments = true;
 	let holder = setup_node(&chain_source, config);
@@ -206,6 +213,45 @@ async fn a_removed_success_ldk_still_lists_refuses_the_next_send() {
 		);
 		assert_eq!(payer.payment(&record_id).unwrap(), None);
 	}
+
+	payer.stop().unwrap();
+	holder.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_held_send_survives_a_rebuild_and_settles_once() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	// A store that outlives the node, to build the payer again from it.
+	let mut payer_config = random_config();
+	payer_config.store_type = TestStoreType::Sqlite;
+	let (payer, holder) =
+		payer_and_holder_with_config(&bitcoind, &electrsd, payer_config.clone()).await;
+
+	let preimage = PaymentPreimage([0x81; 32]);
+	let (hash, invoice) = held_invoice(&holder, preimage);
+	let record_id = PaymentId(hash.0);
+	payer.bolt11_payment().send_using_amount(&invoice, AMOUNT_MSAT, None).unwrap();
+	let (inbound_id, _) = expect_payment_claimable_event!(holder, hash, AMOUNT_MSAT);
+
+	// The build finds the attempt in the restored manager, and keeps its reservation (J0).
+	payer.stop().unwrap();
+	drop(payer);
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let payer = setup_node(&chain_source, payer_config);
+	assert_eq!(payer.payment(&record_id).unwrap().unwrap().status, PaymentStatus::Pending);
+	assert_eq!(
+		payer.bolt11_payment().send_using_amount(&invoice, AMOUNT_MSAT, None),
+		Err(NodeError::DuplicatePayment)
+	);
+
+	holder.bolt11_payment().claim_for_id(inbound_id, preimage).unwrap();
+	expect_payment_received_event!(holder, AMOUNT_MSAT);
+	expect_payment_successful_event!(payer, record_id, None);
+	assert_eq!(payer.payment(&record_id).unwrap().unwrap().status, PaymentStatus::Succeeded);
+	assert_eq!(
+		payer.bolt11_payment().send_using_amount(&invoice, AMOUNT_MSAT, None),
+		Err(NodeError::DuplicatePayment)
+	);
 
 	payer.stop().unwrap();
 	holder.stop().unwrap();

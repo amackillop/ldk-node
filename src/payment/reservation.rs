@@ -12,6 +12,7 @@
 //! may have reached LDK (J7). Only a release that proves no attempt is in flight or succeeded
 //! ends one (J0).
 
+use std::collections::HashSet;
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -25,7 +26,9 @@ use crate::data_store::{DataStore, KeepAllEntries, StorableObject};
 use crate::event::{Event, EventQueue};
 use crate::fail_stop::{FailStopCell, FailStopOperation};
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
-use crate::payment::attempt::{attempt_id, next_attempt, SendRefusal};
+use crate::payment::attempt::{
+	attempt_id, hand_off_id, is_outbound_lightning, next_attempt, SendRefusal,
+};
 use crate::payment::store::{
 	PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus, StoredPaymentDetails,
 };
@@ -280,6 +283,57 @@ pub(crate) fn may_end(record: Option<&StoredPaymentDetails>, attempt: u32, ended
 	}
 }
 
+/// What a build does with an open entry (r3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Reconcile {
+	/// The record is gone, or no longer Pending at the entry's attempt: the entry goes.
+	DropEntry,
+	/// LDK lists the attempt's hand-off ID, so it may be in flight or have succeeded (J0).
+	Keep,
+	/// LDK does not list the attempt: write `failed`, publish, then the entry goes.
+	Release { failed: StoredPaymentDetails, hash: Option<PaymentHash> },
+}
+
+/// Decides an open entry at build, against the IDs LDK's restored state lists (J0, J7).
+pub(crate) fn reconcile(
+	record: Option<&StoredPaymentDetails>, entry: &ReservationEntry, listed: &HashSet<PaymentId>,
+) -> Reconcile {
+	let reserved = record.filter(|record| {
+		is_outbound_lightning(record)
+			&& record.details.status == PaymentStatus::Pending
+			&& record.attempt == Some(entry.attempt)
+	});
+	let Some((record, hand_off)) =
+		reserved.and_then(|record| Some((record, hand_off_id(record, entry.attempt)?)))
+	else {
+		return Reconcile::DropEntry;
+	};
+	if listed.contains(&hand_off) {
+		return Reconcile::Keep;
+	}
+	let mut failed = record.clone();
+	failed.details.status = PaymentStatus::Failed;
+	let hash = match failed.details.kind {
+		PaymentKind::Bolt11 { hash, .. } | PaymentKind::Spontaneous { hash, .. } => Some(hash),
+		PaymentKind::Bolt12Offer { hash, .. } | PaymentKind::Bolt12Refund { hash, .. } => hash,
+		PaymentKind::Onchain { .. } => None,
+	};
+	Reconcile::Release { failed, hash }
+}
+
+/// The ID of each payment LDK lists, in any state.
+pub(crate) fn listed_ids(recent: &[RecentPaymentDetails]) -> HashSet<PaymentId> {
+	recent
+		.iter()
+		.map(|entry| match entry {
+			RecentPaymentDetails::Abandoned { payment_id, .. }
+			| RecentPaymentDetails::AwaitingInvoice { payment_id }
+			| RecentPaymentDetails::Fulfilled { payment_id, .. }
+			| RecentPaymentDetails::Pending { payment_id, .. } => *payment_id,
+		})
+		.collect()
+}
+
 pub(crate) struct ReservationIndex<L: Deref>(DataStore<ReservationEntry, L, KeepAllEntries>)
 where
 	L::Target: LdkLogger;
@@ -315,6 +369,10 @@ where
 				entry.attempt == attempt
 			})
 			.await
+	}
+
+	pub(crate) async fn entries(&self) -> Vec<ReservationEntry> {
+		self.0.list_filter(|_| true).await
 	}
 }
 
@@ -420,6 +478,37 @@ impl Reservations {
 			log_error!(self.logger, "Failed to end the reservation of payment {}: {}", id, e);
 		}
 		error
+	}
+
+	/// Settles every open entry against the `ChannelManager` this build just read (r3). Runs
+	/// only in the build, before any send through the node can begin (J5).
+	pub(crate) async fn reconcile(&self) -> Result<(), Error> {
+		let listed = listed_ids(&self.channel_manager.list_recent_payments());
+		for entry in self.index.entries().await {
+			let hash = self
+				.payment_store
+				.reconcile_entry(&entry, &listed, &self.index, &self.fail_stop)
+				.await?;
+			let Some(hash) = hash else { continue };
+			log_info!(
+				self.logger,
+				"Payment {} failed at attempt {}, which LDK does not list.",
+				entry.id,
+				entry.attempt
+			);
+			let event =
+				Event::PaymentFailed { payment_id: entry.id, payment_hash: hash, reason: None };
+			if let Err(e) = self.event_queue.add_event(event).await {
+				log_error!(
+					self.logger,
+					"Failed to publish the release of payment {}: {}",
+					entry.id,
+					e
+				);
+			}
+			self.end(entry.id, entry.attempt, Ended::Released).await?;
+		}
+		Ok(())
 	}
 
 	/// Ends the reservation of a send whose record left Pending at `attempt` (r2, `PaymentSent`).
@@ -654,5 +743,95 @@ mod tests {
 			listed_for(&recent, &HASH),
 			vec![Listed::Unresolved { payment_id: PaymentId([5; 32]) }]
 		);
+	}
+
+	fn entry(attempt: u32) -> ReservationEntry {
+		ReservationEntry { id: PaymentId(HASH.0), attempt }
+	}
+
+	fn failed(record: &StoredPaymentDetails) -> StoredPaymentDetails {
+		let mut failed = record.clone();
+		failed.details.status = PaymentStatus::Failed;
+		failed
+	}
+
+	#[test]
+	fn a_build_drops_an_entry_whose_record_left_its_attempt() {
+		let none = HashSet::new();
+		let stale = [
+			None,
+			Some(outbound(PaymentStatus::Failed, Some(1))),
+			Some(outbound(PaymentStatus::Succeeded, Some(1))),
+			Some(outbound(PaymentStatus::Pending, Some(2))),
+			Some(outbound(PaymentStatus::Pending, None)),
+			Some(record(PaymentDirection::Inbound, PaymentStatus::Pending, Some(1))),
+		];
+		for record in stale {
+			assert_eq!(reconcile(record.as_ref(), &entry(1), &none), Reconcile::DropEntry);
+		}
+		let mut onchain = outbound(PaymentStatus::Pending, Some(0));
+		onchain.details.kind = PaymentKind::Onchain {
+			txid: <bitcoin::Txid as bitcoin::hashes::Hash>::from_byte_array([1; 32]),
+			tx_type: None,
+			status: crate::payment::store::ConfirmationStatus::Unconfirmed,
+		};
+		assert_eq!(reconcile(Some(&onchain), &entry(0), &none), Reconcile::DropEntry);
+	}
+
+	#[test]
+	fn a_build_keeps_an_attempt_ldk_lists_and_releases_one_it_does_not() {
+		let pending = outbound(PaymentStatus::Pending, Some(1));
+		let listed: HashSet<_> = [attempt_id(&HASH, 1)].into_iter().collect();
+		assert_eq!(reconcile(Some(&pending), &entry(1), &listed), Reconcile::Keep);
+
+		// Another attempt's ID listed proves nothing about this one.
+		let other: HashSet<_> = [attempt_id(&HASH, 0)].into_iter().collect();
+		let release = Reconcile::Release { failed: failed(&pending), hash: Some(HASH) };
+		assert_eq!(reconcile(Some(&pending), &entry(1), &other), release);
+		assert_eq!(reconcile(Some(&pending), &entry(1), &HashSet::new()), release);
+	}
+
+	#[test]
+	fn a_bolt12_attempt_is_listed_under_its_record_id() {
+		let mut refund = outbound(PaymentStatus::Pending, Some(0));
+		refund.details.kind = PaymentKind::Bolt12Refund {
+			hash: None,
+			preimage: None,
+			secret: None,
+			payer_note: None,
+			quantity: None,
+		};
+		let listed: HashSet<_> = [refund.details.id].into_iter().collect();
+		assert_eq!(reconcile(Some(&refund), &entry(0), &listed), Reconcile::Keep);
+		assert_eq!(
+			reconcile(Some(&refund), &entry(0), &HashSet::new()),
+			Reconcile::Release { failed: failed(&refund), hash: None }
+		);
+	}
+
+	#[test]
+	fn every_state_ldk_lists_a_payment_in_counts_as_listed() {
+		let recent = [
+			RecentPaymentDetails::AwaitingInvoice { payment_id: PaymentId([1; 32]) },
+			RecentPaymentDetails::Pending {
+				payment_id: PaymentId([2; 32]),
+				payment_hash: HASH,
+				total_msat: 1,
+				pending_fee_msat: None,
+				is_probe: false,
+			},
+			RecentPaymentDetails::Fulfilled {
+				payment_id: PaymentId([3; 32]),
+				payment_hash: None,
+				fee_paid_msat: None,
+			},
+			RecentPaymentDetails::Abandoned {
+				payment_id: PaymentId([4; 32]),
+				payment_hash: HASH,
+				is_probe: false,
+			},
+		];
+		let expected: HashSet<_> = (1..=4).map(|byte| PaymentId([byte; 32])).collect();
+		assert_eq!(listed_ids(&recent), expected);
 	}
 }

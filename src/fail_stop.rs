@@ -32,6 +32,8 @@ pub enum FailStopOperation {
 	PaymentFailedWrite,
 	/// The write that records a send as succeeded after LDK reported it.
 	PaymentSentWrite,
+	/// The build's write that records as failed an attempt LDK does not list.
+	ReconcileWrite,
 	/// A removal's delete of a send's record, after its tombstone was written.
 	RecordDelete,
 	/// The write that records as succeeded a send LDK lists as fulfilled but the record does
@@ -77,6 +79,7 @@ impl fmt::Display for FailStopOperation {
 			Self::IndexWrite => "reservation index write",
 			Self::PaymentFailedWrite => "payment failure write",
 			Self::PaymentSentWrite => "payment success write",
+			Self::ReconcileWrite => "build reconcile write",
 			Self::RecordDelete => "payment record delete",
 			Self::RepairWrite => "payment repair write",
 			Self::ReserveWrite => "reservation write",

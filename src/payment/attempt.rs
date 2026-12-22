@@ -41,7 +41,7 @@ pub(crate) fn current_attempt(record: &StoredPaymentDetails) -> u32 {
 }
 
 /// The ID attempt `attempt` of `record` was handed off under, or `None` if it has no such attempt.
-fn hand_off_id(record: &StoredPaymentDetails, attempt: u32) -> Option<PaymentId> {
+pub(crate) fn hand_off_id(record: &StoredPaymentDetails, attempt: u32) -> Option<PaymentId> {
 	match &record.details.kind {
 		PaymentKind::Bolt11 { hash, .. } | PaymentKind::Spontaneous { hash, .. } => {
 			Some(attempt_id(hash, attempt))
@@ -77,7 +77,7 @@ pub(crate) fn plan_removal(record: &StoredPaymentDetails) -> RemovalPlan {
 	}
 }
 
-fn is_outbound_lightning(record: &StoredPaymentDetails) -> bool {
+pub(crate) fn is_outbound_lightning(record: &StoredPaymentDetails) -> bool {
 	record.details.direction == PaymentDirection::Outbound
 		&& record.details.kind.is_lightning_payment()
 }

@@ -224,6 +224,14 @@ pub enum BuildError {
 	///
 	/// [`KVStore`]: lightning::util::persist::KVStore
 	WriteFailed,
+	/// A payment write the build made to settle an earlier session's sends has no known outcome.
+	/// A new build decides again from the store.
+	#[cfg(not(feature = "uniffi"))]
+	PaymentWriteFailed(crate::FailStop),
+	/// A payment write the build made to settle an earlier session's sends has no known outcome.
+	/// A new build decides again from the store.
+	#[cfg(feature = "uniffi")]
+	PaymentWriteFailed,
 	/// We failed to access the given `storage_dir_path`.
 	StoragePathAccessFailed,
 	/// We failed to setup our [`KVStore`].
@@ -289,6 +297,10 @@ impl fmt::Display for BuildError {
 			Self::RuntimeSetupFailed => write!(f, "Failed to setup a runtime."),
 			Self::ReadFailed => write!(f, "Failed to read from store."),
 			Self::WriteFailed => write!(f, "Failed to write to store."),
+			#[cfg(not(feature = "uniffi"))]
+			Self::PaymentWriteFailed(stop) => write!(f, "A payment write has no known outcome: {}", stop),
+			#[cfg(feature = "uniffi")]
+			Self::PaymentWriteFailed => write!(f, "A payment write has no known outcome."),
 			Self::StoragePathAccessFailed => write!(f, "Failed to access the given storage path."),
 			Self::KVStoreSetupFailed => write!(f, "Failed to setup KVStore."),
 			Self::KVStoreAlreadyInUse => write!(f, "KVStore is already in use by another node."),
@@ -333,7 +345,15 @@ impl fmt::Display for BuildError {
 	}
 }
 
-impl std::error::Error for BuildError {}
+impl std::error::Error for BuildError {
+	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		match self {
+			#[cfg(not(feature = "uniffi"))]
+			Self::PaymentWriteFailed(stop) => Some(stop),
+			_ => None,
+		}
+	}
+}
 
 /// A builder for an [`Node`] instance, allowing to set some configuration and module choices from
 /// the getgo.
@@ -351,6 +371,20 @@ impl std::error::Error for BuildError {}
 /// - [`build_with_fs_store`] uses a filesystem-based store.
 /// - [`build_with_vss_store`] and variants use a [VSS] remote store (**experimental**).
 /// - [`build_with_store`] allows providing a custom [`PaginatedKVStore`] implementation.
+///
+/// ### One writer
+///
+/// A built [`Node`] must be its store's only writer, from the build's first read until the node
+/// is retired for good, its handles and detached work included. Every write and delete an
+/// earlier instance made, whether it was stopped, dropped, never started or failed to build,
+/// must be visible to the build or never commit, and the build must read the store fresh. A
+/// lock held for the life of the process meets this only for a local store: a write a remote
+/// store accepted before the process exited can still commit, so the server must fence the old
+/// session.
+///
+/// After a write or remove reports an error or is abandoned, what the store shows must equal
+/// what it has made durable before the next build reads it, so the build sees only what
+/// survives a crash. The build settles an earlier session's sends from what it reads.
 ///
 /// ### Logging
 ///
@@ -819,6 +853,8 @@ impl NodeBuilder {
 
 	/// Builds a [`Node`] instance with a [`SqliteStore`] backend and according to the options
 	/// previously configured.
+	///
+	/// The store must have this node as its only writer; see [One writer](#one-writer).
 	#[cfg(feature = "storage-sqlite")]
 	pub fn build(&self, node_entropy: NodeEntropy) -> Result<Node, BuildError> {
 		let logger = setup_logger(&self.log_writer_config, &self.config)?;
@@ -839,6 +875,8 @@ impl NodeBuilder {
 
 	/// Builds a [`Node`] instance with a [PostgreSQL] backend and according to the options
 	/// previously configured.
+	///
+	/// The store must have this node as its only writer; see [One writer](#one-writer).
 	///
 	/// Connects to the PostgreSQL database at the given `connection_string`, e.g.,
 	/// `"postgres://user:password@localhost/ldk_db"`.
@@ -898,6 +936,8 @@ impl NodeBuilder {
 	/// Builds a [`Node`] instance with a [`FilesystemStoreV2`] backend and according to the options
 	/// previously configured.
 	///
+	/// The store must have this node as its only writer; see [One writer](#one-writer).
+	///
 	/// If the storage directory contains data from a v1 filesystem store, it will be
 	/// automatically migrated to the v2 format.
 	///
@@ -915,6 +955,8 @@ impl NodeBuilder {
 
 	/// Builds a [`Node`] instance with a [VSS] backend and according to the options
 	/// previously configured.
+	///
+	/// The store must have this node as its only writer; see [One writer](#one-writer).
 	///
 	/// Uses a simple authentication scheme proving knowledge of a secret key.
 	///
@@ -946,6 +988,8 @@ impl NodeBuilder {
 
 	/// Builds a [`Node`] instance with a [VSS] backend and according to the options
 	/// previously configured.
+	///
+	/// The store must have this node as its only writer; see [One writer](#one-writer).
 	///
 	/// Uses [LNURL-auth] based authentication scheme as default method for authentication/authorization.
 	///
@@ -983,6 +1027,8 @@ impl NodeBuilder {
 	/// Builds a [`Node`] instance with a [VSS] backend and according to the options
 	/// previously configured.
 	///
+	/// The store must have this node as its only writer; see [One writer](#one-writer).
+	///
 	/// Uses [`FixedHeaders`] as default method for authentication/authorization.
 	///
 	/// Given `fixed_headers` are included as it is in all the requests made to VSS.
@@ -1010,6 +1056,8 @@ impl NodeBuilder {
 	/// Builds a [`Node`] instance with a [VSS] backend and according to the options
 	/// previously configured.
 	///
+	/// The store must have this node as its only writer; see [One writer](#one-writer).
+	///
 	/// Given `header_provider` is used to attach headers to every request made
 	/// to VSS.
 	///
@@ -1033,6 +1081,8 @@ impl NodeBuilder {
 	}
 
 	/// Builds a [`Node`] instance according to the options previously configured.
+	///
+	/// The store must have this node as its only writer; see [One writer](#one-writer).
 	pub fn build_with_store<S: PaginatedKVStore + Send + Sync + 'static>(
 		&self, node_entropy: NodeEntropy, kv_store: S,
 	) -> Result<Node, BuildError> {
@@ -1109,6 +1159,20 @@ impl NodeBuilder {
 /// - [`build_with_fs_store`] uses a filesystem-based store.
 /// - [`build_with_vss_store`] and variants use a [VSS] remote store (**experimental**).
 /// - [`build_with_store`] allows providing a custom [`PaginatedKVStore`] implementation.
+///
+/// ### One writer
+///
+/// A built [`Node`] must be its store's only writer, from the build's first read until the node
+/// is retired for good, its handles and detached work included. Every write and delete an
+/// earlier instance made, whether it was stopped, dropped, never started or failed to build,
+/// must be visible to the build or never commit, and the build must read the store fresh. A
+/// lock held for the life of the process meets this only for a local store: a write a remote
+/// store accepted before the process exited can still commit, so the server must fence the old
+/// session.
+///
+/// After a write or remove reports an error or is abandoned, what the store shows must equal
+/// what it has made durable before the next build reads it, so the build sees only what
+/// survives a crash. The build settles an earlier session's sends from what it reads.
 ///
 /// ### Logging
 ///
@@ -1452,6 +1516,8 @@ impl Builder {
 impl Builder {
 	/// Builds a [`Node`] instance with a [`SqliteStore`] backend and according to the options
 	/// previously configured.
+	///
+	/// The store must have this node as its only writer; see [One writer](#one-writer).
 	pub fn build(&self, node_entropy: Arc<NodeEntropy>) -> Result<Arc<Node>, BuildError> {
 		self.inner.read().expect("lock").build(*node_entropy).map(Arc::new)
 	}
@@ -1462,6 +1528,8 @@ impl Builder {
 impl Builder {
 	/// Builds a [`Node`] instance with a [PostgreSQL] backend and according to the options
 	/// previously configured.
+	///
+	/// The store must have this node as its only writer; see [One writer](#one-writer).
 	///
 	/// Connects to the PostgreSQL database at the given `connection_string`, e.g.,
 	/// `"postgres://user:password@localhost/ldk_db"`.
@@ -1516,6 +1584,8 @@ impl Builder {
 impl Builder {
 	/// Builds a [`Node`] instance with a [`FilesystemStoreV2`] backend and according to the options
 	/// previously configured.
+	///
+	/// The store must have this node as its only writer; see [One writer](#one-writer).
 	pub fn build_with_fs_store(
 		&self, node_entropy: Arc<NodeEntropy>,
 	) -> Result<Arc<Node>, BuildError> {
@@ -1528,6 +1598,8 @@ impl Builder {
 impl Builder {
 	/// Builds a [`Node`] instance with a [VSS] backend and according to the options
 	/// previously configured.
+	///
+	/// The store must have this node as its only writer; see [One writer](#one-writer).
 	///
 	/// Uses a simple authentication scheme proving knowledge of a secret key.
 	///
@@ -1556,6 +1628,8 @@ impl Builder {
 
 	/// Builds a [`Node`] instance with a [VSS] backend and according to the options
 	/// previously configured.
+	///
+	/// The store must have this node as its only writer; see [One writer](#one-writer).
 	///
 	/// Uses [LNURL-auth] based authentication scheme as default method for authentication/authorization.
 	///
@@ -1596,6 +1670,8 @@ impl Builder {
 	/// Builds a [`Node`] instance with a [VSS] backend and according to the options
 	/// previously configured.
 	///
+	/// The store must have this node as its only writer; see [One writer](#one-writer).
+	///
 	/// Uses [`FixedHeaders`] as default method for authentication/authorization.
 	///
 	/// Given `fixed_headers` are included as it is in all the requests made to VSS.
@@ -1618,6 +1694,8 @@ impl Builder {
 
 	/// Builds a [`Node`] instance with a [VSS] backend and according to the options
 	/// previously configured.
+	///
+	/// The store must have this node as its only writer; see [One writer](#one-writer).
 	///
 	/// Given `header_provider` is used to attach headers to every request made
 	/// to VSS.
@@ -1643,6 +1721,8 @@ impl Builder {
 #[cfg(feature = "uniffi")]
 impl ArcedNodeBuilder {
 	/// Builds a [`Node`] instance according to the options previously configured.
+	///
+	/// The store must have this node as its only writer; see [One writer](#one-writer).
 	// Note that the generics here don't actually work for Uniffi, but we don't currently expose
 	// this so its not needed.
 	pub fn build_with_store<S: PaginatedKVStore + Send + Sync + 'static>(
@@ -2867,6 +2947,16 @@ fn build_with_store_internal(
 		Arc::clone(&fail_stop),
 		Arc::clone(&logger),
 	));
+	if let Err(e) = runtime.block_on(reservations.reconcile()) {
+		log_error!(logger, "Failed to settle the payment reservations: {}", e);
+		return Err(match fail_stop.get() {
+			#[cfg(not(feature = "uniffi"))]
+			Some(stop) => BuildError::PaymentWriteFailed(stop.clone()),
+			#[cfg(feature = "uniffi")]
+			Some(_) => BuildError::PaymentWriteFailed,
+			None => BuildError::ReadFailed,
+		});
+	}
 
 	Ok(Node {
 		runtime,

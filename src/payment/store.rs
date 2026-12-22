@@ -31,8 +31,8 @@ use crate::fail_stop::{FailStopCell, FailStopOperation};
 use crate::logger::{LdkLogger, Logger};
 use crate::payment::attempt::{plan_removal, RemovalPlan};
 use crate::payment::reservation::{
-	decide_reserve, listed_for, may_end, Ended, RepairTemplate, ReservationIndex, ReserveDecision,
-	ReserveOutcome,
+	decide_reserve, listed_for, may_end, reconcile, Ended, Reconcile, RepairTemplate,
+	ReservationEntry, ReservationIndex, ReserveDecision, ReserveOutcome,
 };
 use crate::payment::tombstone::TombstoneStore;
 use crate::types::DynStore;
@@ -515,6 +515,33 @@ where
 			})
 			.await?;
 		Ok(removed)
+	}
+
+	/// Settles `entry` at build (r3): drops a stale one, keeps one whose attempt LDK lists, and
+	/// otherwise writes Failed over its Pending record. Returns `Some(hash)` when it wrote Failed,
+	/// leaving the entry for the caller to end after it publishes (J6).
+	pub(crate) async fn reconcile_entry(
+		&self, entry: &ReservationEntry, listed: &std::collections::HashSet<PaymentId>,
+		index: &ReservationIndex<L>, fail_stop: &FailStopCell,
+	) -> Result<Option<Option<PaymentHash>>, Error> {
+		let mut released = None;
+		let released_ref = &mut released;
+		self.0
+			.mutate_with_guarded(&entry.id, fail_stop, entry.id, |current| async move {
+				match reconcile(current.as_ref(), entry, listed) {
+					Reconcile::DropEntry => {
+						index.close(entry.id, entry.attempt, fail_stop).await?;
+						Ok(None)
+					},
+					Reconcile::Keep => Ok(None),
+					Reconcile::Release { failed, hash } => {
+						*released_ref = Some(hash);
+						Ok(Some((failed, FailStopOperation::ReconcileWrite)))
+					},
+				}
+			})
+			.await?;
+		Ok(released)
 	}
 
 	/// Removes the record under `id`. A finished outbound Lightning send leaves its tombstone,
