@@ -161,6 +161,9 @@ pub(crate) struct TestHooks {
 	pub(crate) before_end_reservation: std::sync::Mutex<Option<Gate>>,
 	/// Counts the sends handed to LDK.
 	pub(crate) hand_offs: std::sync::atomic::AtomicUsize,
+	/// Sent to by a healthy node's drop before it stops the node, which then waits to receive.
+	pub(crate) before_drop_stop:
+		std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, Receiver<()>)>>,
 }
 
 /// A pause: notified on arrival, then waits to be released.

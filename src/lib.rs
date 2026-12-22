@@ -3555,7 +3555,18 @@ impl Drop for Node {
 		if self.fail_stop.is_set() {
 			return;
 		}
+		#[cfg(test)]
+		if let Some((arrived, release)) =
+			self.fail_stop.hooks.before_drop_stop.lock().expect("lock").take()
+		{
+			let _ = arrived.send(());
+			let _ = release.recv();
+		}
 		let _ = self.stop();
+		// A stop that found the cause left the shutdown to the stop task, which retiring ends.
+		if self.fail_stop.is_set() {
+			return;
+		}
 		self.fail_stop.retire();
 	}
 }
@@ -4325,6 +4336,45 @@ mod fail_stop_tests {
 		let cell = Arc::clone(&node.fail_stop);
 		drop(node);
 		wait_until("the stop task releases the peer manager", || peer_manager.strong_count() == 0);
+		drop(cell);
+	}
+
+	#[test]
+	fn a_cause_set_while_a_drop_stops_the_node_leaves_the_shutdown_to_the_stop_task() {
+		let (entered_tx, entered) = channel();
+		let (release_handler, handler_released) = channel::<()>();
+		let gate = Mutex::new(Some((entered_tx, handler_released)));
+		let mut setup = Setup::new(150);
+		setup.handler = Some(Box::new(move |_: &FailStop| {
+			if let Some((entered, released)) = gate.lock().unwrap().take() {
+				entered.send(()).unwrap();
+				let _ = released.recv();
+			}
+		}));
+		let (node, _) = setup.build();
+		node.start().unwrap();
+		let stopped = watch_stopped(&node);
+		let is_running = Arc::clone(&node.is_running);
+		let cell = Arc::clone(&node.fail_stop);
+		let (drop_arrived_tx, drop_arrived) = channel();
+		let (release_drop, drop_released) = channel();
+		*cell.hooks.before_drop_stop.lock().unwrap() = Some((drop_arrived_tx, drop_released));
+
+		let dropping = std::thread::spawn(move || drop(node));
+		drop_arrived.recv_timeout(DEADLINE).unwrap();
+		// The cause is set while the drop waits, and the handler holds the wake back.
+		let failing = {
+			let cell = Arc::clone(&cell);
+			std::thread::spawn(move || fail_a_write(&cell))
+		};
+		entered.recv_timeout(DEADLINE).unwrap();
+		release_drop.send(()).unwrap();
+		dropping.join().unwrap();
+
+		release_handler.send(()).unwrap();
+		failing.join().unwrap();
+		stopped.recv_timeout(DEADLINE).expect("the stop task was retired");
+		assert!(!*is_running.read().unwrap());
 		drop(cell);
 	}
 
