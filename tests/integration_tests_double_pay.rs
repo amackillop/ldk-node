@@ -7,6 +7,8 @@
 
 //! A payment that must not be sent twice: numbered attempts of one record.
 
+#![cfg(not(feature = "uniffi"))]
+
 mod common;
 
 use std::time::Duration;

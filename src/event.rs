@@ -5760,9 +5760,12 @@ pub(crate) mod tests {
 				builder.set_log_facade_logger();
 			},
 		}
+		#[cfg(not(feature = "uniffi"))]
 		if let Some(handler) = fail_stop_handler {
 			builder.set_fail_stop_handler(handler);
 		}
+		#[cfg(feature = "uniffi")]
+		assert!(fail_stop_handler.is_none(), "ArcedNodeBuilder takes no fail-stop handler");
 		#[cfg(not(feature = "uniffi"))]
 		let entropy = NodeEntropy::from_seed_bytes([42; 64]);
 		#[cfg(feature = "uniffi")]
@@ -8246,7 +8249,6 @@ pub(crate) mod tests {
 		}
 	}
 
-	#[cfg(not(feature = "uniffi"))]
 	mod failure_reasons {
 		use bitcoin::hashes::sha256::Hash as Sha256;
 		use bitcoin::hashes::Hash;
@@ -8505,6 +8507,7 @@ pub(crate) mod tests {
 		}
 	}
 
+	#[cfg(not(feature = "uniffi"))]
 	mod fail_stop_events {
 		use std::sync::atomic::AtomicBool;
 
