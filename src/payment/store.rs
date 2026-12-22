@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::{BlockHash, Txid};
+use lightning::events::PaymentFailureReason;
 use lightning::ln::channelmanager::{PaymentId, RecentPaymentDetails};
 use lightning::ln::msgs::DecodeError;
 use lightning::ln::types::ChannelId;
@@ -120,6 +121,7 @@ impl PaymentDetails {
 // Fork-private odd TLVs so an upstream field taking 11 or 13 cannot be misread on rebase.
 const EMITTED_CLAIM_IDS_TLV_TYPE: u64 = 1_000_001;
 const ATTEMPT_TLV_TYPE: u64 = 1_000_003;
+const FAILURE_REASON_TLV_TYPE: u64 = 1_000_005;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StoredPaymentDetails {
@@ -128,24 +130,32 @@ pub(crate) struct StoredPaymentDetails {
 	/// The outbound Lightning attempt this record holds; see [`crate::payment::attempt`].
 	/// `None` on a record written before attempts were numbered, which counts as attempt 0.
 	pub(crate) attempt: Option<u32>,
+	/// Why the attempt failed, written with the Failed transition and cleared by a new attempt.
+	pub(crate) failure_reason: Option<PaymentFailureReason>,
 }
 
 impl StoredPaymentDetails {
 	pub(crate) fn new_unemitted(details: PaymentDetails) -> Self {
-		Self { details, emitted_claim_ids: Vec::new(), attempt: None }
+		Self { details, emitted_claim_ids: Vec::new(), attempt: None, failure_reason: None }
 	}
 
 	pub(crate) fn new_with_emitted_claim(details: PaymentDetails, claim_id: PaymentId) -> Self {
-		Self { details, emitted_claim_ids: vec![claim_id], attempt: None }
+		Self { details, emitted_claim_ids: vec![claim_id], attempt: None, failure_reason: None }
 	}
 
 	pub(crate) fn new_attempt(details: PaymentDetails, attempt: u32) -> Self {
-		Self { details, emitted_claim_ids: Vec::new(), attempt: Some(attempt) }
+		Self {
+			details,
+			emitted_claim_ids: Vec::new(),
+			attempt: Some(attempt),
+			failure_reason: None,
+		}
 	}
 }
 
 fn write_payment_details_tlv<W: lightning::util::ser::Writer>(
-	details: &PaymentDetails, emitted_claim_ids: &[PaymentId], attempt: Option<u32>, writer: &mut W,
+	details: &PaymentDetails, emitted_claim_ids: &[PaymentId], attempt: Option<u32>,
+	failure_reason: Option<PaymentFailureReason>, writer: &mut W,
 ) -> Result<(), lightning::io::Error> {
 	// Pending BOLT11 amounts have historically been gross on disk. Keep that encoding
 	// so reads can always subtract the fee exactly once, including after a restart.
@@ -172,7 +182,8 @@ fn write_payment_details_tlv<W: lightning::util::ser::Writer>(
 		(8, details.direction, required),
 		(10, details.status, required),
 		(EMITTED_CLAIM_IDS_TLV_TYPE, *emitted_claim_ids, optional_vec),
-		(ATTEMPT_TLV_TYPE, attempt, option)
+		(ATTEMPT_TLV_TYPE, attempt, option),
+		(FAILURE_REASON_TLV_TYPE, failure_reason, upgradable_option)
 	});
 	Ok(())
 }
@@ -193,7 +204,8 @@ fn read_payment_details_tlv<R: lightning::io::Read>(
 		(8, direction, required),
 		(10, status, required),
 		(EMITTED_CLAIM_IDS_TLV_TYPE, emitted_claim_ids, optional_vec),
-		(ATTEMPT_TLV_TYPE, attempt, option)
+		(ATTEMPT_TLV_TYPE, attempt, option),
+		(FAILURE_REASON_TLV_TYPE, failure_reason, upgradable_option)
 	});
 
 	let id: PaymentId = id.0.ok_or(DecodeError::InvalidValue)?;
@@ -253,6 +265,7 @@ fn read_payment_details_tlv<R: lightning::io::Read>(
 		details,
 		emitted_claim_ids: emitted_claim_ids.unwrap_or_default(),
 		attempt,
+		failure_reason,
 	})
 }
 
@@ -260,7 +273,7 @@ impl Writeable for PaymentDetails {
 	fn write<W: lightning::util::ser::Writer>(
 		&self, writer: &mut W,
 	) -> Result<(), lightning::io::Error> {
-		write_payment_details_tlv(self, &[], None, writer)
+		write_payment_details_tlv(self, &[], None, None, writer)
 	}
 }
 
@@ -274,7 +287,13 @@ impl Writeable for StoredPaymentDetails {
 	fn write<W: lightning::util::ser::Writer>(
 		&self, writer: &mut W,
 	) -> Result<(), lightning::io::Error> {
-		write_payment_details_tlv(&self.details, &self.emitted_claim_ids, self.attempt, writer)
+		write_payment_details_tlv(
+			&self.details,
+			&self.emitted_claim_ids,
+			self.attempt,
+			self.failure_reason,
+			writer,
+		)
 	}
 }
 
@@ -309,6 +328,40 @@ impl UpdatableObject for StoredPaymentDetails {
 
 	fn to_update(&self) -> Self::Update {
 		self.details.to_update()
+	}
+}
+
+/// Why a failed outbound Lightning payment failed, as far as the node recorded it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureProvenance {
+	/// The payment failed before this node recorded reasons, so it has none.
+	Legacy,
+	/// The reason the node recorded with the failure: LDK's, or `None` where LDK gave none,
+	/// such as for an attempt LDK never received.
+	Recorded(Option<PaymentFailureReason>),
+}
+
+/// A payment's details, and why it failed, from one read of its record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaymentRecord {
+	/// The payment's details, as [`Node::payment`] returns them.
+	///
+	/// [`Node::payment`]: crate::Node::payment
+	pub details: PaymentDetails,
+	/// `Some` exactly when the payment is a failed outbound Lightning payment.
+	pub failure: Option<FailureProvenance>,
+}
+
+impl From<StoredPaymentDetails> for PaymentRecord {
+	fn from(stored: StoredPaymentDetails) -> Self {
+		let failed = stored.details.direction == PaymentDirection::Outbound
+			&& stored.details.kind.is_lightning_payment()
+			&& stored.details.status == PaymentStatus::Failed;
+		let failure = failed.then(|| match stored.attempt {
+			None => FailureProvenance::Legacy,
+			Some(_) => FailureProvenance::Recorded(stored.failure_reason),
+		});
+		Self { details: stored.details, failure }
 	}
 }
 
@@ -370,6 +423,7 @@ where
 						.map(|stored| stored.emitted_claim_ids.clone())
 						.unwrap_or_default(),
 					attempt: existing.and_then(|stored| stored.attempt),
+					failure_reason: existing.and_then(|stored| stored.failure_reason),
 				})
 			})
 			.await?;
@@ -401,10 +455,12 @@ where
 				let preserved =
 					existing.map(|stored| stored.emitted_claim_ids.clone()).unwrap_or_default();
 				let attempt = existing.and_then(|stored| stored.attempt);
+				let failure_reason = existing.and_then(|stored| stored.failure_reason);
 				f(existing.map(|stored| &stored.details)).map(|details| StoredPaymentDetails {
 					details,
 					emitted_claim_ids: preserved,
 					attempt,
+					failure_reason,
 				})
 			})
 			.await
@@ -476,10 +532,11 @@ where
 		Ok(outcome.expect("the reserve closure ran"))
 	}
 
-	/// Writes Failed over the record only while it is Pending at `attempt` (r1), and returns
-	/// whether it did. A payment-path write (J11).
+	/// Writes Failed with `reason` over the record only while it is Pending at `attempt` (r1), and
+	/// returns whether it did. A payment-path write (J11).
 	pub(crate) async fn roll_back(
-		&self, id: &PaymentId, attempt: u32, fail_stop: &FailStopCell,
+		&self, id: &PaymentId, attempt: u32, reason: Option<PaymentFailureReason>,
+		fail_stop: &FailStopCell,
 	) -> Result<bool, Error> {
 		let written = self
 			.0
@@ -490,6 +547,7 @@ where
 				pending_at_attempt.then(|| {
 					let mut failed = current.clone();
 					failed.details.status = PaymentStatus::Failed;
+					failed.failure_reason = reason;
 					failed
 				})
 			})
@@ -1697,6 +1755,42 @@ mod bounded_cache_tests {
 		)
 	}
 
+	#[test]
+	fn a_record_names_a_failure_only_for_a_failed_outbound_lightning_payment() {
+		let reason = Some(PaymentFailureReason::RouteNotFound);
+		let record = |direction, status, attempt| {
+			let mut details = bolt11_payment(9);
+			details.direction = direction;
+			details.status = status;
+			let stored = StoredPaymentDetails {
+				attempt,
+				failure_reason: reason,
+				..StoredPaymentDetails::new_unemitted(details)
+			};
+			PaymentRecord::from(stored).failure
+		};
+		use PaymentDirection::{Inbound, Outbound};
+		use PaymentStatus::{Failed, Pending, Succeeded};
+		assert_eq!(record(Outbound, Failed, Some(2)), Some(FailureProvenance::Recorded(reason)));
+		assert_eq!(record(Outbound, Failed, None), Some(FailureProvenance::Legacy));
+		assert_eq!(record(Outbound, Pending, Some(2)), None);
+		assert_eq!(record(Outbound, Succeeded, Some(2)), None);
+		assert_eq!(record(Inbound, Failed, Some(2)), None);
+
+		let mut onchain = bolt11_payment(9);
+		onchain.kind = PaymentKind::Onchain {
+			txid: <bitcoin::Txid as bitcoin::hashes::Hash>::from_byte_array([9; 32]),
+			status: ConfirmationStatus::Unconfirmed,
+			tx_type: None,
+		};
+		onchain.status = Failed;
+		let stored = StoredPaymentDetails {
+			attempt: Some(0),
+			..StoredPaymentDetails::new_unemitted(onchain)
+		};
+		assert_eq!(PaymentRecord::from(stored).failure, None);
+	}
+
 	#[tokio::test]
 	async fn evicted_payments_survive_a_round_trip_through_the_store() {
 		// A bounded store hands back objects it deserialized rather than ones it kept, so every
@@ -1856,6 +1950,7 @@ mod bounded_cache_tests {
 			details: succeeded_inbound.clone(),
 			emitted_claim_ids: vec![claim_1, claim_2],
 			attempt: Some(3),
+			failure_reason: Some(PaymentFailureReason::RouteNotFound),
 		};
 		let encoded_multi = stored_multi.encode();
 		assert_eq!(
@@ -1863,8 +1958,8 @@ mod bounded_cache_tests {
 			stored_multi
 		);
 
-		// Pre-v0.8 reader skips unknown odd TLVs 1_000_001 and 1_000_003 and re-encoding
-		// drops them cleanly.
+		// Pre-v0.8 reader skips unknown odd TLVs 1_000_001, 1_000_003 and 1_000_005 and
+		// re-encoding drops them cleanly.
 		let old_read =
 			<ldk_node_070::payment::PaymentDetails as ldk_node_070::lightning::util::ser::Readable>::read(
 				&mut encoded_multi.as_slice(),
@@ -1879,6 +1974,7 @@ mod bounded_cache_tests {
 		assert_eq!(downgraded.details.status, PaymentStatus::Succeeded);
 		assert!(downgraded.emitted_claim_ids.is_empty());
 		assert_eq!(downgraded.attempt, None);
+		assert_eq!(downgraded.failure_reason, None);
 
 		let reads = Arc::new(AtomicUsize::new(0));
 		let kv_store: Arc<DynStore> = Arc::new(DynStoreWrapper(CountingStore {

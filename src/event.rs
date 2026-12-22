@@ -61,7 +61,7 @@ use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger
 use crate::payment::asynchronous::om_mailbox::OnionMessageMailbox;
 use crate::payment::asynchronous::static_invoice_store::StaticInvoiceStore;
 use crate::payment::attempt::{
-	bind_failure, bind_success, locate, FailureBinding, Located, SuccessBinding,
+	bind_failure, bind_success, current_attempt, locate, FailureBinding, Located, SuccessBinding,
 };
 use crate::payment::forwarding_store::{ForwardRecord, ForwardingStore};
 use crate::payment::inbound_hash_index::InboundPaymentHashIndex;
@@ -2554,6 +2554,7 @@ where
 							amount_msat = current.details.amount_msat;
 							ended_attempt = current.attempt;
 							let mut updated = current.clone();
+							updated.failure_reason = None;
 							let update = PaymentDetailsUpdate {
 								hash: Some(Some(payment_hash)),
 								preimage: Some(Some(payment_preimage)),
@@ -2667,7 +2668,12 @@ where
 								status: Some(PaymentStatus::Failed),
 								..PaymentDetailsUpdate::new(record_id)
 							};
-							updated.details.update(update).then_some(updated)
+							let details_changed = updated.details.update(update);
+							let recorded =
+								updated.attempt.is_some() && updated.failure_reason == reason;
+							updated.attempt = Some(current_attempt(current));
+							updated.failure_reason = reason;
+							(details_changed || !recorded).then_some(updated)
 						},
 					)
 					.await
@@ -8241,6 +8247,264 @@ pub(crate) mod tests {
 	}
 
 	#[cfg(not(feature = "uniffi"))]
+	mod failure_reasons {
+		use bitcoin::hashes::sha256::Hash as Sha256;
+		use bitcoin::hashes::Hash;
+
+		use super::*;
+		use crate::data_store::StorableObjectId;
+		use crate::fail_stop::{FailStopCause, FailStopOperation};
+		use crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE as PAYMENTS;
+		use crate::payment::attempt::attempt_id;
+		use crate::payment::reservation::{RepairTemplate, ReserveOutcome};
+		use crate::payment::FailureProvenance;
+		use lightning::ln::channelmanager::RecentPaymentDetails;
+
+		const PREIMAGE: PaymentPreimage = PaymentPreimage([0x63; 32]);
+		const REJECTED: PaymentFailureReason = PaymentFailureReason::RecipientRejected;
+		const NO_ROUTE: PaymentFailureReason = PaymentFailureReason::RouteNotFound;
+
+		fn hash() -> PaymentHash {
+			PaymentHash(Sha256::hash(&PREIMAGE.0).to_byte_array())
+		}
+
+		fn record_id() -> PaymentId {
+			PaymentId(hash().0)
+		}
+
+		fn details(status: PaymentStatus, amount_msat: u64) -> PaymentDetails {
+			let kind = PaymentKind::Bolt11 {
+				hash: hash(),
+				preimage: None,
+				secret: None,
+				counterparty_skimmed_fee_msat: None,
+			};
+			let direction = PaymentDirection::Outbound;
+			PaymentDetails::new(record_id(), kind, Some(amount_msat), None, direction, status)
+		}
+
+		fn seed(
+			node: &crate::Node, status: PaymentStatus, attempt: Option<u32>, amount_msat: u64,
+			failure_reason: Option<PaymentFailureReason>,
+		) {
+			let stored = StoredPaymentDetails {
+				attempt,
+				failure_reason,
+				..StoredPaymentDetails::new_unemitted(details(status, amount_msat))
+			};
+			node.runtime.block_on(node.payment_store.insert_stored(stored)).unwrap();
+		}
+
+		fn failed(attempt: u32, reason: PaymentFailureReason) -> LdkEvent {
+			LdkEvent::PaymentFailed {
+				payment_id: attempt_id(&hash(), attempt),
+				payment_hash: Some(hash()),
+				reason: Some(reason),
+			}
+		}
+
+		fn failure(node: &crate::Node) -> Option<FailureProvenance> {
+			node.payment_record(&record_id()).unwrap().unwrap().failure
+		}
+
+		/// The persisted record's attempt and reason, past every cache.
+		fn persisted(
+			store: &SharedBarrierTestStore,
+		) -> (Option<u32>, PaymentStatus, Option<PaymentFailureReason>) {
+			let key = record_id().encode_to_hex_str();
+			let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+			let bytes = runtime.block_on(store.inner.read(PAYMENTS, "", &key)).unwrap();
+			let record = StoredPaymentDetails::read(&mut &bytes[..]).unwrap();
+			(record.attempt, record.details.status, record.failure_reason)
+		}
+
+		fn emitted_reasons(node: &crate::Node) -> Vec<Option<PaymentFailureReason>> {
+			std::iter::from_fn(|| {
+				let event = node.event_queue.next_event()?;
+				node.runtime.block_on(node.event_queue.event_handled()).unwrap();
+				Some(event)
+			})
+			.filter_map(|event| match event {
+				Event::PaymentFailed { reason, .. } => Some(reason),
+				_ => None,
+			})
+			.collect()
+		}
+
+		#[test]
+		fn a_failure_of_an_attempt_the_build_failed_records_ldks_reason() {
+			let store = SharedBarrierTestStore::new();
+			let (node, handler) = node_and_event_handler_with_hooks(store.clone(), None, None);
+			seed(&node, PaymentStatus::Failed, Some(0), 5_000, None);
+			assert_eq!(failure(&node), Some(FailureProvenance::Recorded(None)));
+
+			node.runtime.block_on(handler.handle_event(failed(0, NO_ROUTE))).unwrap();
+			assert_eq!(failure(&node), Some(FailureProvenance::Recorded(Some(NO_ROUTE))));
+			assert_eq!(persisted(&store), (Some(0), PaymentStatus::Failed, Some(NO_ROUTE)));
+			assert_eq!(emitted_reasons(&node), vec![Some(NO_ROUTE)]);
+		}
+
+		#[test]
+		fn a_failure_records_its_attempts_reason_with_that_attempts_amount() {
+			let store = SharedBarrierTestStore::new();
+			let (node, handler) = node_and_event_handler_with_hooks(store.clone(), None, None);
+			seed(&node, PaymentStatus::Pending, Some(1), 6_000, None);
+			assert_eq!(failure(&node), None);
+
+			node.runtime.block_on(handler.handle_event(failed(1, NO_ROUTE))).unwrap();
+			let record = node.payment_record(&record_id()).unwrap().unwrap();
+			assert_eq!(record.details.amount_msat, Some(6_000));
+			assert_eq!(record.failure, Some(FailureProvenance::Recorded(Some(NO_ROUTE))));
+
+			// A late failure of the earlier attempt binds nothing.
+			node.runtime.block_on(handler.handle_event(failed(0, REJECTED))).unwrap();
+			assert_eq!(failure(&node), Some(FailureProvenance::Recorded(Some(NO_ROUTE))));
+			assert_eq!(persisted(&store), (Some(1), PaymentStatus::Failed, Some(NO_ROUTE)));
+		}
+
+		#[test]
+		fn an_older_code_send_bound_as_attempt_zero_records_ldks_reason() {
+			let store = SharedBarrierTestStore::new();
+			let (node, handler) = node_and_event_handler_with_hooks(store.clone(), None, None);
+			seed(&node, PaymentStatus::Pending, None, 5_000, None);
+
+			node.runtime.block_on(handler.handle_event(failed(0, REJECTED))).unwrap();
+			assert_eq!(persisted(&store), (Some(0), PaymentStatus::Failed, Some(REJECTED)));
+			assert_eq!(failure(&node), Some(FailureProvenance::Recorded(Some(REJECTED))));
+		}
+
+		#[test]
+		fn an_older_code_failure_is_legacy() {
+			let (node, _) = test_node_and_event_handler();
+			seed(&node, PaymentStatus::Failed, None, 5_000, None);
+			assert_eq!(failure(&node), Some(FailureProvenance::Legacy));
+		}
+
+		#[test]
+		fn a_new_attempt_clears_the_reason() {
+			let store = SharedBarrierTestStore::new();
+			let (node, _) = node_and_event_handler_with_hooks(store.clone(), None, None);
+			seed(&node, PaymentStatus::Failed, Some(0), 5_000, Some(NO_ROUTE));
+
+			let template = RepairTemplate {
+				record: details(PaymentStatus::Pending, 7_000),
+				invoice_amount_msat: None,
+			};
+			let outcome = node.runtime.block_on(node.payment_store.reserve(
+				&template,
+				Some(hash()),
+				&node.tombstones,
+				node.reservations.index(),
+				&node.fail_stop,
+				Vec::new,
+			));
+			assert_eq!(outcome.unwrap(), ReserveOutcome::Reserved { attempt: 1 });
+			assert_eq!(persisted(&store), (Some(1), PaymentStatus::Pending, None));
+			assert_eq!(failure(&node), None);
+		}
+
+		#[test]
+		fn a_success_clears_the_reason() {
+			let store = SharedBarrierTestStore::new();
+			let (node, handler) = node_and_event_handler_with_hooks(store.clone(), None, None);
+			seed(&node, PaymentStatus::Failed, Some(0), 5_000, Some(NO_ROUTE));
+			let sent = LdkEvent::PaymentSent {
+				payment_id: Some(attempt_id(&hash(), 0)),
+				payment_preimage: PREIMAGE,
+				payment_hash: hash(),
+				amount_msat: None,
+				fee_paid_msat: Some(7),
+				bolt12_invoice: None,
+			};
+			node.runtime.block_on(handler.handle_event(sent)).unwrap();
+			assert_eq!(persisted(&store), (Some(0), PaymentStatus::Succeeded, None));
+		}
+
+		#[test]
+		fn a_repaired_success_clears_the_reason() {
+			let store = SharedBarrierTestStore::new();
+			let (node, _) = node_and_event_handler_with_hooks(store.clone(), None, None);
+			seed(&node, PaymentStatus::Failed, Some(0), 5_000, Some(NO_ROUTE));
+			let fulfilled = RecentPaymentDetails::Fulfilled {
+				payment_id: attempt_id(&hash(), 0),
+				payment_hash: Some(hash()),
+				fee_paid_msat: Some(7),
+			};
+			let template = RepairTemplate {
+				record: details(PaymentStatus::Pending, 5_000),
+				invoice_amount_msat: None,
+			};
+			let outcome = node.runtime.block_on(node.payment_store.reserve(
+				&template,
+				Some(hash()),
+				&node.tombstones,
+				node.reservations.index(),
+				&node.fail_stop,
+				|| vec![fulfilled],
+			));
+			assert_eq!(outcome.unwrap(), ReserveOutcome::Repaired { attempt: 0 });
+			assert_eq!(persisted(&store), (Some(0), PaymentStatus::Succeeded, None));
+		}
+
+		#[test]
+		fn a_reason_update_whose_write_fails_fail_stops_the_node() {
+			for after_commit in [false, true] {
+				for kind in [lightning::io::ErrorKind::Other, lightning::io::ErrorKind::TimedOut] {
+					let store = SharedBarrierTestStore::new();
+					let (node, handler) =
+						node_and_event_handler_with_hooks(store.clone(), None, None);
+					seed(&node, PaymentStatus::Failed, Some(0), 5_000, None);
+					*store.payment_write_error.lock().unwrap() = kind;
+					let flag = if after_commit {
+						&store.fail_payment_writes_after_commit
+					} else {
+						&store.fail_payment_writes
+					};
+					flag.store(true, Ordering::SeqCst);
+
+					assert!(node
+						.runtime
+						.block_on(handler.handle_event(failed(0, NO_ROUTE)))
+						.is_err());
+					let stop = node.fail_stop().expect("the reason update must fail-stop the node");
+					assert_eq!(stop.operation, FailStopOperation::PaymentFailedWrite);
+					assert!(matches!(stop.cause, FailStopCause::Io { kind: k, .. } if k == kind));
+					let landed = after_commit.then_some(NO_ROUTE);
+					assert_eq!(persisted(&store), (Some(0), PaymentStatus::Failed, landed));
+
+					store.reset_faults();
+					assert!(node
+						.runtime
+						.block_on(handler.handle_event(failed(0, NO_ROUTE)))
+						.is_err());
+					assert_eq!(persisted(&store), (Some(0), PaymentStatus::Failed, landed));
+					assert_eq!(emitted_reasons(&node), Vec::new());
+				}
+			}
+		}
+
+		#[test]
+		fn a_dropped_reason_update_fail_stops_the_node_as_cancelled() {
+			let store = SharedBarrierTestStore::new();
+			let (node, handler) = node_and_event_handler_with_hooks(store.clone(), None, None);
+			seed(&node, PaymentStatus::Failed, Some(0), 5_000, None);
+			let entered = Arc::new(tokio::sync::Notify::new());
+			let release = Arc::new(tokio::sync::Notify::new());
+			*store.payment_write_barrier.lock().unwrap() =
+				Some((Arc::clone(&entered), Arc::clone(&release)));
+
+			node.runtime.block_on(async {
+				tokio::select! {
+					_ = handler.handle_event(failed(0, NO_ROUTE)) => panic!("the write was held"),
+					_ = entered.notified() => {},
+				}
+			});
+			let stop = node.fail_stop().expect("a dropped write must fail-stop the node");
+			assert_eq!(stop.operation, FailStopOperation::PaymentFailedWrite);
+			assert_eq!(stop.cause, FailStopCause::Cancelled);
+		}
+	}
+
 	mod fail_stop_events {
 		use std::sync::atomic::AtomicBool;
 

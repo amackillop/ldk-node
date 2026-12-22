@@ -194,7 +194,7 @@ use payment::reservation::Reservations;
 use payment::{
 	Bolt11Payment, Bolt12Payment, ForwardingAnalytics, InboundPaymentLookup,
 	NodeOffersMessageHandler, OnchainPayment, PaymentDetails, PaymentDetailsPage, PaymentDirection,
-	PaymentKind, SpontaneousPayment,
+	PaymentKind, PaymentRecord, SpontaneousPayment,
 };
 #[cfg(feature = "unified-payments")]
 use payment::{HRNResolver, UnifiedPayment};
@@ -3198,6 +3198,19 @@ impl Node {
 		self.runtime.block_on(self.payment_store.get(payment_id))
 	}
 
+	/// Retrieve the details of a specific payment and, for a failed outbound Lightning payment,
+	/// why it failed, both from one read of its record.
+	///
+	/// The reason is the one this node recorded when the payment's latest attempt failed; a new
+	/// attempt clears it. Returns `Ok(None)` if the payment is not known, and an error if it could
+	/// not be retrieved from the store.
+	pub fn payment_record(&self, payment_id: &PaymentId) -> Result<Option<PaymentRecord>, Error> {
+		Ok(self
+			.runtime
+			.block_on(self.payment_store.get_stored(payment_id))?
+			.map(PaymentRecord::from))
+	}
+
 	/// Looks up an inbound BOLT11 payment by its payment hash.
 	///
 	/// Serialized with inbound claim processing and reconciles against `ChannelManager` so a
@@ -4565,7 +4578,8 @@ mod fail_stop_tests {
 			ReservationEntry, OUTBOUND_RESERVATIONS_PRIMARY_NAMESPACE as RESERVATIONS,
 		};
 		use crate::payment::store::{
-			PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus, StoredPaymentDetails,
+			FailureProvenance, PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus,
+			StoredPaymentDetails,
 		};
 
 		struct Pair {
@@ -4671,6 +4685,8 @@ mod fail_stop_tests {
 			assert_eq!(node.bolt11_payment().send(&invoice, None), Err(Error::RouteNotFound));
 			assert_eq!(stored(&store, id), (Some((Some(0), PaymentStatus::Failed)), None));
 			assert_eq!(failures(&node), vec![(id, Some(PaymentFailureReason::RouteNotFound))]);
+			let recorded = FailureProvenance::Recorded(Some(PaymentFailureReason::RouteNotFound));
+			assert_eq!(node.payment_record(&id).unwrap().unwrap().failure, Some(recorded));
 
 			// The retry takes the next attempt, and LDK never saw it either.
 			assert_eq!(node.bolt11_payment().send(&invoice, None), Err(Error::RouteNotFound));

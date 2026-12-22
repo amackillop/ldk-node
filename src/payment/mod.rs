@@ -41,8 +41,9 @@ pub(crate) use metadata::PaymentMetadata;
 pub use onchain::{OnchainPayment, OnchainTxStatus, UnspentOutput};
 pub use spontaneous::SpontaneousPayment;
 pub use store::{
-	Channel, ConfirmationStatus, LSPS2Parameters, PageToken, PaymentDetails, PaymentDetailsPage,
-	PaymentDirection, PaymentKind, PaymentStatus, TransactionType,
+	Channel, ConfirmationStatus, FailureProvenance, LSPS2Parameters, PageToken, PaymentDetails,
+	PaymentDetailsPage, PaymentDirection, PaymentKind, PaymentRecord, PaymentStatus,
+	TransactionType,
 };
 #[cfg(feature = "unified-payments")]
 pub use unified::{UnifiedPayment, UnifiedPaymentResult};

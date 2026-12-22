@@ -231,6 +231,7 @@ fn repair(
 	};
 	record.details.status = PaymentStatus::Succeeded;
 	record.details.fee_paid_msat = fee_paid_msat;
+	record.failure_reason = None;
 	ReserveDecision::Repair { record }
 }
 
@@ -453,7 +454,7 @@ impl Reservations {
 		&self, id: PaymentId, attempt: u32, hash: Option<PaymentHash>,
 		reason: Option<PaymentFailureReason>, error: Error,
 	) -> Error {
-		match self.payment_store.roll_back(&id, attempt, &self.fail_stop).await {
+		match self.payment_store.roll_back(&id, attempt, reason, &self.fail_stop).await {
 			Ok(true) => {},
 			Ok(false) => {
 				log_info!(
