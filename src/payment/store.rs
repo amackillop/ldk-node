@@ -110,27 +110,35 @@ impl PaymentDetails {
 	}
 }
 
-// Fork-private odd TLV so an upstream field taking 11 cannot be misread on rebase.
+// Fork-private odd TLVs so an upstream field taking 11 or 13 cannot be misread on rebase.
 const EMITTED_CLAIM_IDS_TLV_TYPE: u64 = 1_000_001;
+const ATTEMPT_TLV_TYPE: u64 = 1_000_003;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StoredPaymentDetails {
 	pub(crate) details: PaymentDetails,
 	pub(crate) emitted_claim_ids: Vec<PaymentId>,
+	/// The outbound Lightning attempt this record holds; see [`crate::payment::attempt`].
+	/// `None` on a record written before attempts were numbered, which counts as attempt 0.
+	pub(crate) attempt: Option<u32>,
 }
 
 impl StoredPaymentDetails {
 	pub(crate) fn new_unemitted(details: PaymentDetails) -> Self {
-		Self { details, emitted_claim_ids: Vec::new() }
+		Self { details, emitted_claim_ids: Vec::new(), attempt: None }
 	}
 
 	pub(crate) fn new_with_emitted_claim(details: PaymentDetails, claim_id: PaymentId) -> Self {
-		Self { details, emitted_claim_ids: vec![claim_id] }
+		Self { details, emitted_claim_ids: vec![claim_id], attempt: None }
+	}
+
+	pub(crate) fn new_attempt(details: PaymentDetails, attempt: u32) -> Self {
+		Self { details, emitted_claim_ids: Vec::new(), attempt: Some(attempt) }
 	}
 }
 
 fn write_payment_details_tlv<W: lightning::util::ser::Writer>(
-	details: &PaymentDetails, emitted_claim_ids: &[PaymentId], writer: &mut W,
+	details: &PaymentDetails, emitted_claim_ids: &[PaymentId], attempt: Option<u32>, writer: &mut W,
 ) -> Result<(), lightning::io::Error> {
 	// Pending BOLT11 amounts have historically been gross on disk. Keep that encoding
 	// so reads can always subtract the fee exactly once, including after a restart.
@@ -156,7 +164,8 @@ fn write_payment_details_tlv<W: lightning::util::ser::Writer>(
 		(7, details.fee_paid_msat, option),
 		(8, details.direction, required),
 		(10, details.status, required),
-		(EMITTED_CLAIM_IDS_TLV_TYPE, *emitted_claim_ids, optional_vec)
+		(EMITTED_CLAIM_IDS_TLV_TYPE, *emitted_claim_ids, optional_vec),
+		(ATTEMPT_TLV_TYPE, attempt, option)
 	});
 	Ok(())
 }
@@ -176,7 +185,8 @@ fn read_payment_details_tlv<R: lightning::io::Read>(
 		(7, fee_paid_msat, option),
 		(8, direction, required),
 		(10, status, required),
-		(EMITTED_CLAIM_IDS_TLV_TYPE, emitted_claim_ids, optional_vec)
+		(EMITTED_CLAIM_IDS_TLV_TYPE, emitted_claim_ids, optional_vec),
+		(ATTEMPT_TLV_TYPE, attempt, option)
 	});
 
 	let id: PaymentId = id.0.ok_or(DecodeError::InvalidValue)?;
@@ -232,14 +242,18 @@ fn read_payment_details_tlv<R: lightning::io::Read>(
 		status,
 		latest_update_timestamp,
 	};
-	Ok(StoredPaymentDetails { details, emitted_claim_ids: emitted_claim_ids.unwrap_or_default() })
+	Ok(StoredPaymentDetails {
+		details,
+		emitted_claim_ids: emitted_claim_ids.unwrap_or_default(),
+		attempt,
+	})
 }
 
 impl Writeable for PaymentDetails {
 	fn write<W: lightning::util::ser::Writer>(
 		&self, writer: &mut W,
 	) -> Result<(), lightning::io::Error> {
-		write_payment_details_tlv(self, &[], writer)
+		write_payment_details_tlv(self, &[], None, writer)
 	}
 }
 
@@ -253,7 +267,7 @@ impl Writeable for StoredPaymentDetails {
 	fn write<W: lightning::util::ser::Writer>(
 		&self, writer: &mut W,
 	) -> Result<(), lightning::io::Error> {
-		write_payment_details_tlv(&self.details, &self.emitted_claim_ids, writer)
+		write_payment_details_tlv(&self.details, &self.emitted_claim_ids, self.attempt, writer)
 	}
 }
 
@@ -348,10 +362,19 @@ where
 					emitted_claim_ids: existing
 						.map(|stored| stored.emitted_claim_ids.clone())
 						.unwrap_or_default(),
+					attempt: existing.and_then(|stored| stored.attempt),
 				})
 			})
 			.await?;
 		Ok(())
+	}
+
+	/// Stores the outbound Lightning `details` as attempt `attempt`, overwriting any record under
+	/// its ID.
+	pub(crate) async fn insert_attempt(
+		&self, details: PaymentDetails, attempt: u32,
+	) -> Result<(), Error> {
+		self.0.insert(StoredPaymentDetails::new_attempt(details, attempt)).await
 	}
 
 	pub(crate) async fn insert_stored(&self, stored: StoredPaymentDetails) -> Result<(), Error> {
@@ -378,11 +401,25 @@ where
 			.mutate(id, |existing| {
 				let preserved =
 					existing.map(|stored| stored.emitted_claim_ids.clone()).unwrap_or_default();
-				f(existing.map(|stored| &stored.details))
-					.map(|details| StoredPaymentDetails { details, emitted_claim_ids: preserved })
+				let attempt = existing.and_then(|stored| stored.attempt);
+				f(existing.map(|stored| &stored.details)).map(|details| StoredPaymentDetails {
+					details,
+					emitted_claim_ids: preserved,
+					attempt,
+				})
 			})
 			.await
 			.map(|opt| opt.map(|stored| stored.details))
+	}
+
+	/// Like [`Self::mutate`], over the whole stored record, including its attempt.
+	pub(crate) async fn mutate_stored<F>(
+		&self, id: &PaymentId, f: F,
+	) -> Result<Option<StoredPaymentDetails>, Error>
+	where
+		F: FnOnce(Option<&StoredPaymentDetails>) -> Option<StoredPaymentDetails>,
+	{
+		self.0.mutate(id, f).await
 	}
 
 	pub(crate) async fn remove(&self, id: &PaymentId) -> Result<(), Error> {
@@ -1679,6 +1716,7 @@ mod bounded_cache_tests {
 		let stored_multi = StoredPaymentDetails {
 			details: succeeded_inbound.clone(),
 			emitted_claim_ids: vec![claim_1, claim_2],
+			attempt: Some(3),
 		};
 		let encoded_multi = stored_multi.encode();
 		assert_eq!(
@@ -1686,7 +1724,7 @@ mod bounded_cache_tests {
 			stored_multi
 		);
 
-		// Pre-v0.8 reader skips unknown odd TLV 1_000_001 (and later odd fields) and re-encoding
+		// Pre-v0.8 reader skips unknown odd TLVs 1_000_001 and 1_000_003 and re-encoding
 		// drops them cleanly.
 		let old_read =
 			<ldk_node_070::payment::PaymentDetails as ldk_node_070::lightning::util::ser::Readable>::read(
@@ -1701,6 +1739,7 @@ mod bounded_cache_tests {
 		assert_eq!(downgraded.details.amount_msat, succeeded_inbound.amount_msat);
 		assert_eq!(downgraded.details.status, PaymentStatus::Succeeded);
 		assert!(downgraded.emitted_claim_ids.is_empty());
+		assert_eq!(downgraded.attempt, None);
 
 		let reads = Arc::new(AtomicUsize::new(0));
 		let kv_store: Arc<DynStore> = Arc::new(DynStoreWrapper(CountingStore {

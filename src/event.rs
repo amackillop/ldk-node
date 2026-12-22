@@ -59,6 +59,9 @@ use crate::liquidity::LiquiditySource;
 use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger};
 use crate::payment::asynchronous::om_mailbox::OnionMessageMailbox;
 use crate::payment::asynchronous::static_invoice_store::StaticInvoiceStore;
+use crate::payment::attempt::{
+	bind_failure, bind_success, locate, FailureBinding, Located, SuccessBinding,
+};
 use crate::payment::forwarding_store::{ForwardRecord, ForwardingStore};
 use crate::payment::inbound_hash_index::InboundPaymentHashIndex;
 use crate::payment::store::{
@@ -1383,6 +1386,23 @@ where
 		Ok((payment_id, stored.map(|s| s.details)))
 	}
 
+	/// Finds the key of the outbound Lightning record an outbound payment event is about: the
+	/// event's own ID, else `PaymentId(hash)`, since attempts after the first hand off IDs of
+	/// their own.
+	async fn locate_outbound(
+		&self, event_id: PaymentId, hash: Option<PaymentHash>,
+	) -> Result<Located, Error> {
+		let by_id = self.payment_store.get_stored(&event_id).await?;
+		if let found @ Located::Record(_) = locate(by_id.as_ref(), None) {
+			return Ok(found);
+		}
+		let by_hash = match hash.map(|hash| PaymentId(hash.0)).filter(|key| *key != event_id) {
+			Some(key) => self.payment_store.get_stored(&key).await?,
+			None => None,
+		};
+		Ok(locate(by_id.as_ref(), by_hash.as_ref()))
+	}
+
 	async fn resolve_inbound_payment_id_stored(
 		&self, event_payment_id: Option<PaymentId>, payment_hash: &PaymentHash,
 	) -> Result<(PaymentId, Option<StoredPaymentDetails>), ReplayEvent> {
@@ -2432,47 +2452,74 @@ where
 					return Ok(());
 				};
 
-				let update = PaymentDetailsUpdate {
-					hash: Some(Some(payment_hash)),
-					preimage: Some(Some(payment_preimage)),
-					fee_paid_msat: Some(fee_paid_msat),
-					status: Some(PaymentStatus::Succeeded),
-					..PaymentDetailsUpdate::new(payment_id)
-				};
-
-				match self.payment_store.update(update).await {
-					Ok(_) => {},
+				let record_id = match self.locate_outbound(payment_id, Some(payment_hash)).await {
+					Ok(Located::Record(record_id)) => record_id,
+					Ok(Located::Absent) => payment_id,
+					Ok(Located::NotOutbound) => {
+						log_info!(
+							self.logger,
+							"Ignoring payment success with ID {}: it names no outbound Lightning payment.",
+							payment_id
+						);
+						return Ok(());
+					},
 					Err(e) => {
 						log_error!(self.logger, "Failed to access payment store: {}", e);
 						return Err(ReplayEvent());
 					},
 				};
 
-				match self.payment_store.get(&payment_id).await {
-					Ok(Some(payment)) => {
-						let amount_msat = payment.amount_msat.expect(
-							"outbound payments should record their amount before they can succeed",
-						);
+				let mut binding = SuccessBinding::Absent;
+				let mut amount_msat = None;
+				self.payment_store
+					.mutate_stored(&record_id, |current| {
+						binding = bind_success(current, payment_id);
+						let current = current.filter(|_| binding == SuccessBinding::Completes)?;
+						amount_msat = current.details.amount_msat;
+						let mut updated = current.clone();
+						let update = PaymentDetailsUpdate {
+							hash: Some(Some(payment_hash)),
+							preimage: Some(Some(payment_preimage)),
+							fee_paid_msat: Some(fee_paid_msat),
+							status: Some(PaymentStatus::Succeeded),
+							..PaymentDetailsUpdate::new(record_id)
+						};
+						updated.details.update(update).then_some(updated)
+					})
+					.await
+					.map_err(|e| {
+						log_error!(self.logger, "Failed to access payment store: {}", e);
+						ReplayEvent()
+					})?;
+
+				let payment_id = match binding {
+					SuccessBinding::Completes => {
 						log_info!(
 							self.logger,
-							"Successfully sent payment of {}msat{} with payment hash {}",
-							amount_msat,
-							if let Some(fee) = fee_paid_msat {
-								format!(" (fee {} msat)", fee)
-							} else {
-								"".to_string()
-							},
+							"Successfully sent payment{}{} with payment hash {}",
+							amount_msat.map(|amt| format!(" of {}msat", amt)).unwrap_or_default(),
+							fee_paid_msat
+								.map(|fee| format!(" (fee {} msat)", fee))
+								.unwrap_or_default(),
 							hex_utils::to_string(&payment_hash.0),
 						);
+						record_id
 					},
-					Ok(None) => {},
-					Err(e) => {
-						log_error!(
+					SuccessBinding::NotOutbound => {
+						log_info!(
 							self.logger,
-							"Failed to read payment {} for success logging: {}",
-							payment_id,
-							e
+							"Ignoring payment success with ID {}: it names no outbound Lightning payment.",
+							payment_id
 						);
+						return Ok(());
+					},
+					SuccessBinding::NotAnAttempt | SuccessBinding::Absent => {
+						log_info!(
+							self.logger,
+							"Payment with ID {} succeeded without a matching record.",
+							payment_id
+						);
+						payment_id
 					},
 				};
 				let event = Event::PaymentSuccessful {
@@ -2496,26 +2543,35 @@ where
 				};
 			},
 			LdkEvent::PaymentFailed { payment_id, payment_hash, reason, .. } => {
-				let mut ignore_late_failure = false;
+				let record_id = match self.locate_outbound(payment_id, payment_hash).await {
+					Ok(Located::Record(record_id)) => record_id,
+					Ok(Located::Absent) => payment_id,
+					Ok(Located::NotOutbound) => {
+						log_info!(
+							self.logger,
+							"Ignoring payment failure with ID {}: it names no outbound Lightning payment.",
+							payment_id
+						);
+						return Ok(());
+					},
+					Err(e) => {
+						log_error!(self.logger, "Failed to access payment store: {}", e);
+						return Err(ReplayEvent());
+					},
+				};
+
+				let mut binding = FailureBinding::Absent;
 				self.payment_store
-					.mutate(&payment_id, |current| {
-						let current = current?;
-						// LDK may emit PaymentFailed after PaymentSent. Ignore the entire late
-						// failure so it cannot alter payment metadata or emit a contradictory event.
-						if current.direction == PaymentDirection::Outbound
-							&& current.kind.is_lightning_payment()
-							&& current.status == PaymentStatus::Succeeded
-						{
-							ignore_late_failure = true;
-							return None;
-						}
+					.mutate_stored(&record_id, |current| {
+						binding = bind_failure(current, payment_id);
+						let current = current.filter(|_| binding == FailureBinding::Releases)?;
 						let mut updated = current.clone();
 						let update = PaymentDetailsUpdate {
 							hash: Some(payment_hash),
 							status: Some(PaymentStatus::Failed),
-							..PaymentDetailsUpdate::new(payment_id)
+							..PaymentDetailsUpdate::new(record_id)
 						};
-						updated.update(update).then_some(updated)
+						updated.details.update(update).then_some(updated)
 					})
 					.await
 					.map_err(|e| {
@@ -2523,13 +2579,36 @@ where
 						ReplayEvent()
 					})?;
 
-				if ignore_late_failure {
-					log_info!(
-						self.logger,
-						"Ignoring late payment failure for already-succeeded payment with ID {}.",
-						payment_id
-					);
-					return Ok(());
+				match binding {
+					FailureBinding::Releases | FailureBinding::Absent => {},
+					// LDK may emit PaymentFailed after PaymentSent. Ignore the entire late failure so
+					// it cannot alter payment metadata or emit a contradictory event.
+					FailureBinding::AfterSuccess => {
+						log_info!(
+							self.logger,
+							"Ignoring late payment failure for already-succeeded payment with ID {}.",
+							record_id
+						);
+						return Ok(());
+					},
+					FailureBinding::NotOutbound => {
+						log_info!(
+							self.logger,
+							"Ignoring payment failure with ID {}: it names no outbound Lightning payment.",
+							payment_id
+						);
+						return Ok(());
+					},
+					FailureBinding::OtherAttempt { current } => {
+						log_info!(
+							self.logger,
+							"Ignoring failure of payment ID {}: record {} is at attempt {}, which it does not name.",
+							payment_id,
+							record_id,
+							current
+						);
+						return Ok(());
+					},
 				}
 
 				// An unchanged or absent record must still emit the event, including on replay
@@ -2540,7 +2619,7 @@ where
 					payment_id,
 					reason
 				);
-				let event = Event::PaymentFailed { payment_id, payment_hash, reason };
+				let event = Event::PaymentFailed { payment_id: record_id, payment_hash, reason };
 				match self.event_queue.add_event(event).await {
 					Ok(_) => {
 						// Failing an outbound HTLC may free room for a deferred LSPS2 buy.
@@ -7244,5 +7323,180 @@ mod tests {
 		assert_eq!(restarted.next_event(), Some(expected));
 		restarted.event_handled().unwrap();
 		assert_eq!(restarted.next_event(), None);
+	}
+
+	mod attempts {
+		use bitcoin::hashes::sha256::Hash as Sha256;
+		use bitcoin::hashes::Hash;
+
+		use super::*;
+		use crate::payment::attempt::{attempt_id, next_attempt, SendRefusal};
+
+		const PREIMAGE: PaymentPreimage = PaymentPreimage([0x31; 32]);
+
+		fn hash() -> PaymentHash {
+			PaymentHash(Sha256::hash(&PREIMAGE.0).to_byte_array())
+		}
+
+		fn bolt11_details(
+			direction: PaymentDirection, status: PaymentStatus, amount_msat: Option<u64>,
+		) -> PaymentDetails {
+			let kind = PaymentKind::Bolt11 {
+				hash: hash(),
+				preimage: None,
+				secret: None,
+				counterparty_skimmed_fee_msat: None,
+			};
+			PaymentDetails::new(PaymentId(hash().0), kind, amount_msat, None, direction, status)
+		}
+
+		fn seed(node: &crate::Node, stored: StoredPaymentDetails) {
+			node.runtime.block_on(node.payment_store.insert_stored(stored)).unwrap();
+		}
+
+		fn seed_attempt(node: &crate::Node, status: PaymentStatus, attempt: Option<u32>) {
+			let details = bolt11_details(PaymentDirection::Outbound, status, Some(5_000));
+			seed(
+				node,
+				StoredPaymentDetails { attempt, ..StoredPaymentDetails::new_unemitted(details) },
+			);
+		}
+
+		fn failed(payment_id: PaymentId) -> LdkEvent {
+			LdkEvent::PaymentFailed {
+				payment_id,
+				payment_hash: Some(hash()),
+				reason: Some(PaymentFailureReason::RecipientRejected),
+			}
+		}
+
+		fn sent(payment_id: PaymentId) -> LdkEvent {
+			LdkEvent::PaymentSent {
+				payment_id: Some(payment_id),
+				payment_preimage: PREIMAGE,
+				payment_hash: hash(),
+				amount_msat: None,
+				fee_paid_msat: Some(7),
+				bolt12_invoice: None,
+			}
+		}
+
+		fn handle(node: &crate::Node, handler: &EventHandler<Arc<Logger>>, event: LdkEvent) {
+			node.runtime.block_on(handler.handle_event(event)).unwrap();
+		}
+
+		fn record(node: &crate::Node) -> StoredPaymentDetails {
+			node.runtime
+				.block_on(node.payment_store.get_stored(&PaymentId(hash().0)))
+				.unwrap()
+				.unwrap()
+		}
+
+		fn take_events(node: &crate::Node) -> Vec<Event> {
+			node.runtime.block_on(async {
+				let mut events = Vec::new();
+				while let Some(event) = node.event_queue.next_event() {
+					events.push(event);
+					node.event_queue.event_handled().await.unwrap();
+				}
+				events
+			})
+		}
+
+		#[test]
+		fn an_attempt_after_the_first_binds_its_events_to_the_record() {
+			let (node, handler) = test_node_and_event_handler();
+			seed_attempt(&node, PaymentStatus::Pending, Some(1));
+
+			handle(&node, &handler, sent(attempt_id(&hash(), 1)));
+			let stored = record(&node);
+			assert_eq!(stored.details.status, PaymentStatus::Succeeded);
+			assert_eq!(stored.attempt, Some(1));
+			match take_events(&node).as_slice() {
+				[Event::PaymentSuccessful { payment_id, .. }] => {
+					assert_eq!(*payment_id, PaymentId(hash().0))
+				},
+				other => panic!("expected one PaymentSuccessful, got {:?}", other),
+			}
+
+			let (node, handler) = test_node_and_event_handler();
+			seed_attempt(&node, PaymentStatus::Pending, Some(1));
+			handle(&node, &handler, failed(attempt_id(&hash(), 1)));
+			assert_eq!(record(&node).details.status, PaymentStatus::Failed);
+			match take_events(&node).as_slice() {
+				[Event::PaymentFailed { payment_id, .. }] => {
+					assert_eq!(*payment_id, PaymentId(hash().0))
+				},
+				other => panic!("expected one PaymentFailed, got {:?}", other),
+			}
+		}
+
+		#[test]
+		fn a_replayed_failure_of_an_earlier_attempt_never_releases_the_next() {
+			let (node, handler) = test_node_and_event_handler();
+			seed_attempt(&node, PaymentStatus::Pending, Some(1));
+
+			handle(&node, &handler, failed(attempt_id(&hash(), 0)));
+			let stored = record(&node);
+			assert_eq!((stored.details.status, stored.attempt), (PaymentStatus::Pending, Some(1)));
+			assert!(take_events(&node).is_empty());
+			assert_eq!(
+				next_attempt(Some(&stored)),
+				Err(SendRefusal::InFlightOrSucceeded {
+					attempt: 1,
+					status: PaymentStatus::Pending
+				})
+			);
+
+			handle(&node, &handler, sent(attempt_id(&hash(), 1)));
+			assert_eq!(record(&node).details.status, PaymentStatus::Succeeded);
+		}
+
+		#[test]
+		fn a_record_from_older_code_binds_its_failure_as_attempt_zero() {
+			let (node, handler) = test_node_and_event_handler();
+			seed_attempt(&node, PaymentStatus::Pending, None);
+
+			handle(&node, &handler, failed(PaymentId(hash().0)));
+			assert_eq!(record(&node).details.status, PaymentStatus::Failed);
+			assert!(matches!(take_events(&node).as_slice(), [Event::PaymentFailed { .. }]));
+		}
+
+		#[test]
+		fn an_outbound_event_never_changes_an_inbound_record_under_its_id() {
+			let (node, handler) = test_node_and_event_handler();
+			let inbound = StoredPaymentDetails::new_unemitted(bolt11_details(
+				PaymentDirection::Inbound,
+				PaymentStatus::Pending,
+				Some(5_000),
+			));
+			seed(&node, inbound.clone());
+
+			handle(&node, &handler, failed(PaymentId(hash().0)));
+			handle(&node, &handler, sent(PaymentId(hash().0)));
+			assert_eq!(record(&node), inbound);
+			assert!(take_events(&node).is_empty());
+		}
+
+		#[test]
+		fn a_success_completes_a_record_with_no_amount() {
+			let (node, handler) = test_node_and_event_handler();
+			let details = bolt11_details(PaymentDirection::Outbound, PaymentStatus::Pending, None);
+			seed(&node, StoredPaymentDetails::new_attempt(details, 0));
+
+			handle(&node, &handler, sent(PaymentId(hash().0)));
+			let stored = record(&node);
+			assert_eq!(stored.details.status, PaymentStatus::Succeeded);
+			assert_eq!(stored.details.amount_msat, None);
+		}
+
+		#[test]
+		fn an_attempt_is_stored_under_the_hash_and_not_under_its_hand_off_id() {
+			let (node, _handler) = test_node_and_event_handler();
+			seed_attempt(&node, PaymentStatus::Pending, Some(1));
+			let by_hash = node.payment(&PaymentId(hash().0)).unwrap().unwrap();
+			assert_eq!(by_hash.status, PaymentStatus::Pending);
+			assert_eq!(node.payment(&attempt_id(&hash(), 1)).unwrap(), None);
+		}
 	}
 }

@@ -30,6 +30,7 @@ use crate::error::Error;
 use crate::ffi::{maybe_deref, maybe_try_convert_enum, maybe_wrap};
 use crate::liquidity::{LSPS2Offer, LiquiditySource};
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
+use crate::payment::attempt::{attempt_id, next_attempt};
 use crate::payment::inbound_hash_index::InboundPaymentHashIndex;
 use crate::payment::store::{
 	PaymentDetails, PaymentDetailsUpdate, PaymentDirection, PaymentKind, PaymentStatus,
@@ -172,14 +173,15 @@ impl Bolt11Payment {
 	) -> Result<PaymentId, Error> {
 		let payment_hash = invoice.payment_hash();
 		let payment_id = PaymentId(invoice.payment_hash().0);
-		if let Some(payment) = self.runtime.block_on(self.payment_store.get(&payment_id))? {
-			if payment.status == PaymentStatus::Pending
-				|| payment.status == PaymentStatus::Succeeded
-			{
-				log_error!(self.logger, "Payment error: an invoice must not be paid twice.");
-				return Err(Error::DuplicatePayment);
-			}
-		}
+		let existing = self.runtime.block_on(self.payment_store.get_stored(&payment_id))?;
+		let attempt = next_attempt(existing.as_ref()).map_err(|refusal| {
+			log_error!(
+				self.logger,
+				"Payment error: an invoice must not be paid twice: {:?}",
+				refusal
+			);
+			Error::from(refusal)
+		})?;
 
 		let route_params_config =
 			route_parameters.or(self.config.route_parameters).unwrap_or_default();
@@ -201,7 +203,7 @@ impl Bolt11Payment {
 		};
 		match self.channel_manager.pay_for_bolt11_invoice(
 			invoice,
-			payment_id,
+			attempt_id(&payment_hash, attempt),
 			amount_msat,
 			optional_params,
 		) {
@@ -229,7 +231,7 @@ impl Bolt11Payment {
 					PaymentStatus::Pending,
 				);
 
-				self.runtime.block_on(self.payment_store.insert(payment))?;
+				self.runtime.block_on(self.payment_store.insert_attempt(payment, attempt))?;
 
 				Ok(payment_id)
 			},
@@ -264,7 +266,8 @@ impl Bolt11Payment {
 							PaymentStatus::Failed,
 						);
 
-						self.runtime.block_on(self.payment_store.insert(payment))?;
+						self.runtime
+							.block_on(self.payment_store.insert_attempt(payment, attempt))?;
 						Err(match e {
 							RetryableSendFailure::RouteNotFound => Error::RouteNotFound,
 							_ => Error::PaymentSendingFailed,

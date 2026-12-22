@@ -21,6 +21,7 @@ use lightning_types::payment::{PaymentHash, PaymentPreimage};
 use crate::config::{apply_route_parameters_config, Config};
 use crate::error::Error;
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
+use crate::payment::attempt::{attempt_id, next_attempt};
 use crate::payment::store::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
 use crate::runtime::Runtime;
 use crate::types::{ChannelManager, CustomTlvRecord, KeysManager, PaymentStore};
@@ -64,14 +65,15 @@ impl SpontaneousPayment {
 		let payment_hash = PaymentHash::from(payment_preimage);
 		let payment_id = PaymentId(payment_hash.0);
 
-		if let Some(payment) = self.runtime.block_on(self.payment_store.get(&payment_id))? {
-			if payment.status == PaymentStatus::Pending
-				|| payment.status == PaymentStatus::Succeeded
-			{
-				log_error!(self.logger, "Payment error: must not send duplicate payments.");
-				return Err(Error::DuplicatePayment);
-			}
-		}
+		let existing = self.runtime.block_on(self.payment_store.get_stored(&payment_id))?;
+		let attempt = next_attempt(existing.as_ref()).map_err(|refusal| {
+			log_error!(
+				self.logger,
+				"Payment error: must not send duplicate payments: {:?}",
+				refusal
+			);
+			Error::from(refusal)
+		})?;
 
 		let mut route_params = RouteParameters::from_payment_params_and_value(
 			PaymentParameters::from_node_id(node_id, LDK_DEFAULT_FINAL_CLTV_EXPIRY_DELTA),
@@ -99,7 +101,7 @@ impl SpontaneousPayment {
 		match self.channel_manager.send_spontaneous_payment(
 			Some(payment_preimage),
 			recipient_fields,
-			PaymentId(payment_hash.0),
+			attempt_id(&payment_hash, attempt),
 			route_params,
 			self.config.payment_retry_strategy,
 		) {
@@ -118,7 +120,7 @@ impl SpontaneousPayment {
 					PaymentDirection::Outbound,
 					PaymentStatus::Pending,
 				);
-				self.runtime.block_on(self.payment_store.insert(payment))?;
+				self.runtime.block_on(self.payment_store.insert_attempt(payment, attempt))?;
 
 				Ok(payment_id)
 			},
@@ -141,7 +143,8 @@ impl SpontaneousPayment {
 							PaymentStatus::Failed,
 						);
 
-						self.runtime.block_on(self.payment_store.insert(payment))?;
+						self.runtime
+							.block_on(self.payment_store.insert_attempt(payment, attempt))?;
 						Err(match e {
 							RetryableSendFailure::RouteNotFound => Error::RouteNotFound,
 							_ => Error::PaymentSendingFailed,

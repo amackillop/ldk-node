@@ -208,7 +208,7 @@ impl Bolt12Payment {
 					PaymentDirection::Outbound,
 					PaymentStatus::Pending,
 				);
-				self.runtime.block_on(self.payment_store.insert(payment))?;
+				self.runtime.block_on(self.payment_store.insert_attempt(payment, 0))?;
 
 				Ok(payment_id)
 			},
@@ -237,7 +237,7 @@ impl Bolt12Payment {
 							PaymentDirection::Outbound,
 							PaymentStatus::Failed,
 						);
-						self.runtime.block_on(self.payment_store.insert(payment))?;
+						self.runtime.block_on(self.payment_store.insert_attempt(payment, 0))?;
 						Err(Error::PaymentSendingFailed)
 					},
 				}
@@ -420,7 +420,7 @@ impl Bolt12Payment {
 					PaymentDirection::Outbound,
 					PaymentStatus::Pending,
 				);
-				self.runtime.block_on(self.payment_store.insert(payment))?;
+				self.runtime.block_on(self.payment_store.insert_attempt(payment, 0))?;
 
 				Ok(payment_id)
 			},
@@ -449,7 +449,7 @@ impl Bolt12Payment {
 							PaymentDirection::Outbound,
 							PaymentStatus::Failed,
 						);
-						self.runtime.block_on(self.payment_store.insert(payment))?;
+						self.runtime.block_on(self.payment_store.insert_attempt(payment, 0))?;
 						Err(Error::InvoiceRequestCreationFailed)
 					},
 				}
@@ -711,7 +711,7 @@ impl Bolt12Payment {
 			PaymentStatus::Pending,
 		);
 
-		self.runtime.block_on(self.payment_store.insert(payment))?;
+		self.runtime.block_on(self.payment_store.insert_attempt(payment, 0))?;
 
 		Ok(maybe_wrap(refund))
 	}

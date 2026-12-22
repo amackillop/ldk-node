@@ -8,6 +8,7 @@
 //! Objects for different types of payments.
 
 pub(crate) mod asynchronous;
+pub(crate) mod attempt;
 mod bolt11;
 mod bolt12;
 mod forwarding;
