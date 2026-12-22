@@ -4802,6 +4802,65 @@ mod fail_stop_tests {
 			assert!(node.fail_stop().is_none());
 		}
 
+		/// Runs `call` on the only worker of the node's runtime while a send is paused inside its
+		/// record write. The task spawns the release of that write, then calls without yielding.
+		fn on_the_only_worker_during_a_send<T: Send + 'static>(
+			seed: u8, call: fn(&Node) -> T,
+		) -> (T, Result<PaymentId, Error>) {
+			let (done, finished) = channel();
+			std::thread::spawn(move || {
+				let runtime = tokio::runtime::Builder::new_multi_thread()
+					.worker_threads(1)
+					.enable_all()
+					.build()
+					.unwrap();
+				let (payee, _) = Setup::new(seed).build();
+				payee.start().unwrap();
+				let store = SharedBarrierTestStore::new();
+				let mut setup = Setup::new(seed.wrapping_add(1));
+				setup.store = Some(store.clone());
+				setup.runtime = Some(runtime.handle().clone());
+				let (node, _) = setup.build();
+				let node = Arc::new(node);
+				node.start().unwrap();
+				let invoice = invoice_from(&payee);
+
+				let paused = store.gate(PAYMENTS, KvCall::Write);
+				let sending = send_in_thread(&node, &invoice);
+				arrive(&node, &paused);
+
+				let (released_tx, released) = channel();
+				let (called_tx, called) = channel();
+				let caller = Arc::clone(&node);
+				runtime.spawn(async move {
+					let release = Arc::clone(&paused.1);
+					tokio::spawn(async move {
+						release.notify_one();
+						released_tx.send(()).unwrap();
+					});
+					called_tx.send(call(&caller)).unwrap();
+				});
+				released.recv_timeout(DEADLINE).expect("the release never ran");
+				let outcome = called.recv_timeout(DEADLINE).expect("the call never returned");
+				let sent = sending.join().unwrap();
+				let _ = node.stop();
+				payee.stop().unwrap();
+				done.send((outcome, sent)).unwrap();
+			});
+			finished.recv_timeout(DEADLINE).expect("a lifecycle call waited for the send")
+		}
+
+		#[test]
+		fn a_lifecycle_call_on_the_only_worker_never_waits_for_a_send() {
+			let (stopped, sent) = on_the_only_worker_during_a_send(136, |node| node.stop());
+			assert_eq!(stopped, Ok(()));
+			assert_eq!(sent, Err(Error::RouteNotFound));
+
+			let (started, sent) = on_the_only_worker_during_a_send(138, |node| node.start());
+			assert_eq!(started, Err(Error::AlreadyRunning));
+			assert_eq!(sent, Err(Error::RouteNotFound));
+		}
+
 		#[test]
 		fn every_send_entry_point_reserves_before_its_hand_off() {
 			type SendFn = Box<dyn Fn(&Node, &Node) -> Result<(), Error>>;
