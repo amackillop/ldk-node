@@ -4724,14 +4724,14 @@ mod fail_stop_tests {
 			let id = record_id(&invoice);
 
 			assert_eq!(node.bolt11_payment().send(&invoice, None), Err(Error::RouteNotFound));
-			assert_eq!(stored(&store, id), (Some((Some(0), PaymentStatus::Failed)), None));
+			assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Failed)), None));
 			assert_eq!(failures(&node), vec![(id, Some(PaymentFailureReason::RouteNotFound))]);
 			let recorded = FailureProvenance::Recorded(Some(PaymentFailureReason::RouteNotFound));
 			assert_eq!(node.payment_record(&id).unwrap().unwrap().failure, Some(recorded));
 
 			// The retry takes the next attempt, and LDK never saw it either.
 			assert_eq!(node.bolt11_payment().send(&invoice, None), Err(Error::RouteNotFound));
-			assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Failed)), None));
+			assert_eq!(stored(&store, id), (Some((Some(2), PaymentStatus::Failed)), None));
 			assert_eq!(failures(&node), vec![(id, Some(PaymentFailureReason::RouteNotFound))]);
 			assert_eq!(hand_offs(&node), 2);
 			assert!(node.channel_manager.list_recent_payments().is_empty());
@@ -4742,13 +4742,13 @@ mod fail_stop_tests {
 		fn a_reservation_whose_write_fails_hands_nothing_to_ldk() {
 			let cases = [
 				(RESERVATIONS, Fault::BeforeCommit, FailStopOperation::IndexWrite, (None, None)),
-				(RESERVATIONS, Fault::AfterCommit, FailStopOperation::IndexWrite, (None, Some(0))),
-				(PAYMENTS, Fault::BeforeCommit, FailStopOperation::ReserveWrite, (None, Some(0))),
+				(RESERVATIONS, Fault::AfterCommit, FailStopOperation::IndexWrite, (None, Some(1))),
+				(PAYMENTS, Fault::BeforeCommit, FailStopOperation::ReserveWrite, (None, Some(1))),
 				(
 					PAYMENTS,
 					Fault::AfterCommit,
 					FailStopOperation::ReserveWrite,
-					(Some((Some(0), PaymentStatus::Pending)), Some(0)),
+					(Some((Some(1), PaymentStatus::Pending)), Some(1)),
 				),
 			];
 			for (seed, (namespace, fault, failed, left)) in (30..).step_by(2).zip(cases) {
@@ -4987,7 +4987,7 @@ mod fail_stop_tests {
 
 			// While the Failed write is paused, no failure is observable.
 			assert!(node.next_event().is_none());
-			assert_eq!(stored(&store, id), (Some((Some(0), PaymentStatus::Pending)), Some(0)));
+			assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Pending)), Some(1)));
 
 			rollback.1.notify_one();
 			assert_eq!(sending.join().unwrap(), Err(Error::RouteNotFound));
@@ -5029,7 +5029,7 @@ mod fail_stop_tests {
 				let id = record_id(&invoice);
 				assert_eq!(sent, Err(Error::PersistenceFailed));
 				assert_eq!(operation(&pair.node), Some(FailStopOperation::RollbackWrite));
-				assert_eq!(stored(&pair.store, id), (Some((Some(0), left)), Some(0)));
+				assert_eq!(stored(&pair.store, id), (Some((Some(1), left)), Some(1)));
 				assert!(failures(&pair.node).is_empty());
 			}
 		}
@@ -5042,18 +5042,18 @@ mod fail_stop_tests {
 			let id = record_id(&invoice);
 			assert_eq!(sent, Err(Error::PersistenceFailed));
 			assert!(pair.node.fail_stop().is_none());
-			assert_eq!(stored(&pair.store, id), (Some((Some(0), PaymentStatus::Failed)), Some(0)));
+			assert_eq!(stored(&pair.store, id), (Some((Some(1), PaymentStatus::Failed)), Some(1)));
 
 			// Nothing is in flight, so a retry reserves the next attempt over the stale entry.
 			let retried = pair.node.bolt11_payment().send(&invoice, None);
 			assert_eq!(retried, Err(Error::RouteNotFound));
-			assert_eq!(stored(&pair.store, id), (Some((Some(1), PaymentStatus::Failed)), None));
+			assert_eq!(stored(&pair.store, id), (Some((Some(2), PaymentStatus::Failed)), None));
 		}
 
 		#[test]
 		fn a_rollback_whose_entry_removal_fails_returns_the_sends_own_error() {
 			for (seed, fault, entry) in
-				[(68, Fault::BeforeCommit, Some(0)), (70, Fault::AfterCommit, None)]
+				[(68, Fault::BeforeCommit, Some(1)), (70, Fault::AfterCommit, None)]
 			{
 				let (pair, invoice, sent) = send_with_fault_after_reserve(seed, |store| {
 					store.fail(RESERVATIONS, KvCall::Remove, fault)
@@ -5063,7 +5063,7 @@ mod fail_stop_tests {
 				assert_eq!(operation(&pair.node), Some(FailStopOperation::IndexRemoval));
 				assert_eq!(
 					stored(&pair.store, id),
-					(Some((Some(0), PaymentStatus::Failed)), entry)
+					(Some((Some(1), PaymentStatus::Failed)), entry)
 				);
 				assert_eq!(failures(&pair.node).len(), 1);
 			}
@@ -5081,7 +5081,7 @@ mod fail_stop_tests {
 			reserved.1.notify_one();
 			assert_eq!(sending.join().unwrap(), Err(Error::FailStopped));
 			assert_eq!(hand_offs(&node), 0);
-			assert_eq!(stored(&store, id), (Some((Some(0), PaymentStatus::Pending)), Some(0)));
+			assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Pending)), Some(1)));
 			assert!(failures(&node).is_empty());
 		}
 
@@ -5094,9 +5094,36 @@ mod fail_stop_tests {
 			let sending = send_in_thread(&node, &invoice);
 			arrive(&node, &reserved);
 			assert_eq!(node.bolt11_payment().fail_for_id(id), Err(Error::InvalidPaymentId));
-			assert_eq!(stored(&store, id), (Some((Some(0), PaymentStatus::Pending)), Some(0)));
+			assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Pending)), Some(1)));
 			reserved.1.notify_one();
 			assert_eq!(sending.join().unwrap(), Err(Error::RouteNotFound));
+		}
+
+		#[test]
+		fn a_queued_failure_of_a_send_from_older_code_never_releases_a_new_one() {
+			let Pair { payee, node, store } = pair(148);
+			let invoice = invoice_from(&payee);
+			let id = record_id(&invoice);
+			let handler = crate::event::tests::event_handler_for(&node);
+			let reserved = gate(&node.fail_stop.hooks.after_reserve);
+			let sending = send_in_thread(&node, &invoice);
+			arrive(&node, &reserved);
+
+			// Older code sent under `PaymentId(hash)` and lost the record; LDK still queues the
+			// failure, which it no longer lists.
+			let queued = lightning::events::Event::PaymentFailed {
+				payment_id: id,
+				payment_hash: Some(invoice.payment_hash()),
+				reason: Some(PaymentFailureReason::RecipientRejected),
+			};
+			node.runtime.block_on(handler.handle_event(queued)).unwrap();
+			assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Pending)), Some(1)));
+			assert_eq!(node.bolt11_payment().send(&invoice, None), Err(Error::DuplicatePayment));
+
+			reserved.1.notify_one();
+			assert_eq!(sending.join().unwrap(), Err(Error::RouteNotFound));
+			assert_eq!(hand_offs(&node), 1);
+			assert_eq!(failures(&node), vec![(id, Some(PaymentFailureReason::RouteNotFound))]);
 		}
 
 		#[test]
@@ -5107,20 +5134,20 @@ mod fail_stop_tests {
 			let ending = gate(&node.fail_stop.hooks.before_end_reservation);
 			let first = send_in_thread(&node, &invoice);
 			arrive(&node, &ending);
-			assert_eq!(stored(&store, id), (Some((Some(0), PaymentStatus::Failed)), Some(0)));
+			assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Failed)), Some(1)));
 
 			let reserved = gate(&node.fail_stop.hooks.after_reserve);
 			let retry = send_in_thread(&node, &invoice);
 			arrive(&node, &reserved);
-			assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Pending)), Some(1)));
+			assert_eq!(stored(&store, id), (Some((Some(2), PaymentStatus::Pending)), Some(2)));
 
 			ending.1.notify_one();
 			assert_eq!(first.join().unwrap(), Err(Error::RouteNotFound));
-			assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Pending)), Some(1)));
+			assert_eq!(stored(&store, id), (Some((Some(2), PaymentStatus::Pending)), Some(2)));
 
 			reserved.1.notify_one();
 			assert_eq!(retry.join().unwrap(), Err(Error::RouteNotFound));
-			assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Failed)), None));
+			assert_eq!(stored(&store, id), (Some((Some(2), PaymentStatus::Failed)), None));
 		}
 
 		#[test]
@@ -5163,10 +5190,10 @@ mod fail_stop_tests {
 			paused.1.notify_one();
 			assert_eq!(removing.join().unwrap(), Err(Error::PaymentInFlight));
 			arrive(&node, &reserved);
-			assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Pending)), Some(1)));
+			assert_eq!(stored(&store, id), (Some((Some(2), PaymentStatus::Pending)), Some(2)));
 			reserved.1.notify_one();
 			assert_eq!(sending.join().unwrap(), Err(Error::RouteNotFound));
-			assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Failed)), None));
+			assert_eq!(stored(&store, id), (Some((Some(2), PaymentStatus::Failed)), None));
 		}
 
 		#[test]
@@ -5178,7 +5205,7 @@ mod fail_stop_tests {
 			node.remove_payment(&id).unwrap();
 			assert_eq!(stored(&store, id), (None, None));
 			assert_eq!(node.bolt11_payment().send(&invoice, None), Err(Error::RouteNotFound));
-			assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Failed)), None));
+			assert_eq!(stored(&store, id), (Some((Some(2), PaymentStatus::Failed)), None));
 		}
 
 		#[test]
@@ -5238,7 +5265,7 @@ mod fail_stop_tests {
 				);
 				if !in_reserve {
 					let reserve = node.reservations.reserve(details.clone(), Some(hash), None);
-					assert_eq!(node.runtime.block_on(reserve), Ok(0));
+					assert_eq!(node.runtime.block_on(reserve), Ok(1));
 				}
 				let paused = store.gate(namespace, call);
 				node.runtime.block_on(async {
@@ -5248,7 +5275,7 @@ mod fail_stop_tests {
 							let _ = reservations.reserve(details, Some(hash), None).await;
 						} else {
 							let error = Error::RouteNotFound;
-							let _ = reservations.roll_back(id, 0, Some(hash), None, error).await;
+							let _ = reservations.roll_back(id, 1, Some(hash), None, error).await;
 						}
 					};
 					tokio::select! {
@@ -5283,22 +5310,22 @@ mod fail_stop_tests {
 				PaymentStatus::Pending,
 			);
 			let reserve = node.reservations.reserve(details.clone(), Some(hash), None);
-			assert_eq!(node.runtime.block_on(reserve), Ok(0));
+			assert_eq!(node.runtime.block_on(reserve), Ok(1));
 			let paused =
 				(Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
 			*store.event_write_barrier.lock().unwrap() = Some(paused.clone());
 			node.runtime.block_on(async {
 				let rollback =
-					node.reservations.roll_back(id, 0, Some(hash), None, Error::RouteNotFound);
+					node.reservations.roll_back(id, 1, Some(hash), None, Error::RouteNotFound);
 				tokio::select! {
 					_ = rollback => panic!("the publish was held"),
 					_ = paused.0.notified() => {},
 				}
 			});
 			assert!(node.fail_stop().is_none());
-			assert_eq!(stored(&store, id), (Some((Some(0), PaymentStatus::Failed)), Some(0)));
+			assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Failed)), Some(1)));
 			let reserve = node.reservations.reserve(details, Some(hash), None);
-			assert_eq!(node.runtime.block_on(reserve), Ok(1));
+			assert_eq!(node.runtime.block_on(reserve), Ok(2));
 		}
 
 		#[cfg(feature = "unified-payments")]
@@ -5643,11 +5670,11 @@ mod fail_stop_tests {
 				assert_eq!(sending.join().unwrap(), Err(Error::FailStopped));
 				stopped.recv_timeout(DEADLINE).unwrap();
 				assert_eq!(node.start(), Err(Error::FailStopped));
-				assert_eq!(stored(&store, id), (Some((Some(0), PaymentStatus::Pending)), Some(0)));
+				assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Pending)), Some(1)));
 				drop(Arc::try_unwrap(node).ok().expect("the only handle"));
 
 				let node = rebuild_on(123, &store, None).unwrap();
-				assert_eq!(stored(&store, id), (Some((Some(0), PaymentStatus::Failed)), None));
+				assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Failed)), None));
 				assert_eq!(released(&node, id), vec![None]);
 			}
 
@@ -5663,7 +5690,7 @@ mod fail_stop_tests {
 				node.start().unwrap();
 				reserved.1.notify_one();
 				assert_eq!(sending.join().unwrap(), Err(Error::RouteNotFound));
-				assert_eq!(stored(&store, id), (Some((Some(0), PaymentStatus::Failed)), None));
+				assert_eq!(stored(&store, id), (Some((Some(1), PaymentStatus::Failed)), None));
 			}
 
 			/// Every key `store` holds, copied into a new store: a crash snapshot.

@@ -28,6 +28,7 @@ use crate::fail_stop::{FailStopCell, FailStopOperation};
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
 use crate::payment::attempt::{
 	attempt_id, hand_off_id, is_outbound_lightning, next_attempt, SendRefusal,
+	FIRST_NUMBERED_ATTEMPT,
 };
 use crate::payment::store::{
 	PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus, StoredPaymentDetails,
@@ -197,7 +198,8 @@ pub(crate) fn decide_reserve(
 		}
 	}
 
-	match next_attempt(existing, removed) {
+	let first = if hash.is_some() { FIRST_NUMBERED_ATTEMPT } else { 0 };
+	match next_attempt(existing, removed, first) {
 		Ok(attempt) => ReserveDecision::Reserve { attempt },
 		Err(refusal) => ReserveDecision::Refuse(ReserveRefusal::Attempt(refusal)),
 	}
@@ -584,7 +586,9 @@ mod tests {
 
 	#[test]
 	fn a_send_reserves_the_next_attempt_when_nothing_blocks_it() {
-		assert_eq!(decide(None, None, &[]), ReserveDecision::Reserve { attempt: 0 });
+		assert_eq!(decide(None, None, &[]), ReserveDecision::Reserve { attempt: 1 });
+		let bolt12 = decide_reserve(None, None, &[], None, &template());
+		assert_eq!(bolt12, ReserveDecision::Reserve { attempt: 0 });
 		let failed = outbound(PaymentStatus::Failed, None);
 		assert_eq!(decide(Some(&failed), None, &[]), ReserveDecision::Reserve { attempt: 1 });
 		assert_eq!(decide(None, Some(2), &[]), ReserveDecision::Reserve { attempt: 3 });

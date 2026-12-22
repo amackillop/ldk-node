@@ -5787,14 +5787,19 @@ pub(crate) mod tests {
 		#[cfg(feature = "uniffi")]
 		let entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
 		let node = builder.build_with_store(entropy, store).unwrap();
+		let event_handler = event_handler_for(&node);
+		(node, event_handler)
+	}
 
+	/// An event handler over `node`'s own stores, as the node's background processor uses.
+	pub(crate) fn event_handler_for(node: &crate::Node) -> EventHandler<Arc<Logger>> {
 		let bump_tx_event_handler = Arc::new(BumpTransactionEventHandler::new(
 			Arc::clone(&node.tx_broadcaster),
 			Arc::new(LdkWallet::new(Arc::clone(&node.wallet), Arc::clone(&node.logger))),
 			Arc::clone(&node.keys_manager),
 			Arc::clone(&node.logger),
 		));
-		let event_handler = EventHandler::new(
+		EventHandler::new(
 			Arc::clone(&node.event_queue),
 			Arc::clone(&node.wallet),
 			bump_tx_event_handler,
@@ -5822,8 +5827,7 @@ pub(crate) mod tests {
 			Arc::clone(&node.pending_funding_fee_rates),
 			Arc::clone(&node.fail_stop),
 			node.background_processor_stop_sender.subscribe(),
-		);
-		(node, event_handler)
+		)
 	}
 
 	fn bolt11_claimable_event(
@@ -8188,24 +8192,24 @@ pub(crate) mod tests {
 		fn a_payment_sent_ends_its_attempts_reservation() {
 			let store = SharedBarrierTestStore::new();
 			let (node, handler) = node_and_event_handler_with_store(store.clone());
-			assert_eq!(reserve(&node, vec![]), Ok(ReserveOutcome::Reserved { attempt: 0 }));
-			assert_eq!(summary(&store), (Some((Some(0), PaymentStatus::Pending, None)), Some(0)));
-			node.runtime.block_on(handler.handle_event(sent(record_id()))).unwrap();
-			assert_eq!(summary(&store), (Some((Some(0), PaymentStatus::Succeeded, Some(7))), None));
+			assert_eq!(reserve(&node, vec![]), Ok(ReserveOutcome::Reserved { attempt: 1 }));
+			assert_eq!(summary(&store), (Some((Some(1), PaymentStatus::Pending, None)), Some(1)));
+			node.runtime.block_on(handler.handle_event(sent(attempt_id(&hash(), 1)))).unwrap();
+			assert_eq!(summary(&store), (Some((Some(1), PaymentStatus::Succeeded, Some(7))), None));
 		}
 
 		#[test]
 		fn a_payment_sent_whose_entry_removal_fails_completes_and_fail_stops() {
 			let store = SharedBarrierTestStore::new();
 			let (node, handler) = node_and_event_handler_with_store(store.clone());
-			assert_eq!(reserve(&node, vec![]), Ok(ReserveOutcome::Reserved { attempt: 0 }));
+			assert_eq!(reserve(&node, vec![]), Ok(ReserveOutcome::Reserved { attempt: 1 }));
 			store.fail(RESERVATIONS, KvCall::Remove, Fault::BeforeCommit);
-			node.runtime.block_on(handler.handle_event(sent(record_id()))).unwrap();
+			node.runtime.block_on(handler.handle_event(sent(attempt_id(&hash(), 1)))).unwrap();
 			assert_eq!(operation(&node), Some(FailStopOperation::IndexRemoval));
 			store.reset_faults();
 			assert_eq!(
 				summary(&store),
-				(Some((Some(0), PaymentStatus::Succeeded, Some(7))), Some(0))
+				(Some((Some(1), PaymentStatus::Succeeded, Some(7))), Some(1))
 			);
 			assert_eq!(events(&node).len(), 1);
 		}
@@ -8215,50 +8219,50 @@ pub(crate) mod tests {
 			let id = record_id();
 			let store = SharedBarrierTestStore::new();
 			let (node, handler) = node_and_event_handler_with_store(store.clone());
-			assert_eq!(reserve(&node, vec![]), Ok(ReserveOutcome::Reserved { attempt: 0 }));
-			node.runtime.block_on(handler.handle_event(failed(record_id()))).unwrap();
-			assert_eq!(summary(&store), (Some((Some(0), PaymentStatus::Failed, None)), None));
+			assert_eq!(reserve(&node, vec![]), Ok(ReserveOutcome::Reserved { attempt: 1 }));
+			node.runtime.block_on(handler.handle_event(failed(attempt_id(&hash(), 1)))).unwrap();
+			assert_eq!(summary(&store), (Some((Some(1), PaymentStatus::Failed, None)), None));
 			assert_eq!(events(&node).len(), 1);
 
-			// The next attempt's entry outlives a late failure and a stale end for attempt 0.
-			assert_eq!(reserve(&node, vec![]), Ok(ReserveOutcome::Reserved { attempt: 1 }));
-			node.runtime.block_on(handler.handle_event(failed(record_id()))).unwrap();
+			// The next attempt's entry outlives a late failure and a stale end for attempt 1.
+			assert_eq!(reserve(&node, vec![]), Ok(ReserveOutcome::Reserved { attempt: 2 }));
+			node.runtime.block_on(handler.handle_event(failed(attempt_id(&hash(), 1)))).unwrap();
 			let stale = node.payment_store.end_reservation(
 				&id,
-				0,
+				1,
 				Ended::Released,
 				node.reservations.index(),
 				&node.fail_stop,
 			);
 			assert_eq!(node.runtime.block_on(stale), Ok(false));
-			assert_eq!(summary(&store), (Some((Some(1), PaymentStatus::Pending, None)), Some(1)));
+			assert_eq!(summary(&store), (Some((Some(2), PaymentStatus::Pending, None)), Some(2)));
 			assert!(events(&node).is_empty());
 
 			// The hand-off's duplicate leaves the record Pending, and ends only that attempt.
 			let still = node.payment_store.end_reservation(
 				&id,
-				1,
+				2,
 				Ended::StillPending,
 				node.reservations.index(),
 				&node.fail_stop,
 			);
 			assert_eq!(node.runtime.block_on(still), Ok(true));
-			assert_eq!(summary(&store), (Some((Some(1), PaymentStatus::Pending, None)), None));
+			assert_eq!(summary(&store), (Some((Some(2), PaymentStatus::Pending, None)), None));
 		}
 
 		#[test]
 		fn a_failure_whose_publish_fails_is_emitted_on_its_replay() {
 			let store = SharedBarrierTestStore::new();
 			let (node, handler) = node_and_event_handler_with_store(store.clone());
-			assert_eq!(reserve(&node, vec![]), Ok(ReserveOutcome::Reserved { attempt: 0 }));
+			assert_eq!(reserve(&node, vec![]), Ok(ReserveOutcome::Reserved { attempt: 1 }));
 			store.fail_event_writes.store(true, Ordering::SeqCst);
-			let first = node.runtime.block_on(handler.handle_event(failed(record_id())));
+			let first = node.runtime.block_on(handler.handle_event(failed(attempt_id(&hash(), 1))));
 			assert!(first.is_err());
 			store.reset_faults();
-			assert_eq!(summary(&store), (Some((Some(0), PaymentStatus::Failed, None)), Some(0)));
+			assert_eq!(summary(&store), (Some((Some(1), PaymentStatus::Failed, None)), Some(1)));
 
-			node.runtime.block_on(handler.handle_event(failed(record_id()))).unwrap();
-			assert_eq!(summary(&store), (Some((Some(0), PaymentStatus::Failed, None)), None));
+			node.runtime.block_on(handler.handle_event(failed(attempt_id(&hash(), 1)))).unwrap();
+			assert_eq!(summary(&store), (Some((Some(1), PaymentStatus::Failed, None)), None));
 			assert!(matches!(
 				events(&node).as_slice(),
 				[Event::PaymentFailed { payment_id, .. }] if *payment_id == record_id()
@@ -8794,7 +8798,9 @@ pub(crate) mod tests {
 		use bitcoin::hashes::Hash;
 
 		use super::*;
-		use crate::payment::attempt::{attempt_id, next_attempt, SendRefusal};
+		use crate::payment::attempt::{
+			attempt_id, next_attempt, SendRefusal, FIRST_NUMBERED_ATTEMPT,
+		};
 
 		const PREIMAGE: PaymentPreimage = PaymentPreimage([0x31; 32]);
 
@@ -8905,7 +8911,7 @@ pub(crate) mod tests {
 			assert_eq!((stored.details.status, stored.attempt), (PaymentStatus::Pending, Some(1)));
 			assert!(take_events(&node).is_empty());
 			assert_eq!(
-				next_attempt(Some(&stored), None),
+				next_attempt(Some(&stored), None, FIRST_NUMBERED_ATTEMPT),
 				Err(SendRefusal::InFlightOrSucceeded {
 					attempt: 1,
 					status: PaymentStatus::Pending

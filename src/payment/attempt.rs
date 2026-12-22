@@ -21,6 +21,12 @@ use lightning_types::payment::PaymentHash;
 use crate::payment::store::{PaymentDirection, PaymentKind, PaymentStatus, StoredPaymentDetails};
 use crate::payment::tombstone::OutboundTombstone;
 
+/// The attempt a BOLT11 or spontaneous send with no earlier attempt begins.
+///
+/// Attempt 0 is the send older code handed off under `PaymentId(hash)`, so no numbered send uses
+/// that ID, even when the old send's record is lost and its failure is still queued in LDK (J8).
+pub(crate) const FIRST_NUMBERED_ATTEMPT: u32 = 1;
+
 /// The payment ID attempt `attempt` of the payment for `hash` is handed off under.
 ///
 /// Attempt 0 uses `PaymentId(hash)`, the ID every send used before attempts were numbered.
@@ -100,13 +106,13 @@ impl From<SendRefusal> for crate::error::Error {
 	}
 }
 
-/// The attempt a BOLT11 or spontaneous send begins, given the record and the tombstone under its
-/// key: above every attempt either has handed off (J8).
+/// The attempt a send begins, given the record and the tombstone under its key: above every
+/// attempt either has handed off (J8), and at least `first`.
 ///
 /// A record that is not an outbound Lightning payment is overwritten by the send, as before
 /// attempts were numbered, so it adds no floor of its own.
 pub(crate) fn next_attempt(
-	existing: Option<&StoredPaymentDetails>, removed: Option<&OutboundTombstone>,
+	existing: Option<&StoredPaymentDetails>, removed: Option<&OutboundTombstone>, first: u32,
 ) -> Result<u32, SendRefusal> {
 	let after = |attempt: u32| attempt.checked_add(1).ok_or(SendRefusal::AttemptsExhausted);
 	let from_record = match existing {
@@ -119,7 +125,7 @@ pub(crate) fn next_attempt(
 				},
 			}
 		},
-		_ => 0,
+		_ => first,
 	};
 	let from_tombstone = removed.map(|tombstone| after(tombstone.attempt)).transpose()?;
 	Ok(from_tombstone.map_or(from_record, |floor| floor.max(from_record)))
@@ -277,11 +283,30 @@ mod tests {
 
 	#[test]
 	fn a_send_begins_the_attempt_after_a_failed_one() {
-		assert_eq!(next_attempt(None, None), Ok(0));
-		assert_eq!(next_attempt(Some(&outbound(PaymentStatus::Failed, None)), None), Ok(1));
-		assert_eq!(next_attempt(Some(&outbound(PaymentStatus::Failed, Some(3))), None), Ok(4));
+		assert_eq!(next_attempt(None, None, FIRST_NUMBERED_ATTEMPT), Ok(1));
+		assert_eq!(next_attempt(None, None, 0), Ok(0));
 		assert_eq!(
-			next_attempt(Some(&outbound(PaymentStatus::Failed, Some(u32::MAX))), None),
+			next_attempt(
+				Some(&outbound(PaymentStatus::Failed, None)),
+				None,
+				FIRST_NUMBERED_ATTEMPT
+			),
+			Ok(1)
+		);
+		assert_eq!(
+			next_attempt(
+				Some(&outbound(PaymentStatus::Failed, Some(3))),
+				None,
+				FIRST_NUMBERED_ATTEMPT
+			),
+			Ok(4)
+		);
+		assert_eq!(
+			next_attempt(
+				Some(&outbound(PaymentStatus::Failed, Some(u32::MAX))),
+				None,
+				FIRST_NUMBERED_ATTEMPT
+			),
 			Err(SendRefusal::AttemptsExhausted)
 		);
 	}
@@ -290,35 +315,35 @@ mod tests {
 	fn a_send_is_refused_while_an_attempt_is_pending_or_succeeded() {
 		for status in [PaymentStatus::Pending, PaymentStatus::Succeeded] {
 			assert_eq!(
-				next_attempt(Some(&outbound(status, Some(2))), None),
+				next_attempt(Some(&outbound(status, Some(2))), None, FIRST_NUMBERED_ATTEMPT),
 				Err(SendRefusal::InFlightOrSucceeded { attempt: 2, status })
 			);
 		}
 	}
 
 	#[test]
-	fn a_send_over_a_record_that_is_not_an_outbound_lightning_payment_starts_at_zero() {
+	fn a_send_over_a_record_that_is_not_an_outbound_lightning_payment_starts_at_the_first() {
 		let inbound = bolt11(PaymentDirection::Inbound, PaymentStatus::Failed, None);
-		assert_eq!(next_attempt(Some(&inbound), None), Ok(0));
+		assert_eq!(next_attempt(Some(&inbound), None, FIRST_NUMBERED_ATTEMPT), Ok(1));
 	}
 
 	#[test]
 	fn a_send_begins_above_the_tombstone_of_a_removed_one() {
 		let removed = |attempt| OutboundTombstone { id: PaymentId(HASH.0), attempt };
-		assert_eq!(next_attempt(None, Some(&removed(1))), Ok(2));
+		assert_eq!(next_attempt(None, Some(&removed(1)), FIRST_NUMBERED_ATTEMPT), Ok(2));
 		let inbound = bolt11(PaymentDirection::Inbound, PaymentStatus::Failed, None);
-		assert_eq!(next_attempt(Some(&inbound), Some(&removed(0))), Ok(1));
+		assert_eq!(next_attempt(Some(&inbound), Some(&removed(0)), FIRST_NUMBERED_ATTEMPT), Ok(1));
 		// A delete that failed after its tombstone leaves both, and the larger attempt wins.
 		let failed = outbound(PaymentStatus::Failed, Some(1));
-		assert_eq!(next_attempt(Some(&failed), Some(&removed(1))), Ok(2));
-		assert_eq!(next_attempt(Some(&failed), Some(&removed(4))), Ok(5));
+		assert_eq!(next_attempt(Some(&failed), Some(&removed(1)), FIRST_NUMBERED_ATTEMPT), Ok(2));
+		assert_eq!(next_attempt(Some(&failed), Some(&removed(4)), FIRST_NUMBERED_ATTEMPT), Ok(5));
 		let succeeded = outbound(PaymentStatus::Succeeded, Some(1));
 		assert_eq!(
-			next_attempt(Some(&succeeded), Some(&removed(1))),
+			next_attempt(Some(&succeeded), Some(&removed(1)), FIRST_NUMBERED_ATTEMPT),
 			Err(SendRefusal::InFlightOrSucceeded { attempt: 1, status: PaymentStatus::Succeeded })
 		);
 		assert_eq!(
-			next_attempt(None, Some(&removed(u32::MAX))),
+			next_attempt(None, Some(&removed(u32::MAX)), FIRST_NUMBERED_ATTEMPT),
 			Err(SendRefusal::AttemptsExhausted)
 		);
 	}

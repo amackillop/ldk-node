@@ -144,7 +144,7 @@ async fn an_attempt_after_the_first_binds_its_events_to_the_record() {
 	assert_eq!(sent, record_id);
 	let (inbound_id, _) = expect_payment_claimable_event!(holder, hash, AMOUNT_MSAT);
 	assert_eq!(payer.payment(&record_id).unwrap().unwrap().status, PaymentStatus::Pending);
-	assert_eq!(payer.payment(&attempt_id(&hash, 1)).unwrap(), None);
+	assert_eq!(payer.payment(&attempt_id(&hash, 2)).unwrap(), None);
 
 	holder.bolt11_payment().claim_for_id(inbound_id, preimage).unwrap();
 	expect_payment_received_event!(holder, AMOUNT_MSAT);
@@ -162,7 +162,7 @@ async fn an_attempt_after_the_first_binds_its_events_to_the_record() {
 		Err(NodeError::DuplicatePayment)
 	);
 
-	// Attempt 1 fails at the receiver instead: its failure releases the record by the record's ID.
+	// Attempt 2 fails at the receiver instead: its failure releases the record by the record's ID.
 	let preimage = PaymentPreimage([0x62; 32]);
 	let (hash, invoice) = held_invoice(&holder, preimage);
 	let record_id = PaymentId(hash.0);
@@ -188,12 +188,12 @@ async fn an_attempt_after_the_first_binds_its_events_to_the_record() {
 	holder.stop().unwrap();
 }
 
-/// Pays `invoice` on its `attempt`-th send, the earlier ones failing to route.
-async fn pay_on_attempt(
+/// Pays `invoice` after `failures` sends that fail to route, so on attempt `1 + failures`.
+async fn pay_after_failures(
 	payer: &TestNode, holder: &TestNode, hash: PaymentHash, invoice: &Bolt11Invoice,
-	preimage: PaymentPreimage, attempt: u32,
+	preimage: PaymentPreimage, failures: u32,
 ) {
-	for _ in 0..attempt {
+	for _ in 0..failures {
 		assert_eq!(
 			payer.bolt11_payment().send_using_amount(invoice, UNROUTABLE_MSAT, None),
 			Err(NodeError::RouteNotFound)
@@ -213,11 +213,11 @@ async fn a_removed_success_ldk_still_lists_refuses_the_next_send() {
 	let (payer, holder) = payer_and_holder(&bitcoind, &electrsd).await;
 
 	let mut removed = Vec::new();
-	for (attempt, byte) in [(0, 0x71), (1, 0x72)] {
+	for (failures, byte) in [(0, 0x71), (1, 0x72)] {
 		let preimage = PaymentPreimage([byte; 32]);
 		let (hash, invoice) = held_invoice(&holder, preimage);
 		let record_id = PaymentId(hash.0);
-		pay_on_attempt(&payer, &holder, hash, &invoice, preimage, attempt).await;
+		pay_after_failures(&payer, &holder, hash, &invoice, preimage, failures).await;
 		assert_eq!(payer.payment(&record_id).unwrap().unwrap().status, PaymentStatus::Succeeded);
 
 		payer.remove_payment(&record_id).unwrap();
@@ -580,7 +580,7 @@ async fn a_rebuild_from_a_cut_with_the_monitor_write_paused_keeps_the_send() {
 
 	// The manager holds the payment with a replayable update, so the build keeps it (J0).
 	let payer = rebuild(&bitcoind, &electrsd, &config, &cut);
-	assert_eq!(persisted(&cut, &record_id).await, (Some(0), true));
+	assert_eq!(persisted(&cut, &record_id).await, (Some(1), true));
 	assert_eq!(
 		payer.bolt11_payment().send_using_amount(&invoice, AMOUNT_MSAT, None),
 		Err(NodeError::DuplicatePayment)
@@ -590,7 +590,7 @@ async fn a_rebuild_from_a_cut_with_the_monitor_write_paused_keeps_the_send() {
 	expect_payment_received_event!(holder, AMOUNT_MSAT);
 	expect_payment_successful_event!(payer, record_id, None);
 	assert_eq!(payer.payment(&record_id).unwrap().unwrap().status, PaymentStatus::Succeeded);
-	assert_eq!(persisted(&cut, &record_id).await, (Some(0), false));
+	assert_eq!(persisted(&cut, &record_id).await, (Some(1), false));
 
 	payer.stop().unwrap();
 	holder.stop().unwrap();
@@ -609,12 +609,12 @@ async fn a_rebuild_from_a_cut_before_ldk_persisted_the_send_releases_it() {
 	let _paused = store.pause(&[MANAGER, MONITORS[0], MONITORS[1]]);
 	payer.bolt11_payment().send_using_amount(&invoice, AMOUNT_MSAT, None).unwrap();
 	let cut = store.snapshot().await;
-	assert_eq!(persisted(&cut, &record_id).await, (Some(0), true));
+	assert_eq!(persisted(&cut, &record_id).await, (Some(1), true));
 	payer.stop().unwrap();
 	drop(payer);
 
 	let payer = rebuild(&bitcoind, &electrsd, &config, &cut);
-	assert_eq!(persisted(&cut, &record_id).await, (Some(0), false));
+	assert_eq!(persisted(&cut, &record_id).await, (Some(1), false));
 	assert_eq!(payer.payment(&record_id).unwrap().unwrap().status, PaymentStatus::Failed);
 	assert_eq!(failure(&payer, record_id).await, None);
 	no_event_for(&holder, Duration::from_secs(5)).await;
@@ -625,7 +625,7 @@ async fn a_rebuild_from_a_cut_before_ldk_persisted_the_send_releases_it() {
 	holder.bolt11_payment().claim_for_id(inbound_id, preimage).unwrap();
 	expect_payment_received_event!(holder, AMOUNT_MSAT);
 	expect_payment_successful_event!(payer, record_id, None);
-	assert_eq!(persisted(&cut, &record_id).await, (Some(1), false));
+	assert_eq!(persisted(&cut, &record_id).await, (Some(2), false));
 	no_event_for(&holder, Duration::from_secs(5)).await;
 
 	payer.stop().unwrap();
@@ -656,7 +656,7 @@ async fn a_held_send_survives_a_stale_channel_manager() {
 		},
 		_ => unreachable!(),
 	}
-	assert_eq!(persisted(&store, &record_id).await, (Some(0), true));
+	assert_eq!(persisted(&store, &record_id).await, (Some(1), true));
 	assert_eq!(payer.payment(&record_id).unwrap().unwrap().status, PaymentStatus::Pending);
 	assert_eq!(
 		payer.bolt11_payment().send_using_amount(&invoice, AMOUNT_MSAT, None),
@@ -682,7 +682,7 @@ async fn a_send_fulfilled_before_its_event_was_handled_survives_a_stale_channel_
 	holder.bolt11_payment().claim_for_id(inbound_id, preimage).unwrap();
 	expect_payment_received_event!(holder, AMOUNT_MSAT);
 	fail_stopped(&payer, &logs).await;
-	assert_eq!(persisted(&store, &record_id).await, (Some(0), true));
+	assert_eq!(persisted(&store, &record_id).await, (Some(1), true));
 	drop(payer);
 	store.clear();
 	store.write_raw(MANAGER.0, MANAGER.1.unwrap(), stale).await;
@@ -697,7 +697,7 @@ async fn a_send_fulfilled_before_its_event_was_handled_survives_a_stale_channel_
 		other => panic!("unexpected event {:?}", other),
 	}
 	assert_eq!(payer.payment(&record_id).unwrap().unwrap().status, PaymentStatus::Pending);
-	assert_eq!(persisted(&store, &record_id).await, (Some(0), true));
+	assert_eq!(persisted(&store, &record_id).await, (Some(1), true));
 	assert_eq!(
 		payer.bolt11_payment().send_using_amount(&invoice, AMOUNT_MSAT, None),
 		Err(NodeError::DuplicatePayment)
@@ -722,7 +722,7 @@ async fn a_send_fulfilled_before_its_event_was_handled_survives_a_stale_channel_
 		other => panic!("unexpected event {:?}", other),
 	}
 	assert_eq!(payer.payment(&record_id).unwrap().unwrap().status, PaymentStatus::Succeeded);
-	assert_eq!(persisted(&store, &record_id).await, (Some(0), false));
+	assert_eq!(persisted(&store, &record_id).await, (Some(1), false));
 	assert_eq!(
 		payer.bolt11_payment().send_using_amount(&invoice, AMOUNT_MSAT, None),
 		Err(NodeError::DuplicatePayment)
@@ -746,7 +746,7 @@ async fn a_failure_ldk_queued_before_a_rebuild_is_emitted_after_r3_releases_the_
 	store.fail(&[(PAYMENTS, None)]);
 	holder.bolt11_payment().fail_for_id(inbound_id).unwrap();
 	fail_stopped(&payer, &logs).await;
-	assert_eq!(persisted(&store, &record_id).await, (Some(0), true));
+	assert_eq!(persisted(&store, &record_id).await, (Some(1), true));
 	drop(payer);
 	store.clear();
 
@@ -761,9 +761,9 @@ async fn a_failure_ldk_queued_before_a_rebuild_is_emitted_after_r3_releases_the_
 		record.failure,
 		Some(FailureProvenance::Recorded(Some(PaymentFailureReason::RecipientRejected)))
 	);
-	assert_eq!(persisted(&store, &record_id).await, (Some(0), false));
+	assert_eq!(persisted(&store, &record_id).await, (Some(1), false));
 	payer.bolt11_payment().send_using_amount(&invoice, AMOUNT_MSAT, None).unwrap();
-	assert_eq!(persisted(&store, &record_id).await, (Some(1), true));
+	assert_eq!(persisted(&store, &record_id).await, (Some(2), true));
 
 	payer.stop().unwrap();
 	holder.stop().unwrap();
@@ -782,16 +782,16 @@ async fn once_ldk_prunes_a_success_a_removed_send_takes_the_next_attempt_and_a_k
 	let kept_preimage = PaymentPreimage([0xd1; 32]);
 	let (kept_hash, kept_invoice) = held_invoice(&holder, kept_preimage);
 	let kept_id = PaymentId(kept_hash.0);
-	pay_on_attempt(&payer, &holder, kept_hash, &kept_invoice, kept_preimage, 0).await;
+	pay_after_failures(&payer, &holder, kept_hash, &kept_invoice, kept_preimage, 0).await;
 
 	let removed_preimage = PaymentPreimage([0xd2; 32]);
 	let (removed_hash, removed_invoice) = held_invoice(&holder, removed_preimage);
 	let removed_id = PaymentId(removed_hash.0);
-	pay_on_attempt(&payer, &holder, removed_hash, &removed_invoice, removed_preimage, 1).await;
+	pay_after_failures(&payer, &holder, removed_hash, &removed_invoice, removed_preimage, 1).await;
 	payer.remove_payment(&removed_id).unwrap();
 
 	// While LDK lists the success, the removed send is refused; once pruned, its tombstone gives
-	// the next send attempt 2.
+	// the next send attempt 3.
 	let removed_at = Instant::now();
 	let sent = loop {
 		match payer.bolt11_payment().send_using_amount(&removed_invoice, AMOUNT_MSAT, None) {
@@ -804,7 +804,7 @@ async fn once_ldk_prunes_a_success_a_removed_send_takes_the_next_attempt_and_a_k
 		}
 	};
 	assert_eq!(sent, Ok(removed_id));
-	assert_eq!(persisted(&store, &removed_id).await, (Some(2), true));
+	assert_eq!(persisted(&store, &removed_id).await, (Some(3), true));
 	let (inbound_id, _) = expect_payment_claimable_event!(holder, removed_hash, AMOUNT_MSAT);
 	holder.bolt11_payment().fail_for_id(inbound_id).unwrap();
 	assert!(failure(&payer, removed_id).await.is_some());
@@ -819,7 +819,7 @@ async fn once_ldk_prunes_a_success_a_removed_send_takes_the_next_attempt_and_a_k
 		Err(NodeError::DuplicatePayment)
 	);
 	assert_eq!(payer.payment(&kept_id).unwrap().unwrap().status, PaymentStatus::Succeeded);
-	assert_eq!(persisted(&store, &kept_id).await, (Some(0), false));
+	assert_eq!(persisted(&store, &kept_id).await, (Some(1), false));
 	no_event_for(&holder, Duration::from_secs(5)).await;
 
 	payer.stop().unwrap();
