@@ -36,6 +36,7 @@ use crate::payment::inbound_hash_index::InboundPaymentHashIndex;
 use crate::payment::store::{
 	PaymentDetails, PaymentDetailsUpdate, PaymentDirection, PaymentKind, PaymentStatus,
 };
+use crate::payment::validate::{check_invoice, InvoiceRefusal};
 use crate::peer_store::{PeerInfo, PeerStore};
 use crate::runtime::Runtime;
 use crate::types::{ChannelManager, PaymentStore, TombstoneStore};
@@ -176,6 +177,23 @@ impl Bolt11Payment {
 		route_parameters: Option<RouteParametersConfig>,
 		declared_total_mpp_value_msat_override: Option<u64>, invalid_amount_log: &'static str,
 	) -> Result<PaymentId, Error> {
+		let payment_amount_msat = check_invoice(
+			invoice,
+			self.config.network,
+			amount_msat,
+			declared_total_mpp_value_msat_override,
+		)
+		.map_err(|refusal| {
+			match refusal {
+				InvoiceRefusal::WrongNetwork { .. } => log_error!(
+					self.logger,
+					"Failed to send payment: invoice is for a different network"
+				),
+				_ => log_error!(self.logger, "{}: {:?}", invalid_amount_log, refusal),
+			}
+			Error::from(refusal)
+		})?;
+
 		let payment_hash = invoice.payment_hash();
 		let payment_id = PaymentId(invoice.payment_hash().0);
 		let existing = self.runtime.block_on(self.payment_store.get_stored(&payment_id))?;
@@ -193,13 +211,6 @@ impl Bolt11Payment {
 			route_parameters.or(self.config.route_parameters).unwrap_or_default();
 		let retry_strategy = self.config.payment_retry_strategy;
 		let payment_secret = Some(*invoice.payment_secret());
-		let payment_amount_msat = match amount_msat.or_else(|| invoice.amount_milli_satoshis()) {
-			Some(amount_msat) => amount_msat,
-			None => {
-				log_error!(self.logger, "{}", invalid_amount_log);
-				return Err(Error::InvalidInvoice);
-			},
-		};
 
 		let optional_params = OptionalBolt11PaymentParams {
 			retry_strategy,

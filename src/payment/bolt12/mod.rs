@@ -39,6 +39,7 @@ use crate::liquidity::client::lsps2::state::LeaseCacheTargetId;
 use crate::liquidity::LiquiditySource;
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
 use crate::payment::store::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
+use crate::payment::validate::check_offer;
 use crate::runtime::Runtime;
 use crate::types::{ChannelManager, KeysManager, PaymentStore};
 
@@ -137,6 +138,17 @@ impl Bolt12Payment {
 		}
 	}
 
+	/// Refuses, before anything is written, a send LDK would refuse synchronously.
+	fn check_offer(
+		&self, offer: &LdkOffer, amount_msat: Option<u64>, quantity: Option<u64>,
+	) -> Result<(), Error> {
+		let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+		check_offer(offer, self.config.network, amount_msat, quantity, now).map_err(|refusal| {
+			log_error!(self.logger, "Failed to send payment for the offer: {:?}", refusal);
+			Error::from(refusal)
+		})
+	}
+
 	pub(crate) fn send_using_amount_inner(
 		&self, offer: &Offer, amount_msat: u64, quantity: Option<u64>, payer_note: Option<String>,
 		route_parameters: Option<RouteParametersConfig>, hrn: Option<HumanReadableName>,
@@ -163,6 +175,7 @@ impl Bolt12Payment {
 				"Failed to pay as the given amount needs to be at least the offer amount: required {}msat, gave {}msat.", offer_amount_msat, amount_msat);
 			return Err(Error::InvalidAmount);
 		}
+		self.check_offer(&offer, Some(amount_msat), quantity)?;
 
 		let params = OptionalOfferPaymentParams {
 			payer_note: payer_note.clone(),
@@ -385,6 +398,7 @@ impl Bolt12Payment {
 			})?,
 			None => offer_amount_msat,
 		};
+		self.check_offer(&offer, None, quantity)?;
 
 		let params = OptionalOfferPaymentParams {
 			payer_note: payer_note.clone(),

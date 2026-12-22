@@ -79,6 +79,20 @@ impl SpontaneousPayment {
 		let payment_hash = PaymentHash::from(payment_preimage);
 		let payment_id = PaymentId(payment_hash.0);
 
+		let mut recipient_fields = RecipientOnionFields::spontaneous_empty(amount_msat);
+		if let Some(tlvs) = custom_tlvs {
+			let tlvs_vec = tlvs.into_iter().map(|tlv| (tlv.type_num, tlv.value)).collect();
+			recipient_fields = recipient_fields.with_custom_tlvs(
+				RecipientCustomTlvs::new(tlvs_vec).map_err(|()| {
+					log_error!(
+						self.logger,
+						"Attempted to set payment custom TLVs to a spec-defined value"
+					);
+					Error::InvalidCustomTlvs
+				})?,
+			);
+		}
+
 		let existing = self.runtime.block_on(self.payment_store.get_stored(&payment_id))?;
 		let removed = self.runtime.block_on(self.tombstones.get(&payment_id))?;
 		let attempt = next_attempt(existing.as_ref(), removed.as_ref()).map_err(|refusal| {
@@ -97,20 +111,6 @@ impl SpontaneousPayment {
 
 		if let Some(config) = route_parameters.as_ref().or(self.config.route_parameters.as_ref()) {
 			apply_route_parameters_config(&mut route_params, config);
-		}
-
-		let mut recipient_fields = RecipientOnionFields::spontaneous_empty(amount_msat);
-		if let Some(tlvs) = custom_tlvs {
-			let tlvs_vec = tlvs.into_iter().map(|tlv| (tlv.type_num, tlv.value)).collect();
-			recipient_fields = recipient_fields.with_custom_tlvs(
-				RecipientCustomTlvs::new(tlvs_vec).map_err(|()| {
-					log_error!(
-						self.logger,
-						"Attempted to set payment custom TLVs to a spec-defined value"
-					);
-					Error::InvalidCustomTlvs
-				})?,
-			);
 		}
 
 		match self.channel_manager.send_spontaneous_payment(

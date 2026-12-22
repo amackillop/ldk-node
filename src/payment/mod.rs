@@ -23,6 +23,7 @@ pub(crate) mod store;
 pub(crate) mod tombstone;
 #[cfg(feature = "unified-payments")]
 mod unified;
+pub(crate) mod validate;
 
 pub use bolt11::Bolt11Payment;
 pub(crate) use bolt12::NodeOffersMessageHandler;

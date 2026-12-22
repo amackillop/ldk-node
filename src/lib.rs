@@ -4317,6 +4317,71 @@ mod fail_stop_tests {
 	}
 
 	#[test]
+	fn a_send_ldk_would_refuse_writes_nothing() {
+		use std::num::NonZeroU64;
+
+		use lightning::offers::offer::{OfferBuilder, Quantity};
+
+		let (payee, _) = Setup::new(12).build();
+		let (node, _) = Setup::new(13).build();
+		node.start().unwrap();
+		let offer = |quantity| {
+			OfferBuilder::new(payee.node_id())
+				.chain(bitcoin::Network::Testnet)
+				.amount_msats(1_000)
+				.supported_quantity(quantity)
+		};
+		let bounded = Quantity::Bounded(NonZeroU64::new(3).unwrap());
+		let expired = offer(Quantity::One).absolute_expiry(Duration::from_secs(1)).build().unwrap();
+		let mainnet = OfferBuilder::new(payee.node_id()).amount_msats(1_000).build().unwrap();
+		let bolt12 = node.bolt12_payment();
+		assert_eq!(
+			bolt12.send(&expired, None, None, None),
+			Err(Error::InvoiceRequestCreationFailed)
+		);
+		assert_eq!(
+			bolt12.send_using_amount(&expired, 1_000, None, None, None),
+			Err(Error::InvoiceRequestCreationFailed)
+		);
+		assert_eq!(bolt12.send(&mainnet, None, None, None), Err(Error::InvalidNetwork));
+		let three = offer(bounded).build().unwrap();
+		assert_eq!(bolt12.send(&three, Some(4), None, None), Err(Error::InvalidQuantity));
+		assert_eq!(
+			bolt12.send_using_amount(&three, 2_999, Some(3), None, None),
+			Err(Error::InvalidAmount)
+		);
+		let open = OfferBuilder::new(payee.node_id()).chain(bitcoin::Network::Testnet).build();
+		assert_eq!(
+			bolt12.send_using_amount(&open.unwrap(), u64::MAX, None, None, None),
+			Err(Error::InvalidAmount)
+		);
+		// LDK requests one item for an offer that expects a quantity, so none is not refused.
+		assert_ne!(bolt12.send(&three, None, None, None), Err(Error::InvalidQuantity));
+
+		let custom_tlvs = vec![CustomTlvRecord { type_num: 5, value: vec![1] }];
+		assert_eq!(
+			node.spontaneous_payment().send_with_custom_tlvs(
+				1_000,
+				payee.node_id(),
+				None,
+				custom_tlvs
+			),
+			Err(Error::InvalidCustomTlvs)
+		);
+
+		// Only the send that passed the checks may have written a record.
+		let payments = node.list_payments(None).unwrap().payments;
+		let others: Vec<_> = payments
+			.iter()
+			.filter(|p| {
+				!matches!(p.kind, PaymentKind::Bolt12Offer { offer_id, quantity: None, .. }
+					if offer_id == three.id())
+			})
+			.collect();
+		assert!(others.is_empty(), "{:?}", others);
+	}
+
+	#[test]
 	fn a_fail_stopped_node_refuses_every_send() {
 		let (payee, _) = Setup::new(8).build();
 		payee.start().unwrap();
