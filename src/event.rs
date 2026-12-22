@@ -8977,7 +8977,7 @@ pub(crate) mod tests {
 			assert!(node.runtime.block_on(event_handler.handle_event(event.clone())).is_err());
 			let stop = node.fail_stop().expect("the write's failure must fail-stop the node");
 			assert_eq!(stop.operation, operation);
-			assert_eq!(stop.payment_id, record_id());
+			assert_eq!(stop.record, crate::FailStopRecord::Payment(record_id()));
 			assert!(matches!(stop.cause, FailStopCause::Io { kind: k, .. } if k == kind));
 			assert_eq!(*seen.causes.lock().unwrap(), vec![(stop, false)]);
 			assert_eq!(status(&node), PaymentStatus::Pending);

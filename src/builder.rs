@@ -470,11 +470,12 @@ impl NodeBuilder {
 		}
 	}
 
-	/// Sets what the node calls when a payment-path store call has an unknown outcome: a write or
-	/// removal that returned an error, or whose future was dropped before it completed.
+	/// Sets what the node calls when a payment-path or wallet-lock store call has an unknown
+	/// outcome: a write or removal that returned an error, or whose future was dropped before it
+	/// completed.
 	///
-	/// The node then refuses every send, the on-chain ones included, and every
-	/// [`Node::remove_payment`] with [`Error::FailStopped`], and stops
+	/// The node then refuses every send, the on-chain ones included, every
+	/// [`Node::remove_payment`] and every wallet lock change with [`Error::FailStopped`], and stops
 	/// itself, and only a new build recovers. The handler is called once per session, in the
 	/// thread whose store call failed, before anything on that path logs, and possibly under a
 	/// payment lock or in a `Drop` impl. It must return or exit the process: one that blocks

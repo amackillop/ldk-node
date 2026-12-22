@@ -145,7 +145,7 @@ pub use event::{
 };
 use event::{EventHandler, EventQueue};
 use fail_stop::FailStopCell;
-pub use fail_stop::{FailStop, FailStopCause, FailStopOperation};
+pub use fail_stop::{FailStop, FailStopCause, FailStopOperation, FailStopRecord};
 use fee_estimator::{
 	rbf_splice_feerate, splice_bid_feerate, splice_max_feerate, ConfirmationTarget, FeeEstimator,
 	OnchainFeeEstimator,
@@ -1102,10 +1102,10 @@ impl Node {
 		}
 	}
 
-	/// Returns why the node fail-stopped, if it has: the first payment-path store call of this
-	/// session whose outcome is unknown. Once set, every send, the on-chain ones included, and
-	/// [`Node::remove_payment`] return [`Error::FailStopped`], the node stops itself, and only a
-	/// new build recovers.
+	/// Returns why the node fail-stopped, if it has: the first payment-path or wallet-lock store
+	/// call of this session whose outcome is unknown. Once set, every send, the on-chain ones
+	/// included, [`Node::remove_payment`] and every wallet lock change return
+	/// [`Error::FailStopped`], the node stops itself, and only a new build recovers.
 	pub fn fail_stop(&self) -> Option<FailStop> {
 		self.fail_stop.get().cloned()
 	}
@@ -3652,9 +3652,9 @@ pub(crate) fn spawn_fail_stop_task(
 			if let Some(stop) = cell.get() {
 				log_error!(
 					sequence.logger,
-					"Stopping: the {} for payment {} has an unknown outcome: {}",
+					"Stopping: the {} for {} has an unknown outcome: {}",
 					stop.operation,
-					stop.payment_id,
+					stop.record,
 					stop.cause
 				);
 			}

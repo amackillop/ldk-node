@@ -165,8 +165,9 @@ pub enum Error {
 	SpliceContributionMismatch,
 	/// The payment is an outbound Lightning send still in flight, which cannot be removed.
 	PaymentInFlight,
-	/// A payment-path store call had an unknown outcome, so the node refuses payment operations
-	/// and stops itself. [`crate::Node::fail_stop`] names the call; only a new build recovers.
+	/// A payment-path or wallet-lock store call had an unknown outcome, so the node refuses
+	/// payment operations and wallet lock changes and stops itself. [`crate::Node::fail_stop`]
+	/// names the call; only a new build recovers.
 	FailStopped,
 }
 
@@ -179,7 +180,7 @@ impl fmt::Display for Error {
 				write!(f, "The payment is still in flight and cannot be removed.")
 			},
 			Self::FailStopped => {
-				write!(f, "Node stopped after a payment store call with an unknown outcome.")
+				write!(f, "Node stopped after a store call with an unknown outcome.")
 			},
 			Self::OnchainTxCreationFailed => {
 				write!(f, "On-chain transaction could not be created.")

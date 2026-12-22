@@ -5,11 +5,12 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
-//! Stopping the node when a payment-path store call fails or is abandoned.
+//! Stopping the node when a payment-path or wallet-lock store call fails or is abandoned.
 //!
 //! A write whose outcome the node cannot know may have committed or not. The node does not guess:
-//! the first such write sets one session-wide cause, every later payment-path call is refused,
-//! and the node stops itself. Only a new build, which reads the store afresh, recovers.
+//! the first such write sets one session-wide cause, every later payment-path call and wallet
+//! lock change is refused, and the node stops itself. Only a new build, which reads the store
+//! afresh, recovers.
 
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -21,13 +22,17 @@ use lightning::ln::channelmanager::PaymentId;
 
 use crate::Error;
 
-/// The payment-path store call that failed or was abandoned.
+/// The store call that failed or was abandoned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailStopOperation {
 	/// The delete of a reservation's index entry when its send ends.
 	IndexRemoval,
 	/// The write of a reservation's index entry, before its record.
 	IndexWrite,
+	/// The write of the wallet's record of which owner holds each locked output.
+	InputOwnersWrite,
+	/// The write of the wallet's output locks that an owner change or a signed splice round moved.
+	OwnedLockWrite,
 	/// The write that records a send's attempt as failed after LDK reported it.
 	PaymentFailedWrite,
 	/// The write that records a send as succeeded after LDK reported it.
@@ -45,9 +50,23 @@ pub enum FailStopOperation {
 	RollbackWrite,
 	/// A removal's write of a send's tombstone.
 	TombstoneWrite,
+	/// The write of the wallet's pending changes before an owner change reads the depths they
+	/// show.
+	WalletFlush,
 }
 
-/// Why a payment-path store call has no known outcome.
+/// The record a failed or abandoned store call acted on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailStopRecord {
+	/// The wallet's record of which owner holds each locked output.
+	InputOwners,
+	/// The record of the payment with this ID.
+	Payment(PaymentId),
+	/// The on-chain wallet's persisted state, its output locks included.
+	Wallet,
+}
+
+/// Why a store call has no known outcome.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FailStopCause {
 	/// The call's future was dropped before it completed.
@@ -61,13 +80,13 @@ pub enum FailStopCause {
 	},
 }
 
-/// The first payment-path store call of a session whose outcome is unknown.
+/// The first payment-path or wallet-lock store call of a session whose outcome is unknown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FailStop {
 	/// The call that failed or was abandoned.
 	pub operation: FailStopOperation,
-	/// The ID of the payment record it acted on.
-	pub payment_id: PaymentId,
+	/// The record it acted on.
+	pub record: FailStopRecord,
 	/// Why its outcome is unknown.
 	pub cause: FailStopCause,
 }
@@ -77,6 +96,8 @@ impl fmt::Display for FailStopOperation {
 		let name = match self {
 			Self::IndexRemoval => "reservation index removal",
 			Self::IndexWrite => "reservation index write",
+			Self::InputOwnersWrite => "input owners write",
+			Self::OwnedLockWrite => "owned lock write",
 			Self::PaymentFailedWrite => "payment failure write",
 			Self::PaymentSentWrite => "payment success write",
 			Self::ReconcileWrite => "build reconcile write",
@@ -85,8 +106,19 @@ impl fmt::Display for FailStopOperation {
 			Self::ReserveWrite => "reservation write",
 			Self::RollbackWrite => "rollback write",
 			Self::TombstoneWrite => "tombstone write",
+			Self::WalletFlush => "wallet flush",
 		};
 		f.write_str(name)
+	}
+}
+
+impl fmt::Display for FailStopRecord {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::InputOwners => f.write_str("the wallet's input owners"),
+			Self::Payment(payment_id) => write!(f, "payment {}", payment_id),
+			Self::Wallet => f.write_str("the on-chain wallet"),
+		}
 	}
 }
 
@@ -105,8 +137,8 @@ impl fmt::Display for FailStop {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		write!(
 			f,
-			"the node stopped: its {} for payment {} has an unknown outcome",
-			self.operation, self.payment_id
+			"the node stopped: its {} for {} has an unknown outcome",
+			self.operation, self.record
 		)
 	}
 }
@@ -233,7 +265,14 @@ impl FailStopCell {
 	pub(crate) fn arm(
 		&self, operation: FailStopOperation, payment_id: PaymentId,
 	) -> FailStopGuard<'_> {
-		FailStopGuard { cell: self, operation, payment_id, armed: true }
+		self.arm_on(operation, FailStopRecord::Payment(payment_id))
+	}
+
+	/// Arms a guard for one store call on `record`.
+	pub(crate) fn arm_on(
+		&self, operation: FailStopOperation, record: FailStopRecord,
+	) -> FailStopGuard<'_> {
+		FailStopGuard { cell: self, operation, record, armed: true }
 	}
 
 	/// Sets the cause unless one is set, then runs the handler and wakes the stop task, in that
@@ -251,12 +290,12 @@ impl FailStopCell {
 	}
 }
 
-/// Armed for one payment-path store call: its result goes to [`Self::observe`] before anything
+/// Armed for one store call: its result goes to [`Self::observe`] before anything
 /// logs, and dropping it unobserved records the call as abandoned.
 pub(crate) struct FailStopGuard<'a> {
 	cell: &'a FailStopCell,
 	operation: FailStopOperation,
-	payment_id: PaymentId,
+	record: FailStopRecord,
 	armed: bool,
 }
 
@@ -266,11 +305,7 @@ impl FailStopGuard<'_> {
 		// Armed until the cause is set: a store's error type may panic as it formats.
 		if let Err(e) = &result {
 			let cause = FailStopCause::Io { kind: e.kind(), message: e.to_string() };
-			self.cell.set(FailStop {
-				operation: self.operation,
-				payment_id: self.payment_id,
-				cause,
-			});
+			self.cell.set(FailStop { operation: self.operation, record: self.record, cause });
 		}
 		self.armed = false;
 		result
@@ -282,7 +317,7 @@ impl Drop for FailStopGuard<'_> {
 		if self.armed {
 			self.cell.set(FailStop {
 				operation: self.operation,
-				payment_id: self.payment_id,
+				record: self.record,
 				cause: FailStopCause::Cancelled,
 			});
 		}
@@ -319,7 +354,7 @@ mod tests {
 
 		let expected = FailStop {
 			operation: FailStopOperation::PaymentSentWrite,
-			payment_id: ID,
+			record: FailStopRecord::Payment(ID),
 			cause: FailStopCause::Io { kind: io::ErrorKind::TimedOut, message },
 		};
 		assert_eq!(cell.get(), Some(&expected));
@@ -398,7 +433,7 @@ mod tests {
 	fn the_cause_is_an_error_with_its_cause_as_source() {
 		let stop = FailStop {
 			operation: FailStopOperation::PaymentSentWrite,
-			payment_id: ID,
+			record: FailStopRecord::Payment(ID),
 			cause: FailStopCause::Cancelled,
 		};
 		let source = std::error::Error::source(&stop).map(|s| s.to_string());
