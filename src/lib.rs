@@ -4767,6 +4767,42 @@ mod fail_stop_tests {
 		}
 
 		#[test]
+		fn a_refund_abandoned_after_its_hand_off_is_released_by_ldks_failure_alone() {
+			let Pair { node, store, .. } = pair(130);
+			let mut peer = Setup::new(132);
+			peer.listen = true;
+			let (peer, peer_address) = peer.build();
+			peer.start().unwrap();
+			node.connect(peer.node_id(), peer_address, false).unwrap();
+			node.bolt12_payment().initiate_refund(1_000, 3600, None, None, None).unwrap();
+			let payments = node.list_payments(None).unwrap().payments;
+			let [refund] = payments.as_slice() else { panic!("{:?}", payments) };
+			let id = refund.id;
+
+			assert_eq!(node.bolt12_payment().abandon_refund(id), Error::RefundCreationFailed);
+			let event = (0..500)
+				.find_map(|_| {
+					node.next_event().or_else(|| {
+						std::thread::sleep(Duration::from_millis(10));
+						None
+					})
+				})
+				.expect("LDK fails the abandoned refund");
+			match event {
+				Event::PaymentFailed { payment_id, payment_hash: None, reason } => {
+					assert_eq!(payment_id, id);
+					assert_eq!(reason, Some(PaymentFailureReason::UserAbandoned));
+				},
+				other => panic!("{:?}", other),
+			}
+			node.event_handled().unwrap();
+			assert_eq!(stored(&store, id), (Some((Some(0), PaymentStatus::Failed)), None));
+			assert!(failures(&node).is_empty());
+			assert!(node.channel_manager.list_recent_payments().is_empty());
+			assert!(node.fail_stop().is_none());
+		}
+
+		#[test]
 		fn every_send_entry_point_reserves_before_its_hand_off() {
 			type SendFn = Box<dyn Fn(&Node, &Node) -> Result<(), Error>>;
 			let offer = |payee: &Node| {

@@ -724,10 +724,13 @@ impl Bolt12Payment {
 			refund_builder = refund_builder.payer_note(note);
 		}
 
-		let refund = refund_builder.build().map_err(|e| {
-			log_error!(self.logger, "Failed to create refund: {:?}", e);
-			Error::RefundCreationFailed
-		})?;
+		let refund = match refund_builder.build() {
+			Ok(refund) => refund,
+			Err(e) => {
+				log_error!(self.logger, "Failed to create refund: {:?}", e);
+				return Err(self.abandon_refund(payment_id));
+			},
+		};
 
 		log_info!(self.logger, "Offering refund of {}msat", amount_msat);
 
@@ -754,6 +757,15 @@ impl Bolt12Payment {
 			.get_async_receive_offer()
 			.map(maybe_wrap)
 			.or(Err(Error::OfferCreationFailed))
+	}
+}
+
+impl Bolt12Payment {
+	/// Abandons a refund LDK already awaits an invoice for. LDK then fails it with an event that
+	/// releases its record and reservation (r2), as the attempt reached LDK.
+	pub(crate) fn abandon_refund(&self, payment_id: PaymentId) -> Error {
+		self.channel_manager.abandon_payment(payment_id);
+		Error::RefundCreationFailed
 	}
 }
 

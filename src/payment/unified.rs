@@ -348,10 +348,8 @@ impl UnifiedPayment {
 						Err(Error::NotRunning) => {
 							return Err(Error::NotRunning);
 						},
-						// A persistence failure may occur after the Lightning payment has
-						// already been initiated with the ChannelManager. Falling back to
-						// the BOLT11 invoice in that case would double-pay, so we abort
-						// instead of proceeding to the next payment method.
+						// LDK never took the attempt, but its record or event may be unwritten;
+						// falling back would start a second payment before this one is settled.
 						Err(Error::PersistenceFailed) => {
 							log_error!(self.logger, "Failed to send BOLT12 offer: PersistenceFailed. This is part of a unified payment. Aborting to avoid a potential duplicate payment.");
 							return Err(Error::PersistenceFailed);
@@ -383,10 +381,8 @@ impl UnifiedPayment {
 						Err(Error::NotRunning) => {
 							return Err(Error::NotRunning);
 						},
-						// A persistence failure may occur after the Lightning payment has
-						// already been initiated with the ChannelManager. Falling back to
-						// the on-chain method in that case would double-pay, so we abort
-						// instead of proceeding to the next payment method.
+						// LDK never took the attempt, but its record or event may be unwritten;
+						// falling back would start a second payment before this one is settled.
 						Err(Error::PersistenceFailed) => {
 							log_error!(self.logger, "Failed to send BOLT11 invoice: PersistenceFailed. This is part of a unified payment. Aborting to avoid a potential duplicate payment.");
 							return Err(Error::PersistenceFailed);
