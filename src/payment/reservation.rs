@@ -150,29 +150,33 @@ pub(crate) struct RepairTemplate {
 	pub(crate) invoice_amount_msat: Option<u64>,
 }
 
-/// Decides a reserve (J2, J9). `hash` is `None` for a send outside J9, such as BOLT 12.
-pub(crate) fn decide_reserve(
-	existing: Option<&StoredPaymentDetails>, removed: Option<&OutboundTombstone>,
-	listed: &[Listed], hash: Option<&PaymentHash>, template: &RepairTemplate,
-) -> ReserveDecision {
+/// The refusal a reserve owes the record under its key alone: another payment's, or a send in
+/// flight or succeeded. Decided before the tombstone or LDK's listing is read.
+pub(crate) fn refuse_existing(existing: Option<&StoredPaymentDetails>) -> Option<ReserveRefusal> {
 	match existing {
 		Some(record)
 			if record.details.direction != PaymentDirection::Outbound
 				|| !record.details.kind.is_lightning_payment() =>
 		{
-			return ReserveDecision::Refuse(ReserveRefusal::OtherPayment {
-				direction: record.details.direction,
-			});
+			Some(ReserveRefusal::OtherPayment { direction: record.details.direction })
 		},
 		Some(record) if record.details.status != PaymentStatus::Failed => {
-			return ReserveDecision::Refuse(ReserveRefusal::Attempt(
-				SendRefusal::InFlightOrSucceeded {
-					attempt: record.attempt.unwrap_or(0),
-					status: record.details.status,
-				},
-			));
+			Some(ReserveRefusal::Attempt(SendRefusal::InFlightOrSucceeded {
+				attempt: record.attempt.unwrap_or(0),
+				status: record.details.status,
+			}))
 		},
-		_ => {},
+		_ => None,
+	}
+}
+
+/// Decides a reserve (J2, J9). `hash` is `None` for a send outside J9, such as BOLT 12.
+pub(crate) fn decide_reserve(
+	existing: Option<&StoredPaymentDetails>, removed: Option<&OutboundTombstone>,
+	listed: &[Listed], hash: Option<&PaymentHash>, template: &RepairTemplate,
+) -> ReserveDecision {
+	if let Some(refusal) = refuse_existing(existing) {
+		return ReserveDecision::Refuse(refusal);
 	}
 
 	if let Some(hash) = hash {

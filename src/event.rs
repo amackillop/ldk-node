@@ -7992,6 +7992,69 @@ pub(crate) mod tests {
 		}
 
 		#[test]
+		fn a_reserve_refuses_the_record_under_its_key_before_any_other_read() {
+			use crate::payment::attempt::SendRefusal;
+			use crate::payment::reservation::{RepairTemplate, ReserveOutcome, ReserveRefusal};
+			for (direction, status, refusal) in [
+				(
+					PaymentDirection::Inbound,
+					PaymentStatus::Succeeded,
+					ReserveRefusal::OtherPayment { direction: PaymentDirection::Inbound },
+				),
+				(
+					PaymentDirection::Outbound,
+					PaymentStatus::Pending,
+					ReserveRefusal::Attempt(SendRefusal::InFlightOrSucceeded {
+						attempt: 1,
+						status: PaymentStatus::Pending,
+					}),
+				),
+				(
+					PaymentDirection::Outbound,
+					PaymentStatus::Succeeded,
+					ReserveRefusal::Attempt(SendRefusal::InFlightOrSucceeded {
+						attempt: 1,
+						status: PaymentStatus::Succeeded,
+					}),
+				),
+			] {
+				let store = SharedBarrierTestStore::new();
+				let (node, _) = node_and_event_handler_with_store(store.clone());
+				seed(&node, direction, status, Some(1));
+				store.fail_tombstone_reads.store(true, Ordering::SeqCst);
+				let kind = PaymentKind::Bolt11 {
+					hash: hash(),
+					preimage: None,
+					secret: None,
+					counterparty_skimmed_fee_msat: None,
+				};
+				let record = PaymentDetails::new(
+					record_id(),
+					kind,
+					Some(5_000),
+					None,
+					PaymentDirection::Outbound,
+					PaymentStatus::Pending,
+				);
+				let template = RepairTemplate { record, invoice_amount_msat: Some(5_000) };
+				let listings = std::sync::atomic::AtomicUsize::new(0);
+				let reserved = node.runtime.block_on(node.payment_store.reserve(
+					&template,
+					Some(hash()),
+					&node.tombstones,
+					node.reservations.index(),
+					&node.fail_stop,
+					|| {
+						listings.fetch_add(1, Ordering::SeqCst);
+						Vec::new()
+					},
+				));
+				assert_eq!(reserved, Ok(ReserveOutcome::Refused(refusal)));
+				assert_eq!(listings.load(Ordering::SeqCst), 0);
+			}
+		}
+
+		#[test]
 		fn a_failed_tombstone_read_replays_the_event() {
 			let store = SharedBarrierTestStore::new();
 			let (node, _) = node_and_event_handler_with_store(store.clone());

@@ -32,8 +32,8 @@ use crate::fail_stop::{FailStopCell, FailStopOperation};
 use crate::logger::{LdkLogger, Logger};
 use crate::payment::attempt::{plan_removal, RemovalPlan};
 use crate::payment::reservation::{
-	decide_reserve, listed_for, may_end, reconcile, Ended, Reconcile, RepairTemplate,
-	ReservationEntry, ReservationIndex, ReserveDecision, ReserveOutcome,
+	decide_reserve, listed_for, may_end, reconcile, refuse_existing, Ended, Reconcile,
+	RepairTemplate, ReservationEntry, ReservationIndex, ReserveDecision, ReserveOutcome,
 };
 use crate::payment::tombstone::TombstoneStore;
 use crate::types::DynStore;
@@ -507,6 +507,10 @@ where
 		let outcome_ref = &mut outcome;
 		self.0
 			.mutate_with_guarded(&id, fail_stop, id, |current| async move {
+				if let Some(refusal) = refuse_existing(current.as_ref()) {
+					*outcome_ref = Some(ReserveOutcome::Refused(refusal));
+					return Ok(None);
+				}
 				let removed = tombstones.get(&id).await?;
 				let listed = hash.map(|hash| listed_for(&recent(), &hash)).unwrap_or_default();
 				let decision = decide_reserve(
