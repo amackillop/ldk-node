@@ -2726,6 +2726,7 @@ where
 									updated.attempt.is_some() && updated.failure_reason == reason;
 								updated.attempt = Some(current_attempt(current));
 								updated.failure_reason = reason;
+								updated.details.stamp();
 								(details_changed || !recorded).then_some(updated)
 							},
 						)
@@ -8252,6 +8253,64 @@ pub(crate) mod tests {
 				Some(event)
 			})
 			.collect()
+		}
+
+		#[test]
+		fn every_status_write_stamps_its_update_time() {
+			let old = |status: PaymentStatus, attempt: u32| {
+				let mut details = details(status);
+				details.latest_update_timestamp = 1;
+				StoredPaymentDetails {
+					attempt: Some(attempt),
+					..StoredPaymentDetails::new_unemitted(details)
+				}
+			};
+			let written = |store: &SharedBarrierTestStore| {
+				persisted(store).0.map(|record| record.details.latest_update_timestamp)
+			};
+			let reason = Some(PaymentFailureReason::RecipientRejected);
+			let index_entry = |node: &crate::Node| {
+				let index = node.reservations.index();
+				node.runtime.block_on(index.open(record_id(), 1, &node.fail_stop)).unwrap();
+			};
+
+			let store = SharedBarrierTestStore::new();
+			let (node, _) = node_and_event_handler_with_store(store.clone());
+			node.runtime
+				.block_on(node.payment_store.insert_stored(old(PaymentStatus::Pending, 1)))
+				.unwrap();
+			let id = record_id();
+			let rolled_back = node.payment_store.roll_back(&id, 1, reason, &node.fail_stop);
+			assert_eq!(node.runtime.block_on(rolled_back), Ok(true));
+			assert!(written(&store) > Some(1), "rollback");
+
+			let store = SharedBarrierTestStore::new();
+			let (node, _) = node_and_event_handler_with_store(store.clone());
+			node.runtime
+				.block_on(node.payment_store.insert_stored(old(PaymentStatus::Failed, 1)))
+				.unwrap();
+			let repaired = reserve(&node, vec![fulfilled(attempt_id(&hash(), 1))]);
+			assert_eq!(repaired, Ok(ReserveOutcome::Repaired { attempt: 1 }));
+			assert!(written(&store) > Some(1), "repair");
+
+			let store = SharedBarrierTestStore::new();
+			let (node, _) = node_and_event_handler_with_store(store.clone());
+			node.runtime
+				.block_on(node.payment_store.insert_stored(old(PaymentStatus::Pending, 1)))
+				.unwrap();
+			index_entry(&node);
+			node.runtime.block_on(node.reservations.reconcile()).unwrap();
+			assert_eq!(persisted(&store).0.map(|r| r.details.status), Some(PaymentStatus::Failed));
+			assert!(written(&store) > Some(1), "reconcile");
+
+			let store = SharedBarrierTestStore::new();
+			let (node, handler) = node_and_event_handler_with_store(store.clone());
+			node.runtime
+				.block_on(node.payment_store.insert_stored(old(PaymentStatus::Failed, 1)))
+				.unwrap();
+			node.runtime.block_on(handler.handle_event(failed(attempt_id(&hash(), 1)))).unwrap();
+			assert_eq!(persisted(&store).0.and_then(|r| r.failure_reason), reason);
+			assert!(written(&store) > Some(1), "reason");
 		}
 
 		fn operation(node: &crate::Node) -> Option<FailStopOperation> {

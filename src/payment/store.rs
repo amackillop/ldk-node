@@ -116,6 +116,15 @@ impl PaymentDetails {
 			.as_secs();
 		Self { id, kind, amount_msat, fee_paid_msat, direction, status, latest_update_timestamp }
 	}
+
+	/// Sets [`Self::latest_update_timestamp`] to now, for a write that changes the record without
+	/// [`UpdatableObject::update`].
+	pub(crate) fn stamp(&mut self) {
+		self.latest_update_timestamp = SystemTime::now()
+			.duration_since(UNIX_EPOCH)
+			.unwrap_or(Duration::from_secs(0))
+			.as_secs();
+	}
 }
 
 // Fork-private odd TLVs so an upstream field taking 11 or 13 cannot be misread on rebase.
@@ -525,7 +534,8 @@ where
 						*outcome_ref = Some(ReserveOutcome::Refused(refusal));
 						Ok(None)
 					},
-					ReserveDecision::Repair { record } => {
+					ReserveDecision::Repair { mut record } => {
+						record.details.stamp();
 						let attempt = record.attempt.unwrap_or(0);
 						*outcome_ref = Some(ReserveOutcome::Repaired { attempt });
 						Ok(Some((record, FailStopOperation::RepairWrite)))
@@ -558,6 +568,7 @@ where
 				pending_at_attempt.then(|| {
 					let mut failed = current.clone();
 					failed.details.status = PaymentStatus::Failed;
+					failed.details.stamp();
 					failed.failure_reason = reason;
 					failed
 				})
@@ -603,7 +614,8 @@ where
 						Ok(None)
 					},
 					Reconcile::Keep => Ok(None),
-					Reconcile::Release { failed, hash } => {
+					Reconcile::Release { mut failed, hash } => {
+						failed.details.stamp();
 						*released_ref = Some(hash);
 						Ok(Some((failed, FailStopOperation::ReconcileWrite)))
 					},
