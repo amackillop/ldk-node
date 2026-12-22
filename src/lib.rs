@@ -5336,6 +5336,50 @@ mod fail_stop_tests {
 			}
 		}
 
+		#[cfg(feature = "unified-payments")]
+		#[test]
+		fn a_unified_retry_of_an_amountless_invoice_never_falls_back_on_chain() {
+			for (seed, status) in [(144, PaymentStatus::Pending), (146, PaymentStatus::Succeeded)] {
+				let Pair { payee, node, .. } = pair(seed);
+				let description = Bolt11InvoiceDescription::Direct(
+					lightning_invoice::Description::new("x".to_string()).unwrap(),
+				);
+				let invoice =
+					payee.bolt11_payment().receive_variable_amount(&description, 3600).unwrap();
+				let hash = invoice.payment_hash();
+				let id = record_id(&invoice);
+				let kind = PaymentKind::Bolt11 {
+					hash,
+					preimage: None,
+					secret: None,
+					counterparty_skimmed_fee_msat: None,
+				};
+				let details = PaymentDetails::new(
+					id,
+					kind,
+					Some(10_000),
+					None,
+					PaymentDirection::Outbound,
+					status,
+				);
+				let stored = StoredPaymentDetails {
+					attempt: Some(0),
+					..StoredPaymentDetails::new_unemitted(details)
+				};
+				node.runtime.block_on(node.payment_store.insert_stored(stored)).unwrap();
+
+				let address = node.onchain_payment().new_address().unwrap();
+				let uri = format!("bitcoin:{}?lightning={}", address, invoice);
+				// The pinned parser makes this 1,000 sat on chain, so a fallback reaches the wallet.
+				let amount = Some(1_000_000_000);
+				let sent = node.runtime.block_on(node.unified_payment().send(&uri, amount, None));
+				assert_eq!(sent.map(|_| ()), Err(Error::DuplicatePayment), "{:?}", status);
+				assert_eq!(hand_offs(&node), 0);
+				let payments = node.list_payments(None).unwrap().payments;
+				assert_eq!(payments.iter().map(|p| p.id).collect::<Vec<_>>(), vec![id]);
+			}
+		}
+
 		/// What the next build does with what an earlier session left (r3).
 		mod rebuilds {
 			use lightning::util::persist::MigratableKVStore;

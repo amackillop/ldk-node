@@ -362,8 +362,18 @@ impl UnifiedPayment {
 				},
 				PaymentMethod::LightningBolt11(invoice) => {
 					self.fail_stop.admit()?;
+					let invoice_amount_msat = invoice.amount_milli_satoshis();
 					let invoice = maybe_wrap(invoice.clone());
-					let payment_result = self.bolt11_invoice.send(&invoice, route_parameters);
+					// `send` refuses an amountless invoice before its duplicate check, and this
+					// arm would then fall back on chain after Lightning paid it.
+					let payment_result = match (invoice_amount_msat, resolved.ln_payment_amount()) {
+						(None, Some(amount)) => self.bolt11_invoice.send_using_amount(
+							&invoice,
+							amount.milli_sats(),
+							route_parameters,
+						),
+						_ => self.bolt11_invoice.send(&invoice, route_parameters),
+					};
 
 					#[cfg(test)]
 					self.fail_stop.after_unified_method();
