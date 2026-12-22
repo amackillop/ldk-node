@@ -263,7 +263,7 @@ pub(crate) struct FailStopGuard<'a> {
 impl FailStopGuard<'_> {
 	/// Takes the call's result, setting the cause if it is an error.
 	pub(crate) fn observe<T>(mut self, result: Result<T, io::Error>) -> Result<T, io::Error> {
-		self.armed = false;
+		// Armed until the cause is set: a store's error type may panic as it formats.
 		if let Err(e) = &result {
 			let cause = FailStopCause::Io { kind: e.kind(), message: e.to_string() };
 			self.cell.set(FailStop {
@@ -272,6 +272,7 @@ impl FailStopGuard<'_> {
 				cause,
 			});
 		}
+		self.armed = false;
 		result
 	}
 }
@@ -338,6 +339,33 @@ mod tests {
 		cell.arm(FailStopOperation::PaymentFailedWrite, ID).observe(Ok(())).unwrap();
 		assert!(!cell.is_set());
 		assert!(woken.try_recv().is_err());
+	}
+
+	#[test]
+	fn an_error_that_panics_as_it_formats_still_fail_stops() {
+		struct Unprintable;
+		// `io::Error`'s `Display` formats its inner error with `Debug` (bitcoin-io 0.1.101).
+		impl fmt::Debug for Unprintable {
+			fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+				panic!("an error that cannot be formatted")
+			}
+		}
+		impl fmt::Display for Unprintable {
+			fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+				f.write_str("unprintable")
+			}
+		}
+		impl std::error::Error for Unprintable {}
+
+		let (cell, woken) = FailStopCell::new(None);
+		let error = io::Error::new(io::ErrorKind::Other, Unprintable);
+		let observed = catch_unwind(AssertUnwindSafe(|| {
+			cell.arm(FailStopOperation::ReserveWrite, ID).observe::<()>(Err(error))
+		}));
+		assert!(observed.is_err());
+		assert_eq!(cell.get().map(|stop| &stop.cause), Some(&FailStopCause::Cancelled));
+		assert_eq!(cell.admit(), Err(Error::FailStopped));
+		assert_eq!(woken.try_recv(), Ok(StopTaskWake::FailStopped));
 	}
 
 	#[test]
