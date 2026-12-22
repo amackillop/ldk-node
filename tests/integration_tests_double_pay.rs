@@ -768,3 +768,60 @@ async fn a_failure_ldk_queued_before_a_rebuild_is_emitted_after_r3_releases_the_
 	payer.stop().unwrap();
 	holder.stop().unwrap();
 }
+
+// LDK prunes a fulfilled payment after `IDEMPOTENCY_TIMEOUT_TICKS = 7` ticks without HTLCs
+// (`outbound_payment.rs:59`, `:2549-2550`), one per 60 s `FRESHNESS_TIMER` of its processor.
+const PRUNED_WITHIN: Duration = Duration::from_secs(15 * 60);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn once_ldk_prunes_a_success_a_removed_send_takes_the_next_attempt_and_a_kept_one_is_refused()
+{
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let (payer, holder, store, _, _) = faulty_payer_and_holder(&bitcoind, &electrsd).await;
+
+	let kept_preimage = PaymentPreimage([0xd1; 32]);
+	let (kept_hash, kept_invoice) = held_invoice(&holder, kept_preimage);
+	let kept_id = PaymentId(kept_hash.0);
+	pay_on_attempt(&payer, &holder, kept_hash, &kept_invoice, kept_preimage, 0).await;
+
+	let removed_preimage = PaymentPreimage([0xd2; 32]);
+	let (removed_hash, removed_invoice) = held_invoice(&holder, removed_preimage);
+	let removed_id = PaymentId(removed_hash.0);
+	pay_on_attempt(&payer, &holder, removed_hash, &removed_invoice, removed_preimage, 1).await;
+	payer.remove_payment(&removed_id).unwrap();
+
+	// While LDK lists the success, the removed send is refused; once pruned, its tombstone gives
+	// the next send attempt 2.
+	let removed_at = Instant::now();
+	let sent = loop {
+		match payer.bolt11_payment().send_using_amount(&removed_invoice, AMOUNT_MSAT, None) {
+			Err(NodeError::DuplicatePayment) => {
+				assert!(removed_at.elapsed() < PRUNED_WITHIN, "LDK never pruned the success");
+				assert_eq!(payer.payment(&removed_id).unwrap(), None);
+				tokio::time::sleep(Duration::from_secs(15)).await;
+			},
+			sent => break sent,
+		}
+	};
+	assert_eq!(sent, Ok(removed_id));
+	assert_eq!(persisted(&store, &removed_id).await, (Some(2), true));
+	let (inbound_id, _) = expect_payment_claimable_event!(holder, removed_hash, AMOUNT_MSAT);
+	holder.bolt11_payment().fail_for_id(inbound_id).unwrap();
+	assert!(failure(&payer, removed_id).await.is_some());
+	match next_event(&holder).await {
+		Event::PaymentReceiveFailed { payment_hash, .. } => assert_eq!(payment_hash, removed_hash),
+		other => panic!("unexpected event {:?}", other),
+	}
+
+	// The kept success, pruned too, still refuses its send, and nothing reaches the holder.
+	assert_eq!(
+		payer.bolt11_payment().send_using_amount(&kept_invoice, AMOUNT_MSAT, None),
+		Err(NodeError::DuplicatePayment)
+	);
+	assert_eq!(payer.payment(&kept_id).unwrap().unwrap().status, PaymentStatus::Succeeded);
+	assert_eq!(persisted(&store, &kept_id).await, (Some(0), false));
+	no_event_for(&holder, Duration::from_secs(5)).await;
+
+	payer.stop().unwrap();
+	holder.stop().unwrap();
+}
