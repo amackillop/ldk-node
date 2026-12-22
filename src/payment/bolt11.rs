@@ -25,7 +25,7 @@ use lightning_types::payment::{PaymentHash, PaymentPreimage};
 
 use crate::config::{apply_route_parameters_config, Config};
 use crate::connection::ConnectionManager;
-use crate::data_store::DataStoreUpdateResult;
+use crate::data_store::UpdatableObject;
 use crate::error::Error;
 use crate::ffi::{maybe_deref, maybe_try_convert_enum, maybe_wrap};
 use crate::liquidity::{LSPS2Offer, LiquiditySource};
@@ -66,6 +66,13 @@ pub struct Bolt11Payment {
 	config: Arc<Config>,
 	is_running: Arc<RwLock<bool>>,
 	logger: Arc<Logger>,
+}
+
+/// Why [`Bolt11Payment::fail_for_id`] refused an ID.
+enum ManualFailRefusal {
+	NotInbound,
+	Unknown,
+	UnsupportedKind,
 }
 
 impl Bolt11Payment {
@@ -468,19 +475,65 @@ impl Bolt11Payment {
 			return Err(Error::NotRunning);
 		}
 
-		let details =
-			self.runtime.block_on(self.payment_store.get(&payment_id))?.ok_or_else(|| {
+		// Decided under the store's mutation lock, so no writer lands between the check and the
+		// write.
+		let mut checked = Err(ManualFailRefusal::Unknown);
+		let written = self.runtime.block_on(self.payment_store.mutate(&payment_id, |current| {
+			let details = current?;
+			if details.direction != PaymentDirection::Inbound {
+				checked = Err(ManualFailRefusal::NotInbound);
+				return None;
+			}
+			let PaymentKind::Bolt11 { hash, .. } = details.kind else {
+				checked = Err(ManualFailRefusal::UnsupportedKind);
+				return None;
+			};
+			checked = Ok(hash);
+			let mut failed = details.clone();
+			let update = PaymentDetailsUpdate {
+				status: Some(PaymentStatus::Failed),
+				..PaymentDetailsUpdate::new(payment_id)
+			};
+			failed.update(update).then_some(failed)
+		}));
+
+		let payment_hash = match (checked, written) {
+			(Ok(hash), Ok(_)) => hash,
+			(Ok(hash), Err(e)) => {
+				log_error!(
+					self.logger,
+					"Failed to manually fail payment with hash {}: {}",
+					hash,
+					e
+				);
+				return Err(e);
+			},
+			(Err(_), Err(e)) => {
+				log_error!(
+					self.logger,
+					"Failed to manually fail payment with ID {}: {}",
+					payment_id,
+					e
+				);
+				return Err(e);
+			},
+			(Err(ManualFailRefusal::Unknown), Ok(_)) => {
 				log_error!(
 					self.logger,
 					"Failed to manually fail unknown payment with ID {}",
 					payment_id,
 				);
-				Error::InvalidPaymentId
-			})?;
-
-		let payment_hash = match details.kind {
-			PaymentKind::Bolt11 { hash, .. } => hash,
-			_ => {
+				return Err(Error::InvalidPaymentId);
+			},
+			(Err(ManualFailRefusal::NotInbound), Ok(_)) => {
+				log_error!(
+					self.logger,
+					"Failed to manually fail non-inbound payment with ID {}",
+					payment_id
+				);
+				return Err(Error::InvalidPaymentId);
+			},
+			(Err(ManualFailRefusal::UnsupportedKind), Ok(_)) => {
 				log_error!(
 					self.logger,
 					"Failed to manually fail payment with ID {} of unsupported kind",
@@ -489,32 +542,6 @@ impl Bolt11Payment {
 				return Err(Error::InvalidPaymentId);
 			},
 		};
-
-		let update = PaymentDetailsUpdate {
-			status: Some(PaymentStatus::Failed),
-			..PaymentDetailsUpdate::new(payment_id)
-		};
-
-		match self.runtime.block_on(self.payment_store.update(update)) {
-			Ok(DataStoreUpdateResult::Updated) | Ok(DataStoreUpdateResult::Unchanged) => (),
-			Ok(DataStoreUpdateResult::NotFound) => {
-				log_error!(
-					self.logger,
-					"Failed to manually fail unknown payment with ID {}",
-					payment_id,
-				);
-				return Err(Error::InvalidPaymentId);
-			},
-			Err(e) => {
-				log_error!(
-					self.logger,
-					"Failed to manually fail payment with hash {}: {}",
-					payment_hash,
-					e
-				);
-				return Err(e);
-			},
-		}
 
 		self.channel_manager.fail_htlc_backwards(&payment_hash);
 		Ok(())

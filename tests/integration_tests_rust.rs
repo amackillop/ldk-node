@@ -15800,3 +15800,80 @@ async fn clean_restart_does_not_requeue_payment_received_while_monitor_holds_pre
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();
 }
+
+// `fail_for_id` fails an inbound BOLT11 payment only. An outbound record sharing an inbound
+// HTLC's hash is refused before `fail_htlc_backwards`, which would fail that HTLC.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn fail_for_id_refuses_an_outbound_id() {
+	use lightning::util::ser::Writeable;
+
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let node_a = setup_node(&chain_source, random_config());
+	let mut config_b = random_config();
+	config_b.node_config.manually_handle_unknown_bolt11_payments = true;
+	let store_b = TestSyncStore::new(config_b.node_config.storage_dir_path.clone().into());
+	let node_b = setup_node_with_store(&chain_source, config_b, store_b.clone());
+
+	let address_a = node_a.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![address_a],
+		Amount::from_sat(2_125_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	open_channel(&node_a, &node_b, 1_000_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	let preimage = PaymentPreimage([0x5a; 32]);
+	let hash = PaymentHash(Sha256Hash::hash(&preimage.0).to_byte_array());
+	let amount_msat = 10_000_000;
+	let description = Bolt11InvoiceDescription::Direct(Description::new("held".into()).unwrap());
+	let invoice = node_b
+		.bolt11_payment()
+		.receive_for_hash(amount_msat, &description.into(), 3600, hash)
+		.unwrap();
+	let sent_id = node_a.bolt11_payment().send(&invoice, None).unwrap();
+	let (inbound_id, _) = expect_payment_claimable_event!(node_b, hash, amount_msat);
+
+	for (id, status) in [
+		(PaymentId(hash.0), PaymentStatus::Pending),
+		(PaymentId([0xab; 32]), PaymentStatus::Succeeded),
+	] {
+		assert_ne!(id, inbound_id);
+		let outbound = PaymentDetails {
+			id,
+			kind: PaymentKind::Bolt11 {
+				hash,
+				preimage: None,
+				secret: None,
+				counterparty_skimmed_fee_msat: None,
+			},
+			amount_msat: Some(amount_msat),
+			fee_paid_msat: None,
+			direction: PaymentDirection::Outbound,
+			status,
+			latest_update_timestamp: 1,
+		};
+		KVStore::write(&store_b, "payments", "", &id.0.to_lower_hex_string(), outbound.encode())
+			.await
+			.unwrap();
+
+		assert_eq!(node_b.bolt11_payment().fail_for_id(id), Err(NodeError::InvalidPaymentId));
+		assert_eq!(node_b.payment(&id).unwrap(), Some(outbound));
+	}
+
+	// The inbound HTLC was never failed back, so it can still be claimed.
+	node_b.bolt11_payment().claim_for_id(inbound_id, preimage).unwrap();
+	expect_payment_received_event!(node_b, amount_msat);
+	expect_payment_successful_event!(node_a, sent_id, None);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
