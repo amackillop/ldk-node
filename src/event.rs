@@ -1472,6 +1472,20 @@ where
 		}
 	}
 
+	/// Whether a record the event's binding found absent was removed after the lookup. A removal
+	/// writes its tombstone before the delete, under the payment lock, and never removes one.
+	async fn removed_since_lookup(
+		&self, event_id: PaymentId, hash: Option<PaymentHash>,
+	) -> Result<bool, ReplayEvent> {
+		match self.locate_removed(event_id, hash).await {
+			Ok(located) => Ok(located == Located::Removed),
+			Err(e) => {
+				log_error!(self.logger, "Failed to access the tombstone store: {}", e);
+				Err(ReplayEvent())
+			},
+		}
+	}
+
 	async fn resolve_inbound_payment_id_stored(
 		&self, event_payment_id: Option<PaymentId>, payment_hash: &PaymentHash,
 	) -> Result<(PaymentId, Option<StoredPaymentDetails>), ReplayEvent> {
@@ -2555,6 +2569,8 @@ where
 					},
 				};
 
+				#[cfg(test)]
+				crate::fail_stop::TestHooks::pass(&self.fail_stop.hooks.after_locate).await;
 				let mut binding = SuccessBinding::Absent;
 				let mut amount_msat = None;
 				let mut ended_attempt = None;
@@ -2591,6 +2607,16 @@ where
 						(SuccessBinding::OtherPayment, key) if key != record_id => record_id = key,
 						_ => break,
 					}
+				}
+				if binding == SuccessBinding::Absent
+					&& self.removed_since_lookup(payment_id, Some(payment_hash)).await?
+				{
+					log_info!(
+						self.logger,
+						"Ignoring payment success with ID {}: its payment was removed.",
+						payment_id
+					);
+					return Ok(());
 				}
 
 				let payment_id = match binding {
@@ -2674,6 +2700,8 @@ where
 					},
 				};
 
+				#[cfg(test)]
+				crate::fail_stop::TestHooks::pass(&self.fail_stop.hooks.after_locate).await;
 				let mut binding = FailureBinding::Absent;
 				let mut ended_attempt = None;
 				loop {
@@ -2712,6 +2740,16 @@ where
 						},
 						_ => break,
 					}
+				}
+				if binding == FailureBinding::Absent
+					&& self.removed_since_lookup(payment_id, payment_hash).await?
+				{
+					log_info!(
+						self.logger,
+						"Ignoring payment failure with ID {}: its payment was removed.",
+						payment_id
+					);
+					return Ok(());
 				}
 
 				match binding {
@@ -7914,6 +7952,43 @@ pub(crate) mod tests {
 			let stored = stored.unwrap().unwrap();
 			assert_eq!((stored.attempt, stored.details.status), (Some(1), PaymentStatus::Pending));
 			assert!(no_events(&node));
+		}
+
+		#[test]
+		fn an_event_whose_record_is_removed_after_its_lookup_emits_nothing() {
+			for (status, event) in [
+				(PaymentStatus::Succeeded, sent(attempt_id(&hash(), 1))),
+				(PaymentStatus::Failed, failed(attempt_id(&hash(), 1))),
+			] {
+				let store = SharedBarrierTestStore::new();
+				let (node, handler) = node_and_event_handler_with_store(store.clone());
+				seed(&node, PaymentDirection::Outbound, status, Some(1));
+				let (located, release) =
+					(Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+				*node.fail_stop.hooks.after_locate.lock().unwrap() =
+					Some((Arc::clone(&located), Arc::clone(&release)));
+
+				let (handled, removed) = node.runtime.block_on(async {
+					let removing = async {
+						located.notified().await;
+						let removed = node
+							.wallet
+							.remove_payment_leaving_tombstone(
+								&record_id(),
+								&node.tombstones,
+								&node.fail_stop,
+							)
+							.await;
+						release.notify_one();
+						removed
+					};
+					tokio::join!(handler.handle_event(event), removing)
+				});
+				assert!(handled.is_ok());
+				assert_eq!(removed, Ok(()));
+				assert_eq!(node.payment(&record_id()).unwrap(), None);
+				assert!(no_events(&node), "{:?}", status);
+			}
 		}
 
 		#[test]
