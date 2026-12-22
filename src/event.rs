@@ -1427,14 +1427,14 @@ where
 		&self, event_id: PaymentId, hash: Option<PaymentHash>,
 	) -> Result<Located, Error> {
 		let by_id = self.payment_store.get_stored(&event_id).await?;
-		if let found @ Located::Record(_) = locate(by_id.as_ref(), None) {
+		if let found @ Located::Record(_) = locate(by_id.as_ref(), None, event_id, hash.as_ref()) {
 			return Ok(found);
 		}
 		let by_hash = match hash.map(|hash| PaymentId(hash.0)).filter(|key| *key != event_id) {
 			Some(key) => self.payment_store.get_stored(&key).await?,
 			None => None,
 		};
-		match locate(by_id.as_ref(), by_hash.as_ref()) {
+		match locate(by_id.as_ref(), by_hash.as_ref(), event_id, hash.as_ref()) {
 			Located::Absent => self.locate_removed(event_id, hash).await,
 			found => Ok(found),
 		}
@@ -2529,7 +2529,8 @@ where
 					return Ok(());
 				};
 
-				let record_id = match self.locate_outbound(payment_id, Some(payment_hash)).await {
+				let mut record_id = match self.locate_outbound(payment_id, Some(payment_hash)).await
+				{
 					Ok(Located::Record(record_id)) => record_id,
 					Ok(Located::Absent) => payment_id,
 					Ok(Located::NotOutbound) => {
@@ -2557,34 +2558,40 @@ where
 				let mut binding = SuccessBinding::Absent;
 				let mut amount_msat = None;
 				let mut ended_attempt = None;
-				self.payment_store
-					.mutate_stored_guarded(
-						&record_id,
-						&self.fail_stop,
-						FailStopOperation::PaymentSentWrite,
-						|current| {
-							binding = bind_success(current, payment_id);
-							let current =
-								current.filter(|_| binding == SuccessBinding::Completes)?;
-							amount_msat = current.details.amount_msat;
-							ended_attempt = current.attempt;
-							let mut updated = current.clone();
-							updated.failure_reason = None;
-							let update = PaymentDetailsUpdate {
-								hash: Some(Some(payment_hash)),
-								preimage: Some(Some(payment_preimage)),
-								fee_paid_msat: Some(fee_paid_msat),
-								status: Some(PaymentStatus::Succeeded),
-								..PaymentDetailsUpdate::new(record_id)
-							};
-							updated.details.update(update).then_some(updated)
-						},
-					)
-					.await
-					.map_err(|e| {
-						log_error!(self.logger, "Failed to access payment store: {}", e);
-						ReplayEvent()
-					})?;
+				loop {
+					self.payment_store
+						.mutate_stored_guarded(
+							&record_id,
+							&self.fail_stop,
+							FailStopOperation::PaymentSentWrite,
+							|current| {
+								binding = bind_success(current, payment_id, &payment_hash);
+								let current =
+									current.filter(|_| binding == SuccessBinding::Completes)?;
+								amount_msat = current.details.amount_msat;
+								ended_attempt = current.attempt;
+								let mut updated = current.clone();
+								updated.failure_reason = None;
+								let update = PaymentDetailsUpdate {
+									hash: Some(Some(payment_hash)),
+									preimage: Some(Some(payment_preimage)),
+									fee_paid_msat: Some(fee_paid_msat),
+									status: Some(PaymentStatus::Succeeded),
+									..PaymentDetailsUpdate::new(record_id)
+								};
+								updated.details.update(update).then_some(updated)
+							},
+						)
+						.await
+						.map_err(|e| {
+							log_error!(self.logger, "Failed to access payment store: {}", e);
+							ReplayEvent()
+						})?;
+					match (binding, PaymentId(payment_hash.0)) {
+						(SuccessBinding::OtherPayment, key) if key != record_id => record_id = key,
+						_ => break,
+					}
+				}
 
 				let payment_id = match binding {
 					SuccessBinding::Completes => {
@@ -2607,7 +2614,9 @@ where
 						);
 						return Ok(());
 					},
-					SuccessBinding::NotAnAttempt | SuccessBinding::Absent => {
+					SuccessBinding::NotAnAttempt
+					| SuccessBinding::OtherPayment
+					| SuccessBinding::Absent => {
 						log_info!(
 							self.logger,
 							"Payment with ID {} succeeded without a matching record.",
@@ -2640,7 +2649,7 @@ where
 				};
 			},
 			LdkEvent::PaymentFailed { payment_id, payment_hash, reason, .. } => {
-				let record_id = match self.locate_outbound(payment_id, payment_hash).await {
+				let mut record_id = match self.locate_outbound(payment_id, payment_hash).await {
 					Ok(Located::Record(record_id)) => record_id,
 					Ok(Located::Absent) => payment_id,
 					Ok(Located::NotOutbound) => {
@@ -2667,35 +2676,43 @@ where
 
 				let mut binding = FailureBinding::Absent;
 				let mut ended_attempt = None;
-				self.payment_store
-					.mutate_stored_guarded(
-						&record_id,
-						&self.fail_stop,
-						FailStopOperation::PaymentFailedWrite,
-						|current| {
-							binding = bind_failure(current, payment_id);
-							let current =
-								current.filter(|_| binding == FailureBinding::Releases)?;
-							ended_attempt = current.attempt;
-							let mut updated = current.clone();
-							let update = PaymentDetailsUpdate {
-								hash: Some(payment_hash),
-								status: Some(PaymentStatus::Failed),
-								..PaymentDetailsUpdate::new(record_id)
-							};
-							let details_changed = updated.details.update(update);
-							let recorded =
-								updated.attempt.is_some() && updated.failure_reason == reason;
-							updated.attempt = Some(current_attempt(current));
-							updated.failure_reason = reason;
-							(details_changed || !recorded).then_some(updated)
+				loop {
+					self.payment_store
+						.mutate_stored_guarded(
+							&record_id,
+							&self.fail_stop,
+							FailStopOperation::PaymentFailedWrite,
+							|current| {
+								binding = bind_failure(current, payment_id, payment_hash.as_ref());
+								let current =
+									current.filter(|_| binding == FailureBinding::Releases)?;
+								ended_attempt = current.attempt;
+								let mut updated = current.clone();
+								let update = PaymentDetailsUpdate {
+									hash: Some(payment_hash),
+									status: Some(PaymentStatus::Failed),
+									..PaymentDetailsUpdate::new(record_id)
+								};
+								let details_changed = updated.details.update(update);
+								let recorded =
+									updated.attempt.is_some() && updated.failure_reason == reason;
+								updated.attempt = Some(current_attempt(current));
+								updated.failure_reason = reason;
+								(details_changed || !recorded).then_some(updated)
+							},
+						)
+						.await
+						.map_err(|e| {
+							log_error!(self.logger, "Failed to access payment store: {}", e);
+							ReplayEvent()
+						})?;
+					match (binding, payment_hash.map(|hash| PaymentId(hash.0))) {
+						(FailureBinding::OtherPayment, Some(key)) if key != record_id => {
+							record_id = key
 						},
-					)
-					.await
-					.map_err(|e| {
-						log_error!(self.logger, "Failed to access payment store: {}", e);
-						ReplayEvent()
-					})?;
+						_ => break,
+					}
+				}
 
 				match binding {
 					FailureBinding::Releases | FailureBinding::Absent => {},
@@ -2714,6 +2731,15 @@ where
 							self.logger,
 							"Ignoring payment failure with ID {}: it names no outbound Lightning payment.",
 							payment_id
+						);
+						return Ok(());
+					},
+					FailureBinding::OtherPayment => {
+						log_info!(
+							self.logger,
+							"Ignoring payment failure with ID {}: record {} is another payment's.",
+							payment_id,
+							record_id
 						);
 						return Ok(());
 					},

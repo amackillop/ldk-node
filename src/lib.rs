@@ -5494,6 +5494,75 @@ mod fail_stop_tests {
 			}
 
 			#[test]
+			fn a_retrys_success_completes_only_its_own_record_across_a_rebuild() {
+				use crate::payment::attempt::attempt_id;
+				let store = SharedBarrierTestStore::new();
+				// Another invoice's hash can be chosen as the bytes of this payment's attempt-2 ID.
+				let other_hash = PaymentHash(attempt_id(&HASH, 2).0);
+				let other_id = PaymentId(other_hash.0);
+				let kind = PaymentKind::Bolt11 {
+					hash: other_hash,
+					preimage: None,
+					secret: None,
+					counterparty_skimmed_fee_msat: None,
+				};
+				let failed = PaymentStatus::Failed;
+				let details = PaymentDetails::new(
+					other_id,
+					kind,
+					Some(1_000),
+					None,
+					PaymentDirection::Outbound,
+					failed,
+				);
+				let other = StoredPaymentDetails::new_attempt(details, 1);
+				write(&store, PAYMENTS, other_id, other.encode());
+				plant(&store, Some(&outbound(failed, Some(1))), None);
+
+				let node = rebuild(&store);
+				let retry = outbound(PaymentStatus::Pending, None).details;
+				let reserved = node.runtime.block_on(node.reservations.reserve(
+					retry.clone(),
+					Some(HASH),
+					None,
+				));
+				assert_eq!(reserved, Ok(2));
+				let handler = crate::event::tests::event_handler_for(&node);
+				let sent = lightning::events::Event::PaymentSent {
+					payment_id: Some(attempt_id(&HASH, 2)),
+					payment_preimage: PaymentPreimage([0x44; 32]),
+					payment_hash: HASH,
+					amount_msat: None,
+					fee_paid_msat: None,
+					bolt12_invoice: None,
+				};
+				node.runtime.block_on(handler.handle_event(sent)).unwrap();
+				assert!(matches!(
+					node.next_event(),
+					Some(Event::PaymentSuccessful { payment_id, .. }) if payment_id == record_id()
+				));
+				drop(handler);
+				drop(node);
+
+				// LDK no longer lists the attempt, so only a record left Pending would be released.
+				let node = rebuild(&store);
+				assert_eq!(
+					stored(&store, record_id()),
+					(Some((Some(2), PaymentStatus::Succeeded)), None)
+				);
+				assert_eq!(stored(&store, other_id), (Some((Some(1), failed)), None));
+				let other =
+					node.runtime.block_on(node.payment_store.get_stored(&other_id)).unwrap();
+				assert!(matches!(
+					other.unwrap().details.kind,
+					PaymentKind::Bolt11 { preimage: None, .. }
+				));
+				let reserve = node.reservations.reserve(retry, Some(HASH), None);
+				assert_eq!(node.runtime.block_on(reserve), Err(Error::DuplicatePayment));
+				assert!(failures(&node).is_empty());
+			}
+
+			#[test]
 			fn the_next_build_settles_each_open_entry() {
 				use PaymentStatus::{Failed, Pending, Succeeded};
 				let inbound = record(PaymentDirection::Inbound, Pending, Some(0));

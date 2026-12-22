@@ -145,18 +145,39 @@ pub(crate) enum Located {
 	Removed,
 }
 
+/// Whether an event handed off under `event_id` for `event_hash` may be about `record`: a BOLT11
+/// or spontaneous record only if the event names its hash, since an attempt's ID can equal the
+/// key of a record for another hash, and a BOLT 12 record only under its own ID.
+pub(crate) fn may_bind(
+	record: &StoredPaymentDetails, event_id: PaymentId, event_hash: Option<&PaymentHash>,
+) -> bool {
+	match &record.details.kind {
+		PaymentKind::Bolt11 { hash, .. } | PaymentKind::Spontaneous { hash, .. } => {
+			event_hash == Some(hash)
+		},
+		PaymentKind::Bolt12Offer { .. } | PaymentKind::Bolt12Refund { .. } => {
+			record.details.id == event_id
+		},
+		PaymentKind::Onchain { .. } => false,
+	}
+}
+
 /// Finds an event's record: first under the event's payment ID, then under `PaymentId(hash)`,
-/// accepting only an outbound Lightning record at either step.
+/// accepting only an outbound Lightning record the event [may bind](may_bind) at either step.
 ///
 /// `by_id` is the record under the event's ID, `by_hash` the one under `PaymentId(hash)`.
 pub(crate) fn locate(
 	by_id: Option<&StoredPaymentDetails>, by_hash: Option<&StoredPaymentDetails>,
+	event_id: PaymentId, event_hash: Option<&PaymentHash>,
 ) -> Located {
-	let outbound = |record: &&StoredPaymentDetails| is_outbound_lightning(record);
-	match (by_id.filter(outbound), by_hash.filter(outbound)) {
+	let ours = |record: &&StoredPaymentDetails| {
+		is_outbound_lightning(record) && may_bind(record, event_id, event_hash)
+	};
+	let other = [by_id, by_hash].into_iter().flatten().any(|record| !is_outbound_lightning(record));
+	match (by_id.filter(ours), by_hash.filter(ours)) {
 		(Some(record), _) | (None, Some(record)) => Located::Record(record.details.id),
-		(None, None) if by_id.is_none() && by_hash.is_none() => Located::Absent,
-		(None, None) => Located::NotOutbound,
+		(None, None) if other => Located::NotOutbound,
+		(None, None) => Located::Absent,
 	}
 }
 
@@ -171,16 +192,21 @@ pub(crate) enum FailureBinding {
 	OtherAttempt { current: u32 },
 	/// The record is not an outbound Lightning payment, such as an inbound one sharing the key.
 	NotOutbound,
+	/// The record is an outbound payment the event [may not bind](may_bind).
+	OtherPayment,
 	/// There is no record.
 	Absent,
 }
 
 pub(crate) fn bind_failure(
-	record: Option<&StoredPaymentDetails>, event_id: PaymentId,
+	record: Option<&StoredPaymentDetails>, event_id: PaymentId, event_hash: Option<&PaymentHash>,
 ) -> FailureBinding {
 	let record = match record {
 		None => return FailureBinding::Absent,
 		Some(record) if !is_outbound_lightning(record) => return FailureBinding::NotOutbound,
+		Some(record) if !may_bind(record, event_id, event_hash) => {
+			return FailureBinding::OtherPayment
+		},
 		Some(record) => record,
 	};
 	if record.details.status == PaymentStatus::Succeeded {
@@ -204,16 +230,21 @@ pub(crate) enum SuccessBinding {
 	NotAnAttempt,
 	/// The record is not an outbound Lightning payment, such as an inbound one sharing the key.
 	NotOutbound,
+	/// The record is an outbound payment the event [may not bind](may_bind).
+	OtherPayment,
 	/// There is no record.
 	Absent,
 }
 
 pub(crate) fn bind_success(
-	record: Option<&StoredPaymentDetails>, event_id: PaymentId,
+	record: Option<&StoredPaymentDetails>, event_id: PaymentId, event_hash: &PaymentHash,
 ) -> SuccessBinding {
 	match record {
 		None => SuccessBinding::Absent,
 		Some(record) if !is_outbound_lightning(record) => SuccessBinding::NotOutbound,
+		Some(record) if !may_bind(record, event_id, Some(event_hash)) => {
+			SuccessBinding::OtherPayment
+		},
 		Some(record)
 			if (0..=current_attempt(record))
 				.any(|attempt| hand_off_id(record, attempt) == Some(event_id)) =>
@@ -352,12 +383,15 @@ mod tests {
 	fn a_failure_releases_only_the_current_attempt() {
 		let record = outbound(PaymentStatus::Pending, Some(1));
 		assert_eq!(
-			bind_failure(Some(&record), attempt_id(&HASH, 0)),
+			bind_failure(Some(&record), attempt_id(&HASH, 0), Some(&HASH)),
 			FailureBinding::OtherAttempt { current: 1 }
 		);
-		assert_eq!(bind_failure(Some(&record), attempt_id(&HASH, 1)), FailureBinding::Releases);
 		assert_eq!(
-			bind_failure(Some(&record), attempt_id(&HASH, 2)),
+			bind_failure(Some(&record), attempt_id(&HASH, 1), Some(&HASH)),
+			FailureBinding::Releases
+		);
+		assert_eq!(
+			bind_failure(Some(&record), attempt_id(&HASH, 2), Some(&HASH)),
 			FailureBinding::OtherAttempt { current: 1 }
 		);
 	}
@@ -365,40 +399,66 @@ mod tests {
 	#[test]
 	fn a_record_written_before_attempts_were_numbered_binds_as_attempt_zero() {
 		let record = outbound(PaymentStatus::Pending, None);
-		assert_eq!(bind_failure(Some(&record), PaymentId(HASH.0)), FailureBinding::Releases);
-		assert_eq!(bind_success(Some(&record), PaymentId(HASH.0)), SuccessBinding::Completes);
-		assert_eq!(bind_success(Some(&record), attempt_id(&HASH, 1)), SuccessBinding::NotAnAttempt);
+		assert_eq!(
+			bind_failure(Some(&record), PaymentId(HASH.0), Some(&HASH)),
+			FailureBinding::Releases
+		);
+		assert_eq!(
+			bind_success(Some(&record), PaymentId(HASH.0), &HASH),
+			SuccessBinding::Completes
+		);
+		assert_eq!(
+			bind_success(Some(&record), attempt_id(&HASH, 1), &HASH),
+			SuccessBinding::NotAnAttempt
+		);
 	}
 
 	#[test]
 	fn a_success_for_any_attempt_so_far_completes_the_record() {
 		let record = outbound(PaymentStatus::Pending, Some(2));
-		assert!((0..=2).all(
-			|k| bind_success(Some(&record), attempt_id(&HASH, k)) == SuccessBinding::Completes
-		));
-		assert_eq!(bind_success(Some(&record), attempt_id(&HASH, 3)), SuccessBinding::NotAnAttempt);
+		assert!((0..=2).all(|k| bind_success(Some(&record), attempt_id(&HASH, k), &HASH)
+			== SuccessBinding::Completes));
+		assert_eq!(
+			bind_success(Some(&record), attempt_id(&HASH, 3), &HASH),
+			SuccessBinding::NotAnAttempt
+		);
 	}
 
 	#[test]
 	fn a_failure_after_success_changes_nothing() {
 		let record = outbound(PaymentStatus::Succeeded, Some(1));
-		assert_eq!(bind_failure(Some(&record), attempt_id(&HASH, 1)), FailureBinding::AfterSuccess);
+		assert_eq!(
+			bind_failure(Some(&record), attempt_id(&HASH, 1), Some(&HASH)),
+			FailureBinding::AfterSuccess
+		);
 	}
 
 	#[test]
 	fn a_bolt12_record_binds_only_its_own_id() {
 		let record = bolt12(PaymentStatus::Pending);
-		assert_eq!(bind_failure(Some(&record), PaymentId([9; 32])), FailureBinding::Releases);
-		assert_eq!(bind_success(Some(&record), PaymentId([9; 32])), SuccessBinding::Completes);
-		assert_eq!(bind_success(Some(&record), PaymentId(HASH.0)), SuccessBinding::NotAnAttempt);
+		assert_eq!(
+			bind_failure(Some(&record), PaymentId([9; 32]), Some(&HASH)),
+			FailureBinding::Releases
+		);
+		assert_eq!(
+			bind_success(Some(&record), PaymentId([9; 32]), &HASH),
+			SuccessBinding::Completes
+		);
+		assert_eq!(
+			bind_success(Some(&record), PaymentId(HASH.0), &HASH),
+			SuccessBinding::OtherPayment
+		);
 	}
 
 	#[test]
 	fn a_bolt12_event_never_lands_on_a_bolt11_record() {
 		let record = outbound(PaymentStatus::Pending, Some(1));
-		assert_eq!(bind_success(Some(&record), PaymentId([9; 32])), SuccessBinding::NotAnAttempt);
 		assert_eq!(
-			bind_failure(Some(&record), PaymentId([9; 32])),
+			bind_success(Some(&record), PaymentId([9; 32]), &HASH),
+			SuccessBinding::NotAnAttempt
+		);
+		assert_eq!(
+			bind_failure(Some(&record), PaymentId([9; 32]), Some(&HASH)),
 			FailureBinding::OtherAttempt { current: 1 }
 		);
 	}
@@ -407,21 +467,73 @@ mod tests {
 	fn an_event_finds_its_record_by_id_then_by_hash_and_only_an_outbound_one() {
 		let out = outbound(PaymentStatus::Pending, Some(1));
 		let inbound = bolt11(PaymentDirection::Inbound, PaymentStatus::Pending, None);
-		assert_eq!(locate(Some(&out), None), Located::Record(PaymentId(HASH.0)));
-		assert_eq!(locate(None, Some(&out)), Located::Record(PaymentId(HASH.0)));
-		assert_eq!(locate(Some(&inbound), Some(&out)), Located::Record(PaymentId(HASH.0)));
-		assert_eq!(locate(Some(&inbound), None), Located::NotOutbound);
-		assert_eq!(locate(None, Some(&inbound)), Located::NotOutbound);
-		assert_eq!(locate(None, None), Located::Absent);
+		assert_eq!(
+			locate(Some(&out), None, PaymentId(HASH.0), Some(&HASH)),
+			Located::Record(PaymentId(HASH.0))
+		);
+		assert_eq!(
+			locate(None, Some(&out), PaymentId(HASH.0), Some(&HASH)),
+			Located::Record(PaymentId(HASH.0))
+		);
+		assert_eq!(
+			locate(Some(&inbound), Some(&out), PaymentId(HASH.0), Some(&HASH)),
+			Located::Record(PaymentId(HASH.0))
+		);
+		assert_eq!(
+			locate(Some(&inbound), None, PaymentId(HASH.0), Some(&HASH)),
+			Located::NotOutbound
+		);
+		assert_eq!(
+			locate(None, Some(&inbound), PaymentId(HASH.0), Some(&HASH)),
+			Located::NotOutbound
+		);
+		assert_eq!(locate(None, None, PaymentId(HASH.0), Some(&HASH)), Located::Absent);
+	}
+
+	#[test]
+	fn an_event_never_binds_a_record_for_another_hash_under_its_id() {
+		// Another invoice's hash can be chosen as the bytes of this payment's attempt-1 ID.
+		let other_hash = PaymentHash(attempt_id(&HASH, 1).0);
+		let other = StoredPaymentDetails {
+			details: PaymentDetails {
+				id: PaymentId(other_hash.0),
+				kind: PaymentKind::Bolt11 {
+					hash: other_hash,
+					preimage: None,
+					secret: None,
+					counterparty_skimmed_fee_msat: None,
+				},
+				..outbound(PaymentStatus::Failed, Some(1)).details
+			},
+			..outbound(PaymentStatus::Failed, Some(1))
+		};
+		let ours = outbound(PaymentStatus::Pending, Some(1));
+		let event_id = attempt_id(&HASH, 1);
+		assert!(!may_bind(&other, event_id, Some(&HASH)));
+		assert!(!may_bind(&ours, event_id, None));
+		assert_eq!(
+			locate(Some(&other), Some(&ours), event_id, Some(&HASH)),
+			Located::Record(PaymentId(HASH.0))
+		);
+		assert_eq!(locate(Some(&other), None, event_id, Some(&HASH)), Located::Absent);
+		assert_eq!(bind_success(Some(&other), event_id, &HASH), SuccessBinding::OtherPayment);
+		assert_eq!(bind_failure(Some(&other), event_id, Some(&HASH)), FailureBinding::OtherPayment);
+		assert_eq!(bind_success(Some(&ours), event_id, &HASH), SuccessBinding::Completes);
 	}
 
 	#[test]
 	fn an_event_never_binds_a_record_that_is_not_an_outbound_lightning_payment() {
 		let inbound = bolt11(PaymentDirection::Inbound, PaymentStatus::Pending, None);
-		assert_eq!(bind_failure(Some(&inbound), PaymentId(HASH.0)), FailureBinding::NotOutbound);
-		assert_eq!(bind_success(Some(&inbound), PaymentId(HASH.0)), SuccessBinding::NotOutbound);
-		assert_eq!(bind_failure(None, PaymentId(HASH.0)), FailureBinding::Absent);
-		assert_eq!(bind_success(None, PaymentId(HASH.0)), SuccessBinding::Absent);
+		assert_eq!(
+			bind_failure(Some(&inbound), PaymentId(HASH.0), Some(&HASH)),
+			FailureBinding::NotOutbound
+		);
+		assert_eq!(
+			bind_success(Some(&inbound), PaymentId(HASH.0), &HASH),
+			SuccessBinding::NotOutbound
+		);
+		assert_eq!(bind_failure(None, PaymentId(HASH.0), Some(&HASH)), FailureBinding::Absent);
+		assert_eq!(bind_success(None, PaymentId(HASH.0), &HASH), SuccessBinding::Absent);
 	}
 
 	#[test]
