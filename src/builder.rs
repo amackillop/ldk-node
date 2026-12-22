@@ -124,8 +124,10 @@ use crate::types::{
 	DynStoreWrapper, GossipSync, Graph, KeysManager, MessageRouter, OnchainPaymentTracker,
 	OnionMessenger, PaymentStore, PeerManager, TombstoneStore,
 };
+use crate::wallet::input_owners::{InputOwnersStore, NodeFundingView};
 use crate::wallet::persist::{read_address_pool, KVStoreWalletPersister};
 use crate::wallet::provenance::NodeChannelLiveness;
+use crate::wallet::OwnersState;
 use crate::wallet::Wallet;
 use crate::{spawn_fail_stop_task, Node, NodeMetrics, PersistedNodeMetrics, StopSequence};
 
@@ -2251,6 +2253,12 @@ fn build_with_store_internal(
 			BuildError::ReadFailed
 		})?;
 
+	let input_owners_store = InputOwnersStore::new(Arc::clone(&kv_store));
+	let input_owners = runtime.block_on(input_owners_store.read()).map_err(|e| {
+		// Every lock is kept and no owner is written until a start reads the record.
+		log_error!(logger, "Failed to read the wallet's input owners: {}", e);
+	});
+
 	let wallet = Arc::new(Wallet::new(
 		bdk_wallet,
 		signers,
@@ -2266,6 +2274,7 @@ fn build_with_store_internal(
 		Arc::clone(&payment_tracker),
 		Arc::clone(&channel_tx_facts_store),
 		unreported_rounds,
+		OwnersState::new(input_owners_store, input_owners),
 	));
 
 	// Fill the address pool up front so LDK's sync `SignerProvider` callbacks can hand out
@@ -2793,6 +2802,7 @@ fn build_with_store_internal(
 		&chain_monitor,
 		&output_sweeper,
 	)));
+	wallet.set_funding_view(Arc::new(NodeFundingView::new(&channel_manager, &chain_monitor)));
 
 	let event_queue = match event_queue_res {
 		Ok(event_queue) => Arc::new(event_queue),

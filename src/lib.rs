@@ -435,33 +435,8 @@ impl Node {
 			},
 		))?;
 
-		// See `Wallet::unlock_unreferenced_outpoints`. The locks still needed are those of a splice
-		// round LDK still tracks, which lists the inputs this node contributed to it, and those
-		// the wallet recorded for the funding transaction of a channel that is still around.
-		// Without that record for a channel awaiting its funding's confirmation, its locks cannot
-		// be told apart from leftovers, and every lock is kept. An output this releases although a
-		// broadcast transaction spends it is spent again in the wallet's view by the next sync.
-		let mut referenced: std::collections::HashSet<bitcoin::OutPoint> = channels
-			.iter()
-			.filter_map(|channel| channel.splice_details.as_ref())
-			.flat_map(|splice| splice.candidates.iter())
-			.filter_map(|candidate| candidate.contribution.as_ref())
-			.flat_map(|contribution| contribution.inputs().iter().map(|input| input.outpoint()))
-			.collect();
-		let mut has_untracked_funding = false;
-		for channel in channels.iter().filter(|channel| channel.is_outbound) {
-			let Some(funding_txo) = channel.funding_txo else {
-				continue;
-			};
-			let inputs =
-				self.runtime.block_on(self.wallet.locked_funding_inputs(&funding_txo.txid));
-			has_untracked_funding |= inputs.is_empty()
-				&& channel.confirmations.map_or(true, |confirmations| confirmations == 0);
-			referenced.extend(inputs);
-		}
-		self.runtime.block_on(self.wallet.unlock_unreferenced_outpoints(|outpoint| {
-			has_untracked_funding || referenced.contains(outpoint)
-		}))?;
+		// Must run before event processing and any coin selection, which change the owners.
+		self.runtime.block_on(self.wallet.sweep_locks_at_start())?;
 
 		// Apply configured splice settings to existing channels before peers connect, and before
 		// the LSPS2 service's, which win on its client channels.
@@ -832,6 +807,12 @@ impl Node {
 		let wallet = Arc::clone(&self.wallet);
 		self.runtime.spawn_background_task(async move {
 			wallet.continuously_apply_broadcast_rounds(stop_rounds).await
+		});
+
+		let stop_retirement = self.stop_sender.subscribe();
+		let wallet = Arc::clone(&self.wallet);
+		self.runtime.spawn_background_task(async move {
+			wallet.continuously_retire_owners(stop_retirement).await
 		});
 
 		let retention_secs = self.forwarded_payment_aggregation_retention_secs;
@@ -2136,6 +2117,8 @@ impl Node {
 		source: SpliceInSource<'_>, min_fee_rate: Option<bitcoin::FeeRate>,
 		max_fee_rate: Option<bitcoin::FeeRate>, user_splice_id: UserSpliceId,
 	) -> Result<SpliceContribution, Error> {
+		// Held from the coin selection to the handoff to LDK.
+		let owners = self.runtime.block_on(self.wallet.lock_owners());
 		let open_channels =
 			self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
 		if let Some(channel_details) =
@@ -2217,6 +2200,7 @@ impl Node {
 			};
 
 			self.contribute_splice(
+				&owners,
 				&channel_details.channel_id,
 				counterparty_node_id,
 				contribution,
@@ -2686,6 +2670,7 @@ impl Node {
 		splice_amount: FundingAmount, min_fee_rate: Option<bitcoin::FeeRate>,
 		max_fee_rate: Option<bitcoin::FeeRate>, user_splice_id: UserSpliceId,
 	) -> Result<SpliceContribution, Error> {
+		let owners = self.runtime.block_on(self.wallet.lock_owners());
 		let channel_details = self.splice_channel_details(user_channel_id, counterparty_node_id)?;
 		let SpliceOut { funding_template, output, feerate, max_feerate } = self.build_splice_out(
 			&channel_details,
@@ -2701,6 +2686,7 @@ impl Node {
 			})?;
 
 		self.contribute_splice(
+			&owners,
 			&channel_details.channel_id,
 			counterparty_node_id,
 			contribution,
@@ -2709,23 +2695,52 @@ impl Node {
 		)
 	}
 
-	/// Hands `contribution` to LDK, under `user_splice_id` if one is given and otherwise under the
-	/// id it carries, and returns it as handed over. `operation` names it in the log.
+	/// Reserves the inputs of `contribution` for the channel and hands it to LDK, under
+	/// `user_splice_id` if one is given and otherwise under the id it carries, and returns it as
+	/// handed over. `operation` names it in the log.
 	fn contribute_splice(
-		&self, channel_id: &lightning::ln::types::ChannelId, counterparty_node_id: PublicKey,
-		contribution: FundingContribution, user_splice_id: Option<UserSpliceId>, operation: &str,
+		&self, owners: &wallet::OwnersGuard<'_>, channel_id: &lightning::ln::types::ChannelId,
+		counterparty_node_id: PublicKey, contribution: FundingContribution,
+		user_splice_id: Option<UserSpliceId>, operation: &str,
 	) -> Result<SpliceContribution, Error> {
 		let contribution = match user_splice_id {
 			Some(id) => contribution.with_user_splice_id(id.0),
 			None => contribution,
 		};
 		let reported = SpliceContribution::from(&contribution);
-		self.channel_manager
-			.funding_contributed(channel_id, &counterparty_node_id, contribution, None)
-			.map_err(|e| {
-				log_error!(self.logger, "Failed to {} channel: {:?}", operation, e);
-				Error::ChannelSplicingFailed
-			})?;
+		let inputs = contribution.inputs().iter().map(|input| input.outpoint()).collect();
+		if let Err(e) =
+			self.runtime.block_on(self.wallet.reserve_inputs(owners, *channel_id, inputs))
+		{
+			let inputs = contribution.reserved_inputs().map(|input| input.outpoint()).collect();
+			let outputs = contribution.reserved_outputs().cloned().collect();
+			if let Err(e) =
+				self.runtime.block_on(self.wallet.release_inputs_and_outputs(inputs, outputs))
+			{
+				log_error!(self.logger, "Failed to release an unreserved contribution: {}", e);
+			}
+			log_error!(self.logger, "Failed to {} channel: {}", operation, e);
+			return Err(Error::ChannelSplicingFailed);
+		}
+		if let Err(e) = self.channel_manager.funding_contributed(
+			channel_id,
+			&counterparty_node_id,
+			contribution,
+			None,
+		) {
+			log_error!(self.logger, "Failed to {} channel: {:?}", operation, e);
+			if let Err(e) =
+				self.runtime.block_on(self.wallet.reconcile_reservation(owners, *channel_id))
+			{
+				log_error!(
+					self.logger,
+					"Failed to reconcile the inputs of channel {}: {}",
+					channel_id,
+					e
+				);
+			}
+			return Err(Error::ChannelSplicingFailed);
+		}
 		Ok(reported)
 	}
 
@@ -2878,6 +2893,8 @@ impl Node {
 		let min_fee_rate = maybe_map_fee_rate_opt(min_fee_rate);
 		let max_fee_rate = maybe_map_fee_rate_opt(max_fee_rate);
 
+		// Held from the coin selection to the handoff to LDK.
+		let owners = self.runtime.block_on(self.wallet.lock_owners());
 		let open_channels =
 			self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
 		if let Some(channel_details) =
@@ -2977,6 +2994,7 @@ impl Node {
 			};
 
 			self.contribute_splice(
+				&owners,
 				&channel_details.channel_id,
 				counterparty_node_id,
 				contribution,

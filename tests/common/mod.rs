@@ -868,16 +868,14 @@ pub(crate) fn setup_node_with_store<S: PaginatedKVStore + Send + Sync + 'static>
 	start_node(node)
 }
 
-/// Like [`setup_node`], but syncing and broadcasting through the Esplora server at `esplora_url`,
-/// with no background sync.
-pub(crate) fn setup_node_on_esplora_url(
-	electrsd: &ElectrsD, esplora_url: String, config: TestConfig,
+/// [`setup_node_with_store`] on the Esplora server at `esplora_url`, with no background sync.
+pub(crate) fn setup_node_on_esplora_url<S: PaginatedKVStore + Send + Sync + 'static>(
+	electrsd: &ElectrsD, esplora_url: String, config: TestConfig, kv_store: S,
 ) -> TestNode {
 	let mut builder = configured_builder(&TestChainSource::Esplora(electrsd), &config);
 	let mut sync_config = EsploraSyncConfig::default();
 	sync_config.background_sync_config = None;
 	builder.set_chain_source_esplora(esplora_url, Some(sync_config));
-	let kv_store = TestSyncStore::new(config.node_config.storage_dir_path.into());
 	start_node(builder.build_with_store(config.node_entropy.into(), kv_store).unwrap())
 }
 

@@ -5,7 +5,7 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Deref;
 use std::sync::Mutex as StdMutex;
 
@@ -42,6 +42,31 @@ impl BroadcastPackage {
 				Some(ChannelTxFacts::new(txid).with_self_role(self_role))
 			})
 			.collect()
+	}
+
+	#[cfg(test)]
+	pub(crate) fn for_test(txs: Vec<(Transaction, Option<LdkTransactionType>)>) -> Self {
+		Self(txs)
+	}
+
+	pub(crate) fn txid_set(&self) -> HashSet<Txid> {
+		self.0.iter().map(|(tx, _)| tx.compute_txid()).collect()
+	}
+
+	/// Whether LDK handed any transaction over as a channel funding.
+	pub(crate) fn has_funding(&self) -> bool {
+		self.0
+			.iter()
+			.any(|(_, tx_type)| matches!(tx_type, Some(LdkTransactionType::Funding { .. })))
+	}
+
+	/// The package without the transactions `txids` names.
+	pub(crate) fn without(self, txids: &HashSet<Txid>) -> Self {
+		Self(self.0.into_iter().filter(|(tx, _)| !txids.contains(&tx.compute_txid())).collect())
+	}
+
+	pub(crate) fn is_empty(&self) -> bool {
+		self.0.is_empty()
 	}
 
 	/// The packaged transactions, in the order they were handed over.
@@ -210,6 +235,11 @@ where
 	/// Queues a transaction the wallet broadcasts on its own behalf.
 	pub(crate) fn broadcast(&self, tx: Transaction) {
 		self.queue_package(BroadcastPackage(vec![(tx, None)]));
+	}
+
+	/// Queues `package` again, after the wallet held it back.
+	pub(crate) fn requeue(&self, package: BroadcastPackage) {
+		self.queue_package(package);
 	}
 
 	fn queue_package(&self, package: BroadcastPackage) {

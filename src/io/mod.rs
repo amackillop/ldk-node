@@ -131,6 +131,11 @@ pub(crate) const BDK_WALLET_ADDRESS_POOL_PRIMARY_NAMESPACE: &str = "bdk_wallet";
 pub(crate) const BDK_WALLET_ADDRESS_POOL_SECONDARY_NAMESPACE: &str = "";
 pub(crate) const BDK_WALLET_ADDRESS_POOL_KEY: &str = "address_pool";
 
+/// Who holds each of the on-chain wallet's output locks, one record rewritten whole.
+pub(crate) const INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE: &str = "input_owners";
+pub(crate) const INPUT_OWNERS_PERSISTENCE_SECONDARY_NAMESPACE: &str = "";
+pub(crate) const INPUT_OWNERS_PERSISTENCE_KEY: &str = "input_owners";
+
 /// [`StaticInvoice`]s will be persisted under this key.
 ///
 /// [`StaticInvoice`]: lightning::offers::static_invoice::StaticInvoice

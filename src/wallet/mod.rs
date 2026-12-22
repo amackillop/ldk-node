@@ -87,6 +87,9 @@ use crate::wallet::provenance::{
 	FactsRetention, LocalFundingFigures, RetentionCheck, TxProvenance,
 };
 use crate::{ChainSource, Error};
+pub(crate) use owned_locks::{
+	DiscardedFunding, OwnersGuard, OwnersState, SignedRoundError, HELD_BROADCAST_RETRY,
+};
 
 pub(crate) enum OnchainSendAmount {
 	ExactRetainingReserve { amount_sats: u64, cur_anchor_reserve_sats: u64 },
@@ -120,6 +123,8 @@ pub(crate) enum SignedFundingRecord {
 	Unmeasurable,
 }
 
+pub(crate) mod input_owners;
+mod owned_locks;
 mod payment_stores;
 pub(crate) mod payment_tracker;
 pub(crate) mod persist;
@@ -221,6 +226,8 @@ pub(crate) struct Wallet {
 	/// Rounds the apply put in the graph that no sync has reported: no send spends their outputs
 	/// while they are unconfirmed. Locked only under `inner`.
 	unreported_rounds: Mutex<HashSet<Txid>>,
+	/// Who holds each output lock; see [`input_owners`].
+	input_owners: OwnersState,
 }
 
 /// A queue of picked broadcast transactions, drained in order by
@@ -246,6 +253,7 @@ impl Wallet {
 		payment_store: Arc<PaymentStore>, runtime: Arc<Runtime>, config: Arc<Config>,
 		logger: Arc<Logger>, payment_tracker: Arc<OnchainPaymentTracker>,
 		channel_tx_facts_store: Arc<ChannelTxFactsStore>, unreported_rounds: HashSet<Txid>,
+		input_owners: OwnersState,
 	) -> Self {
 		let address_pool = Mutex::new(AddressPool::new(persisted_pool_indices, &wallet, &logger));
 		let unreported_rounds = Mutex::new(unreported_rounds);
@@ -271,6 +279,7 @@ impl Wallet {
 			facts_retention: FactsRetention::new(),
 			broadcast_rounds: BroadcastRounds::new(),
 			unreported_rounds,
+			input_owners,
 		}
 	}
 
@@ -850,13 +859,15 @@ impl Wallet {
 
 		let change_set = {
 			let mut locked_wallet = self.inner.lock().expect("lock");
-			Self::unlock_confirmed_spends(&mut locked_wallet);
+			let owned = self.owned_outpoints();
+			Self::unlock_confirmed_spends(&mut locked_wallet, owned.as_ref());
 			locked_wallet.take_staged().unwrap_or_default()
 		};
 		locked_persister.persist_changeset(change_set).await.map_err(|e| {
 			log_error!(self.logger, "Failed to persist wallet: {}", e);
 			Error::PersistenceFailed
 		})?;
+		self.wake_retirement();
 		Ok(())
 	}
 
@@ -950,12 +961,16 @@ impl Wallet {
 		}
 	}
 
-	/// Unlocks the outpoints a confirmed transaction spends.
+	/// Unlocks the outpoints a confirmed transaction spends, except those in `owned`, which wait
+	/// for their owners to retire (see [`input_owners`]). Unlocks nothing if `owned` is `None`.
 	///
 	/// A lock outlives a spend that is only unconfirmed: a chain source that stops reporting the
 	/// spending transaction evicts it from the wallet, and the lock is then all that keeps its
 	/// inputs from being selected again.
-	fn unlock_confirmed_spends(wallet: &mut PersistedWallet<KVStoreWalletPersister>) {
+	fn unlock_confirmed_spends(
+		wallet: &mut PersistedWallet<KVStoreWalletPersister>, owned: Option<&HashSet<OutPoint>>,
+	) {
+		let Some(owned) = owned else { return };
 		if wallet.list_locked_outpoints().next().is_none() {
 			return;
 		}
@@ -966,6 +981,7 @@ impl Wallet {
 			.collect();
 		let spent: Vec<OutPoint> = wallet
 			.list_locked_outpoints()
+			.filter(|outpoint| !owned.contains(outpoint))
 			.filter(|outpoint| {
 				wallet.tx_graph().outspends(*outpoint).iter().any(|txid| confirmed.contains(txid))
 			})
@@ -979,38 +995,6 @@ impl Wallet {
 	/// wallet built it. Empty if nothing is on record.
 	pub(crate) async fn locked_funding_inputs(&self, txid: &Txid) -> Vec<OutPoint> {
 		self.channel_tx_facts(txid).await.map(|facts| facts.locked_inputs).unwrap_or_default()
-	}
-
-	/// Unlocks every outpoint `is_referenced` does not vouch for.
-	///
-	/// The wallet locks the inputs of a channel funding transaction or splice contribution when
-	/// it selects them, as it learns of the transaction spending them only from a later sync. A
-	/// lock is returned when LDK discards the transaction or never takes it
-	/// ([`Self::release_inputs_and_outputs`]), and dropped once the transaction confirms.
-	///
-	/// LDK does not report every transaction it lets go, though: not one it lost to a restart,
-	/// and not a withheld funding transaction whose channel closed. This returns what such a lock
-	/// holds.
-	pub(crate) async fn unlock_unreferenced_outpoints(
-		&self, is_referenced: impl Fn(&OutPoint) -> bool,
-	) -> Result<(), Error> {
-		let mut locked_persister = self.persister.lock().await;
-		let change_set = {
-			let mut locked_wallet = self.inner.lock().expect("lock");
-			let unreferenced: Vec<OutPoint> = locked_wallet
-				.list_locked_outpoints()
-				.filter(|outpoint| !is_referenced(outpoint))
-				.collect();
-			for outpoint in unreferenced {
-				log_info!(self.logger, "Unlocking wallet output {} no channel refers to", outpoint);
-				locked_wallet.unlock_outpoint(outpoint);
-			}
-			locked_wallet.take_staged().unwrap_or_default()
-		};
-		locked_persister.persist_changeset(change_set).await.map_err(|e| {
-			log_error!(self.logger, "Failed to persist wallet: {}", e);
-			Error::PersistenceFailed
-		})
 	}
 
 	#[cfg(feature = "chain-bitcoind")]
@@ -2336,9 +2320,12 @@ impl Wallet {
 		Ok(())
 	}
 
+	/// Builds and signs a channel funding transaction and records it as an open of
+	/// `user_channel_id` that owns its inputs' locks, before it is returned.
 	pub(crate) async fn create_funding_transaction(
-		&self, output_script: ScriptBuf, amount: Amount, confirmation_target: ConfirmationTarget,
-		locktime: LockTime, fee_rate: Option<FeeRate>,
+		&self, owners: &OwnersGuard<'_>, user_channel_id: u128, output_script: ScriptBuf,
+		amount: Amount, confirmation_target: ConfirmationTarget, locktime: LockTime,
+		fee_rate: Option<FeeRate>,
 	) -> Result<Transaction, Error> {
 		// Use the set fee_rate or default to fee estimation.
 		let fee_rate =
@@ -2385,11 +2372,6 @@ impl Wallet {
 				e
 			})?;
 
-			// See `unlock_unreferenced_outpoints` for what a lock is for and what returns it.
-			//
-			// A funding transaction an LSPS2 service withholds until its payment is claimed is
-			// locked as well, and nothing reports it if the payment never is: its inputs then stay
-			// locked for as long as the channel exists.
 			for txin in &tx.input {
 				locked_wallet.lock_outpoint(txin.previous_output);
 			}
@@ -2398,6 +2380,21 @@ impl Wallet {
 		};
 		let locked = tx.input.iter().map(|txin| txin.previous_output);
 		self.persist_new_locks(&mut locked_persister, change_set, locked).await?;
+		drop(locked_persister);
+
+		let inputs: Vec<OutPoint> = tx.input.iter().map(|txin| txin.previous_output).collect();
+		if let Err(e) =
+			self.record_open(owners, user_channel_id, tx.compute_txid(), inputs.clone()).await
+		{
+			if let Err(e) = self.release_inputs_and_outputs(inputs, tx.output.clone()).await {
+				log_error!(
+					self.logger,
+					"Failed to release the inputs of an unrecorded open: {}",
+					e
+				);
+			}
+			return Err(e);
+		}
 
 		Ok(tx)
 	}
@@ -3475,9 +3472,8 @@ impl Wallet {
 				return Err(());
 			}
 
-			// See `unlock_unreferenced_outpoints` for what a lock is for and what returns it. LDK
-			// reports nothing if the caller fails to build a contribution from the selection,
-			// which leaves these locks to that sweep.
+			// Unowned until the caller reserves the contribution built from them (see
+			// `input_owners`); the start sweep releases a selection LDK never took.
 			for utxo in &confirmed_utxos {
 				locked_wallet.lock_outpoint(utxo.outpoint());
 			}
@@ -5297,7 +5293,7 @@ fn onchain_wallet_synced(
 
 /// The transaction of a pending splice round, once it has one: a negotiated round's, or the
 /// round awaiting signatures'.
-fn round_txid(candidate: &SpliceCandidateDetails) -> Option<Txid> {
+pub(crate) fn round_txid(candidate: &SpliceCandidateDetails) -> Option<Txid> {
 	match &candidate.status {
 		SpliceCandidateStatus::Negotiated { txid, .. }
 		| SpliceCandidateStatus::AwaitingSignatures { txid, .. } => Some(*txid),
@@ -5511,13 +5507,15 @@ impl Listen for Wallet {
 
 			let change_set = {
 				let mut locked_wallet = self.inner.lock().expect("lock");
-				Self::unlock_confirmed_spends(&mut locked_wallet);
+				let owned = self.owned_outpoints();
+				Self::unlock_confirmed_spends(&mut locked_wallet, owned.as_ref());
 				locked_wallet.take_staged().unwrap_or_default()
 			};
 			if let Err(e) = locked_persister.persist_changeset(change_set).await {
 				log_error!(self.logger, "Failed to persist on-chain wallet: {}", e);
 				return;
 			}
+			self.wake_retirement();
 		});
 	}
 
@@ -5785,6 +5783,7 @@ mod tests {
 		PAYMENT_CACHE_CAPACITY,
 	};
 	use crate::io::test_utils::InMemoryStore;
+	use crate::io::INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE;
 	use crate::io::{
 		BDK_WALLET_ADDRESS_POOL_KEY, BDK_WALLET_ADDRESS_POOL_PRIMARY_NAMESPACE,
 		BDK_WALLET_ADDRESS_POOL_SECONDARY_NAMESPACE,
@@ -5795,6 +5794,9 @@ mod tests {
 		PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE, PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
 	};
 	use crate::types::{DynStore, DynStoreWrapper, UserChannelId};
+	use crate::wallet::input_owners::{
+		FundingView, LdkCandidate, LdkChannel, LdkMonitor, LdkView, SignRefusal,
+	};
 	use crate::wallet::provenance::{
 		live_channels_of, ChannelOutput, ChannelOutputFact, ChannelOutputRole, LocalFundingFigures,
 	};
@@ -5802,6 +5804,7 @@ mod tests {
 		test_funding_contribution_with_outputs, test_funding_contribution_with_parts,
 	};
 	use crate::{NodeMetrics, PersistedNodeMetrics};
+	use lightning::chain::chaininterface::TransactionType as LdkTransactionType;
 
 	const EXTERNAL_DESCRIPTOR: &str = "wpkh(tprv8ZgxMBicQKsPdy6LMhUtFHAgpocR8GC6QmwMSFpZs7h6Eziw3SpThFfczTDh5rW2krkqffa11UpX3XkeTTB2FvzZKWXqPY54Y6Rq4AQ5R8L/84'/1'/0'/0/*)";
 	const INTERNAL_DESCRIPTOR: &str = "wpkh(tprv8ZgxMBicQKsPdy6LMhUtFHAgpocR8GC6QmwMSFpZs7h6Eziw3SpThFfczTDh5rW2krkqffa11UpX3XkeTTB2FvzZKWXqPY54Y6Rq4AQ5R8L/84'/1'/0'/1/*)";
@@ -6163,6 +6166,8 @@ mod tests {
 		let persisted_pool_indices = persist::read_address_pool(&*store, &*logger).await.unwrap();
 		let unreported_rounds =
 			Wallet::unreported_rounds_at_start(&bdk_wallet, &channel_tx_facts_store).await.unwrap();
+		let owners_store = input_owners::InputOwnersStore::new(Arc::clone(&store));
+		let owners = owners_store.read().await.map_err(|_| ());
 
 		Arc::new(Wallet::new(
 			bdk_wallet,
@@ -6179,6 +6184,7 @@ mod tests {
 			payment_tracker,
 			channel_tx_facts_store,
 			unreported_rounds,
+			OwnersState::new(owners_store, owners),
 		))
 	}
 
@@ -14622,8 +14628,11 @@ mod tests {
 	/// Builds a channel funding transaction of `amount_sat` from the wallet's coins.
 	async fn test_funding_tx(wallet: &Wallet, amount_sat: u64) -> Result<Transaction, Error> {
 		let funding_script = ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::from_byte_array([7; 32]));
+		let owners = wallet.lock_owners().await;
 		wallet
 			.create_funding_transaction(
+				&owners,
+				1,
 				funding_script,
 				Amount::from_sat(amount_sat),
 				ConfirmationTarget::ChannelFunding,
@@ -14684,7 +14693,10 @@ mod tests {
 
 		let unused = test_funding_tx(&wallet, 50_000).await.unwrap();
 		let inputs = spent_outpoints(&unused);
-		wallet.release_inputs_and_outputs(inputs.clone(), unused.output).await.unwrap();
+		let owners = wallet.lock_owners().await;
+		wallet.release_unused_open(&owners, unused).await;
+		drop(owners);
+		assert_eq!(wallet.owned_outpoints(), Some(HashSet::new()));
 
 		drop(wallet);
 		let wallet = new_test_wallet(store, true).await;
@@ -14692,10 +14704,10 @@ mod tests {
 		assert_eq!(spent_outpoints(&test_funding_tx(&wallet, 50_000).await.unwrap()), inputs);
 	}
 
-	/// A funding transaction seen unconfirmed can still be evicted, which would free its inputs
-	/// were they not locked. Its confirmation is what makes the locks redundant.
+	/// A funding transaction seen unconfirmed can still be evicted, and a shallow confirmation
+	/// reorged out, either of which would free its inputs were they not locked.
 	#[tokio::test]
-	async fn funding_input_locks_last_until_the_funding_confirms() {
+	async fn funding_input_locks_last_until_the_funding_is_deep() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(store, false).await;
 		insert_confirmed_tx(&wallet, wallet_paying_tx(&wallet, 1), 1);
@@ -14724,24 +14736,23 @@ mod tests {
 			.apply_update(Update { tx_update, chain: Some(chain), ..Default::default() })
 			.await
 			.unwrap();
+		assert!(all_locked(&wallet, &inputs));
+
+		extend_chain_to(&wallet, 2 + ANTI_REORG_DELAY - 2).await;
+		wallet.retire_owners().await.unwrap();
+		assert!(all_locked(&wallet, &inputs));
+		extend_chain_to(&wallet, 2 + ANTI_REORG_DELAY - 1).await;
+		wallet.retire_owners().await.unwrap();
 		assert!(none_locked(&wallet, &inputs));
 	}
 
-	#[tokio::test]
-	async fn only_unreferenced_locks_are_unlocked() {
-		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
-		let wallet = new_test_wallet(Arc::clone(&store), false).await;
-		insert_confirmed_tx(&wallet, wallet_paying_tx(&wallet, 1), 1);
-		insert_confirmed_tx(&wallet, wallet_paying_tx(&wallet, 2), 2);
-		let kept = spent_outpoints(&test_funding_tx(&wallet, 50_000).await.unwrap());
-		let dropped = spent_outpoints(&test_funding_tx(&wallet, 50_000).await.unwrap());
-
-		wallet.unlock_unreferenced_outpoints(|outpoint| kept.contains(outpoint)).await.unwrap();
-
-		drop(wallet);
-		let wallet = new_test_wallet(store, true).await;
-		assert!(all_locked(&wallet, &kept));
-		assert!(none_locked(&wallet, &dropped));
+	/// Syncs a chain with no new transactions up to `height`.
+	async fn extend_chain_to(wallet: &Wallet, height: u32) {
+		let chain = (1..=height)
+			.fold(wallet.inner.lock().unwrap().latest_checkpoint(), |tip, h| {
+				tip.insert(block_id_at(h))
+			});
+		wallet.apply_update(Update { chain: Some(chain), ..Default::default() }).await.unwrap();
 	}
 
 	/// LDK holds a splice coin selection through a negotiation the wallet sees nothing of, so only
@@ -16115,5 +16126,396 @@ mod tests {
 		wallet.apply_broadcast_rounds(vec![theirs.clone()]).await.unwrap();
 
 		assert!(!is_canonical(&wallet, theirs.compute_txid()));
+	}
+
+	struct StubFundingView(Mutex<Option<LdkView>>);
+
+	impl FundingView for StubFundingView {
+		fn snapshot(&self) -> Option<LdkView> {
+			self.0.lock().unwrap().clone()
+		}
+	}
+
+	fn stub_funding_view(wallet: &Wallet, view: LdkView) -> Arc<StubFundingView> {
+		let stub = Arc::new(StubFundingView(Mutex::new(Some(view))));
+		wallet.set_funding_view(Arc::clone(&stub) as Arc<dyn FundingView>);
+		stub
+	}
+
+	fn set_view(stub: &StubFundingView, view: LdkView) {
+		*stub.0.lock().unwrap() = Some(view);
+	}
+
+	fn owner_chan(n: u8) -> ChannelId {
+		ChannelId([n; 32])
+	}
+
+	/// A channel funded by `funding` whose manager tracks `rounds`, with a monitor watching them.
+	fn view_of(
+		n: u8, funding: Option<OutPoint>, candidates: Vec<(Option<Txid>, Vec<OutPoint>)>,
+		rounds: &[Txid],
+	) -> LdkView {
+		let tracked: HashSet<Txid> =
+			funding.iter().map(|funding| funding.txid).chain(rounds.iter().copied()).collect();
+		LdkView {
+			channels: vec![LdkChannel {
+				channel_id: owner_chan(n),
+				user_channel_id: n.into(),
+				is_outbound: false,
+				funding,
+				funding_confirmations: 0,
+				candidates: candidates
+					.into_iter()
+					.map(|(txid, inputs)| LdkCandidate { txid, inputs })
+					.collect(),
+				tracked_rounds: tracked.clone(),
+			}],
+			monitors: funding
+				.map(|funding| (owner_chan(n), LdkMonitor { funding, watched: tracked }))
+				.into_iter()
+				.collect(),
+		}
+	}
+
+	/// A confirmed coin of the wallet's.
+	fn owner_coin(wallet: &Wallet, byte: u8, height: u32) -> OutPoint {
+		let tx = wallet_paying_tx(wallet, byte);
+		let outpoint = OutPoint::new(tx.compute_txid(), 0);
+		insert_confirmed_tx(wallet, tx, height);
+		outpoint
+	}
+
+	fn foreign_funding(byte: u8) -> OutPoint {
+		OutPoint::new(Txid::from_byte_array([byte; 32]), 0)
+	}
+
+	/// A splice round spending `prev_funding` and `inputs` into a new funding output.
+	fn splice_round(prev_funding: OutPoint, inputs: &[OutPoint], tag: u8) -> Transaction {
+		Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: std::iter::once(prev_funding)
+				.chain(inputs.iter().copied())
+				.map(|previous_output| bitcoin::TxIn { previous_output, ..Default::default() })
+				.collect(),
+			output: vec![TxOut {
+				value: Amount::from_sat(150_000),
+				script_pubkey: ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::from_byte_array(
+					[tag; 32],
+				)),
+			}],
+		}
+	}
+
+	async fn reserve(wallet: &Wallet, channel: u8, inputs: &[OutPoint]) {
+		let owners = wallet.lock_owners().await;
+		wallet.lock_outpoints(inputs.to_vec()).await.unwrap();
+		wallet.reserve_inputs(&owners, owner_chan(channel), inputs.to_vec()).await.unwrap();
+	}
+
+	fn contribution_discard(inputs: &[OutPoint]) -> DiscardedFunding {
+		DiscardedFunding::Contribution { inputs: inputs.to_vec(), outputs: Vec::new() }
+	}
+
+	/// Codex B1: a fee bump that added a coin aborts after the round it replaces was signed. The
+	/// signed round's coin stays locked, across a reload too; the added coin is freed.
+	#[tokio::test]
+	async fn a_discard_never_frees_a_coin_a_signed_round_holds() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let (x, y) = (owner_coin(&wallet, 1, 1), owner_coin(&wallet, 2, 2));
+		let funding = foreign_funding(9);
+		let stub =
+			stub_funding_view(&wallet, view_of(1, Some(funding), vec![(None, vec![x])], &[]));
+		reserve(&wallet, 1, &[x]).await;
+		let round = splice_round(funding, &[x], 1);
+		let signed = view_of(1, Some(funding), vec![], &[round.compute_txid()]);
+		set_view(&stub, signed.clone());
+		wallet.record_signed_round(owner_chan(1), &round, funding).await.unwrap();
+
+		set_view(
+			&stub,
+			view_of(1, Some(funding), vec![(None, vec![x, y])], &[round.compute_txid()]),
+		);
+		reserve(&wallet, 1, &[x, y]).await;
+		set_view(&stub, signed.clone());
+		wallet.discard_funding(owner_chan(1), contribution_discard(&[x, y])).await.unwrap();
+		assert!(all_locked(&wallet, &[x]));
+		assert!(none_locked(&wallet, &[y]));
+
+		drop(wallet);
+		let wallet = new_test_wallet(store, true).await;
+		stub_funding_view(&wallet, signed);
+		wallet.sweep_locks_at_start().await.unwrap();
+		assert!(all_locked(&wallet, &[x]));
+		assert!(none_locked(&wallet, &[y]));
+	}
+
+	/// Codex B2: a discard of an earlier attempt, delivered again after a crash, arrives after a
+	/// later reservation handed the same coin to LDK.
+	#[tokio::test]
+	async fn a_stale_discard_keeps_a_coin_a_later_reservation_holds() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		let x = owner_coin(&wallet, 1, 1);
+		let funding = foreign_funding(9);
+		stub_funding_view(&wallet, view_of(1, Some(funding), vec![(None, vec![x])], &[]));
+		reserve(&wallet, 1, &[x]).await;
+		reserve(&wallet, 1, &[x]).await;
+
+		wallet.discard_funding(owner_chan(1), contribution_discard(&[x])).await.unwrap();
+		wallet.discard_funding(owner_chan(1), contribution_discard(&[x])).await.unwrap();
+		assert!(all_locked(&wallet, &[x]));
+	}
+
+	/// A discard at promotion names a coin the promoted transaction also spends.
+	#[tokio::test]
+	async fn a_discard_at_promotion_keeps_the_promoted_rounds_coin() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		let x = owner_coin(&wallet, 1, 1);
+		let funding = foreign_funding(9);
+		let stub =
+			stub_funding_view(&wallet, view_of(1, Some(funding), vec![(None, vec![x])], &[]));
+		reserve(&wallet, 1, &[x]).await;
+		let round = splice_round(funding, &[x], 1);
+		set_view(&stub, view_of(1, Some(funding), vec![], &[round.compute_txid()]));
+		wallet.record_signed_round(owner_chan(1), &round, funding).await.unwrap();
+
+		let promoted = OutPoint::new(round.compute_txid(), 0);
+		set_view(&stub, view_of(1, Some(promoted), vec![], &[]));
+		wallet.promote_round(owner_chan(1), round.compute_txid()).await.unwrap();
+		wallet.discard_funding(owner_chan(1), contribution_discard(&[x])).await.unwrap();
+		assert!(all_locked(&wallet, &[x]));
+	}
+
+	/// Codex fix3 H1 and r3 S1: a start with no owners finds a session LDK may hold our witnesses
+	/// for, whose spend the wallet's graph lacks. Its coin stays locked, across a reload too,
+	/// until LDK drops the session unwatched.
+	#[tokio::test]
+	async fn the_start_adopts_a_negotiated_session_and_keeps_its_coin() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let x = owner_coin(&wallet, 1, 1);
+		let funding = foreign_funding(9);
+		let round = splice_round(funding, &[x], 1).compute_txid();
+		let session = view_of(1, Some(funding), vec![(Some(round), vec![x])], &[round]);
+		let stub = stub_funding_view(&wallet, session.clone());
+		wallet.sweep_locks_at_start().await.unwrap();
+		assert!(all_locked(&wallet, &[x]));
+		assert!(wallet.owned_outpoints().unwrap().contains(&x));
+
+		drop(wallet);
+		let wallet = new_test_wallet(store, true).await;
+		let stub_reloaded = stub_funding_view(&wallet, session);
+		wallet.sweep_locks_at_start().await.unwrap();
+		assert!(all_locked(&wallet, &[x]));
+
+		set_view(&stub_reloaded, view_of(1, Some(funding), vec![], &[]));
+		wallet.retire_owners().await.unwrap();
+		assert!(none_locked(&wallet, &[x]));
+		drop(stub);
+	}
+
+	/// PM ruling 1: a discard frees an open no broadcast was attempted for, and keeps one that
+	/// may have left the node.
+	#[tokio::test]
+	async fn a_discard_frees_an_unsent_open_and_keeps_a_sent_one() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		owner_coin(&wallet, 1, 1);
+		owner_coin(&wallet, 2, 2);
+		stub_funding_view(&wallet, view_of(1, None, vec![], &[]));
+
+		let unsent = test_funding_tx(&wallet, 50_000).await.unwrap();
+		let discard = |tx: &Transaction| DiscardedFunding::Open {
+			txid: tx.compute_txid(),
+			inputs: None,
+			outputs: Vec::new(),
+		};
+		wallet.discard_funding(owner_chan(1), discard(&unsent)).await.unwrap();
+		assert!(none_locked(&wallet, &spent_outpoints(&unsent)));
+
+		let sent = test_funding_tx(&wallet, 50_000).await.unwrap();
+		let package = BroadcastPackage::for_test(vec![(sent.clone(), None)]);
+		assert!(wallet.prepare_broadcast(package).await.is_ok());
+		wallet.discard_funding(owner_chan(1), discard(&sent)).await.unwrap();
+		assert!(all_locked(&wallet, &spent_outpoints(&sent)));
+	}
+
+	/// PM ruling 1: an open is not sent before its broadcast attempt is on record.
+	#[tokio::test]
+	async fn a_failed_broadcast_record_holds_the_package_back() {
+		let failing = FailSwitchStore::failing_only(INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE);
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(failing.clone()));
+		let wallet = new_test_wallet(store, false).await;
+		owner_coin(&wallet, 1, 1);
+		stub_funding_view(&wallet, view_of(1, None, vec![], &[]));
+		let open = test_funding_tx(&wallet, 50_000).await.unwrap();
+		let unrelated = wallet_paying_tx(&wallet, 7);
+
+		failing.fail_writes.store(true, Ordering::Release);
+		let held = wallet
+			.prepare_broadcast(BroadcastPackage::for_test(vec![(open.clone(), None)]))
+			.await
+			.err()
+			.expect("an open whose attempt is not on record is held back");
+		assert_eq!(held.txid_set(), [open.compute_txid()].into());
+		let other = BroadcastPackage::for_test(vec![(unrelated.clone(), None)]);
+		let sent = wallet.prepare_broadcast(other).await.ok().unwrap();
+		assert_eq!(sent.txid_set(), [unrelated.compute_txid()].into());
+	}
+
+	/// Fable B1 and r3 S2: an open a handler exit retired is dropped from a later broadcast; a
+	/// rebuild with the same txid, and a funding with no owner, are sent.
+	#[tokio::test]
+	async fn an_open_retired_unsent_is_dropped_from_its_broadcast() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		owner_coin(&wallet, 1, 1);
+		stub_funding_view(&wallet, view_of(1, None, vec![], &[]));
+		let open = test_funding_tx(&wallet, 50_000).await.unwrap();
+		let inputs = spent_outpoints(&open);
+		let legacy = wallet_paying_tx(&wallet, 7);
+		let package = || {
+			BroadcastPackage::for_test(vec![
+				(open.clone(), Some(LdkTransactionType::Funding { channels: Vec::new() })),
+				(legacy.clone(), Some(LdkTransactionType::Funding { channels: Vec::new() })),
+			])
+		};
+
+		let owners = wallet.lock_owners().await;
+		wallet.release_unused_open(&owners, open.clone()).await;
+		drop(owners);
+		let sent = wallet.prepare_broadcast(package()).await.ok().unwrap();
+		assert_eq!(sent.txid_set(), [legacy.compute_txid()].into());
+
+		let owners = wallet.lock_owners().await;
+		wallet.record_open(&owners, 1, open.compute_txid(), inputs).await.unwrap();
+		drop(owners);
+		let sent = wallet.prepare_broadcast(package()).await.ok().unwrap();
+		assert_eq!(sent.txid_set(), [open.compute_txid(), legacy.compute_txid()].into());
+	}
+
+	/// Fable B1 c: an open of a channel that closes before any broadcast frees its coins at the
+	/// close, while LDK still lists the channel.
+	#[tokio::test]
+	async fn an_unsent_open_retires_at_its_channels_close() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		owner_coin(&wallet, 1, 1);
+		stub_funding_view(&wallet, view_of(1, None, vec![], &[]));
+		let open = test_funding_tx(&wallet, 50_000).await.unwrap();
+		assert!(all_locked(&wallet, &spent_outpoints(&open)));
+
+		wallet.retire_owners_at_close(owner_chan(1)).await.unwrap();
+		assert!(none_locked(&wallet, &spent_outpoints(&open)));
+		let sent = wallet
+			.prepare_broadcast(BroadcastPackage::for_test(vec![(open.clone(), None)]))
+			.await
+			.ok()
+			.unwrap();
+		assert!(sent.is_empty());
+	}
+
+	/// Codex S2 and r3 S3: S refuses a coin a canonical send spends, and takes one a sibling round
+	/// of the channel spends, or that a round no longer canonical spent.
+	#[tokio::test]
+	async fn a_signed_round_refuses_a_coin_a_canonical_send_spends() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		let (x, y) = (owner_coin(&wallet, 1, 1), owner_coin(&wallet, 2, 2));
+		let funding = foreign_funding(9);
+		stub_funding_view(&wallet, view_of(1, Some(funding), vec![], &[]));
+
+		let send = tx_spending(&wallet, x);
+		insert_unconfirmed_tx(&wallet, send.clone());
+		let refused = wallet
+			.record_signed_round(owner_chan(1), &splice_round(funding, &[x], 1), funding)
+			.await;
+		assert!(matches!(
+			refused,
+			Err(SignedRoundError::Refused(SignRefusal::SpentElsewhere { outpoint, spender }))
+				if outpoint == x && spender == send.compute_txid()
+		));
+		assert!(matches!(
+			wallet
+				.record_signed_round(
+					owner_chan(1),
+					&splice_round(foreign_funding(8), &[y], 1),
+					funding
+				)
+				.await,
+			Err(SignedRoundError::Refused(SignRefusal::NotSpendingFunding { .. }))
+		));
+
+		let first = splice_round(funding, &[y], 1);
+		wallet.record_signed_round(owner_chan(1), &first, funding).await.unwrap();
+		insert_unconfirmed_tx(&wallet, first.clone());
+		let bump = splice_round(funding, &[y], 2);
+		wallet.record_signed_round(owner_chan(1), &bump, funding).await.unwrap();
+
+		// The rounds retire once LDK drops them, and the first stays in the graph, no longer
+		// canonical once the funding it spent is spent by a confirmed transaction.
+		insert_confirmed_tx(&wallet, tx_spending(&wallet, funding), 3);
+		wallet.retire_owners().await.unwrap();
+		assert!(none_locked(&wallet, &[y]));
+		assert!(!is_in_wallet_view(&wallet, first.compute_txid()));
+		let next = foreign_funding(10);
+		wallet
+			.record_signed_round(owner_chan(2), &splice_round(next, &[y], 3), next)
+			.await
+			.unwrap();
+		assert!(all_locked(&wallet, &[y]));
+	}
+
+	/// r3 S4: a record that cannot be read keeps every lock and refuses every owner write until a
+	/// start reads it.
+	#[tokio::test]
+	async fn an_unreadable_owners_record_keeps_every_lock() {
+		let failing = FailSwitchStore::failing_only(INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE);
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(failing.clone()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let (x, leftover) = (owner_coin(&wallet, 1, 1), owner_coin(&wallet, 2, 2));
+		let funding = foreign_funding(9);
+		let listing_x = view_of(1, Some(funding), vec![(None, vec![x])], &[]);
+		stub_funding_view(&wallet, listing_x.clone());
+		reserve(&wallet, 1, &[x]).await;
+		wallet.lock_outpoints(vec![leftover]).await.unwrap();
+
+		drop(wallet);
+		failing.fail_reads.store(true, Ordering::Release);
+		let wallet = new_test_wallet(Arc::clone(&store), true).await;
+		stub_funding_view(&wallet, listing_x.clone());
+		assert_eq!(wallet.owned_outpoints(), None);
+		wallet.sweep_locks_at_start().await.unwrap();
+		let owners = wallet.lock_owners().await;
+		assert!(wallet.reserve_inputs(&owners, owner_chan(1), vec![x]).await.is_err());
+		drop(owners);
+		insert_confirmed_tx(&wallet, tx_spending(&wallet, leftover), 3);
+		wallet.apply_update(Update::default()).await.unwrap();
+		assert!(all_locked(&wallet, &[x, leftover]));
+
+		drop(wallet);
+		failing.fail_reads.store(false, Ordering::Release);
+		let wallet = new_test_wallet(store, true).await;
+		stub_funding_view(&wallet, listing_x);
+		wallet.sweep_locks_at_start().await.unwrap();
+		assert_eq!(wallet.owned_outpoints(), Some([x].into()));
+		assert!(all_locked(&wallet, &[x]));
+		assert!(none_locked(&wallet, &[leftover]));
+	}
+
+	/// A contribution LDK refused leaves nothing locked once its reservation is reconciled.
+	#[tokio::test]
+	async fn a_reservation_ldk_never_took_is_freed_by_its_reconcile() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		let x = owner_coin(&wallet, 1, 1);
+		stub_funding_view(&wallet, view_of(1, Some(foreign_funding(9)), vec![], &[]));
+		reserve(&wallet, 1, &[x]).await;
+		assert!(all_locked(&wallet, &[x]));
+		wallet.reconcile_owners(owner_chan(1)).await.unwrap();
+		assert!(none_locked(&wallet, &[x]));
 	}
 }

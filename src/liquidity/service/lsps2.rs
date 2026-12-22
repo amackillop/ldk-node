@@ -1554,6 +1554,8 @@ where
 		&self, their_network_key: &PublicKey, channel_id: &ChannelId, splice_amount_sats: u64,
 		user_splice_id: u128,
 	) -> Result<(), SpliceStartError> {
+		// Held from the coin selection to the handoff to LDK.
+		let owners = self.wallet.lock_owners().await;
 		let cur_anchor_reserve_sats =
 			total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
 		let available_sats =
@@ -1592,9 +1594,30 @@ where
 			.await
 			.map_err(SpliceStartError::from)?
 			.with_user_splice_id(user_splice_id);
-		self.channel_manager
+		let inputs = contribution.inputs().iter().map(|input| input.outpoint()).collect();
+		if let Err(e) = self.wallet.reserve_inputs(&owners, *channel_id, inputs).await {
+			let inputs = contribution.reserved_inputs().map(|input| input.outpoint()).collect();
+			let outputs = contribution.reserved_outputs().cloned().collect();
+			if let Err(e) = self.wallet.release_inputs_and_outputs(inputs, outputs).await {
+				log_error!(self.logger, "Failed to release an unreserved contribution: {}", e);
+			}
+			return Err(SpliceStartError::Reservation(e));
+		}
+		let contributed = self
+			.channel_manager
 			.funding_contributed(channel_id, their_network_key, contribution, None)
-			.map_err(SpliceStartError::from)
+			.map_err(SpliceStartError::from);
+		if contributed.is_err() {
+			if let Err(e) = self.wallet.reconcile_reservation(&owners, *channel_id).await {
+				log_error!(
+					self.logger,
+					"Failed to reconcile the inputs of channel {}: {}",
+					channel_id,
+					e
+				);
+			}
+		}
+		contributed
 	}
 }
 
@@ -1616,6 +1639,8 @@ pub(crate) enum SpliceStartError {
 	PriorContributionPending,
 	/// The channel refused the contribution for another reason.
 	Refused(SpliceContributionError),
+	/// The wallet could not record the contribution's inputs as reserved for the channel.
+	Reservation(crate::Error),
 	/// No funding template could be obtained for the channel.
 	Template(APIError),
 	/// No contribution could be built from the template.
@@ -1633,6 +1658,7 @@ impl SpliceStartError {
 			| Self::PriorContributionPending => true,
 			Self::InsufficientFunds { .. }
 			| Self::Refused(_)
+			| Self::Reservation(_)
 			| Self::Template(_)
 			| Self::Unfunded(_) => false,
 		}
@@ -1658,6 +1684,9 @@ impl std::fmt::Display for SpliceStartError {
 			},
 			Self::PriorContributionPending => f.write_str("a prior splice contribution is pending"),
 			Self::Refused(e) => write!(f, "{}", e),
+			Self::Reservation(e) => {
+				write!(f, "the contribution's inputs could not be reserved: {}", e)
+			},
 			Self::Template(e) => write!(f, "{:?}", e),
 			Self::Unfunded(e) => write!(f, "{}", e),
 		}
