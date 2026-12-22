@@ -327,6 +327,8 @@ struct WalletPersistGatedStore {
 	wallet_write_gate: Arc<tokio::sync::RwLock<()>>,
 	gate_engaged: Arc<AtomicBool>,
 	wallet_writes_completed: Arc<AtomicUsize>,
+	/// Wallet writes that have reached the engaged gate.
+	wallet_writes_held: Arc<AtomicUsize>,
 }
 
 impl WalletPersistGatedStore {
@@ -336,6 +338,7 @@ impl WalletPersistGatedStore {
 			wallet_write_gate: Arc::new(tokio::sync::RwLock::new(())),
 			gate_engaged: Arc::new(AtomicBool::new(false)),
 			wallet_writes_completed: Arc::new(AtomicUsize::new(0)),
+			wallet_writes_held: Arc::new(AtomicUsize::new(0)),
 		}
 	}
 }
@@ -354,12 +357,14 @@ impl KVStore for WalletPersistGatedStore {
 		let wallet_write_gate = Arc::clone(&self.wallet_write_gate);
 		let gate_engaged = Arc::clone(&self.gate_engaged);
 		let wallet_writes_completed = Arc::clone(&self.wallet_writes_completed);
+		let wallet_writes_held = Arc::clone(&self.wallet_writes_held);
 		let primary_namespace = primary_namespace.to_string();
 		let secondary_namespace = secondary_namespace.to_string();
 		let key = key.to_string();
 		async move {
 			let is_wallet_write = primary_namespace == "bdk_wallet";
 			if is_wallet_write && gate_engaged.load(Ordering::Acquire) {
+				wallet_writes_held.fetch_add(1, Ordering::AcqRel);
 				let _guard = wallet_write_gate.read().await;
 			}
 			let res =
@@ -1770,8 +1775,8 @@ async fn back_to_back_channel_opens_before_sync() {
 	);
 }
 
-/// Logged by a node as it starts, for every wallet output it unlocks as no channel refers to it.
-const UNLOCKED_UNREFERENCED_OUTPUT: &str = "no channel refers to";
+/// Logged by a node as it starts, for every wallet output it unlocks as nothing holds it.
+const UNLOCKED_UNREFERENCED_OUTPUT: &str = "nothing holds it";
 
 /// Funds `node_a` with two coins and opens a channel from it to `node_b`, returning `node_a`'s id
 /// for the channel once it is ready.
@@ -2205,9 +2210,10 @@ async fn inputs_of_a_splice_lost_across_restart_are_unlocked() {
 	node_b.stop().unwrap();
 }
 
-/// A node that has an outbound channel awaiting confirmation without a record of the inputs its
-/// funding transaction spends cannot tell that channel's locks from leftovers, and keeps every
-/// lock when it starts. Pinned to Esplora so that node A's wallet syncs only on demand.
+/// A node with no owners on record and an outbound channel awaiting confirmation without a record
+/// of the inputs its funding spends cannot tell that channel's locks from leftovers, and keeps
+/// every lock when it starts, that of a splice LDK dropped across the restart included. Pinned to
+/// Esplora so that node A's wallet syncs only on demand.
 #[cfg(feature = "chain-esplora")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn locks_are_kept_across_restart_while_a_pending_funding_has_no_recorded_inputs() {
@@ -2219,21 +2225,16 @@ async fn locks_are_kept_across_restart_while_a_pending_funding_has_no_recorded_i
 	let store_a = TestSyncStore::new(config_a.node_config.storage_dir_path.clone().into());
 	let node_a = setup_node_with_store(&chain_source, config_a.clone(), store_a.clone());
 	let node_b = setup_node(&chain_source, random_config());
+	let node_c = setup_node(&chain_source, random_config());
+	let user_channel_id_a =
+		open_channel_keeping_a_coin(&bitcoind, &electrsd, &node_a, &node_b).await;
 
-	let address_a = node_a.onchain_payment().new_address().unwrap();
-	premine_and_distribute_funds(
-		&bitcoind.client,
-		&electrsd.client,
-		vec![address_a],
-		Amount::from_sat(1_000_000),
-	)
-	.await;
-	node_a.sync_wallets().unwrap();
-
-	let funding_txo = open_channel_no_wait(&node_a, &node_b, 500_000, None, false).await;
+	node_a.disconnect(node_b.node_id()).unwrap();
+	node_a
+		.splice_in(&user_channel_id_a, node_b.node_id(), 300_000, None, None, UserSpliceId(0))
+		.unwrap();
+	let funding_txo = open_channel_no_wait(&node_a, &node_c, 200_000, None, false).await;
 	wait_for_tx(&electrsd.client, funding_txo.txid).await;
-	// The wallet's only coin is locked, and the funding transaction's change unknown to it.
-	assert_eq!(node_a.list_balances().spendable_onchain_balance_sats, 0);
 
 	node_a.stop().unwrap();
 	drop(node_a);
@@ -2242,13 +2243,18 @@ async fn locks_are_kept_across_restart_while_a_pending_funding_has_no_recorded_i
 	for key in facts_keys {
 		KVStore::remove(&store_a, "channel_tx_facts", "", &key, false).await.unwrap();
 	}
+	KVStore::remove(&store_a, "input_owners", "", "input_owners", false).await.unwrap();
 	let node_a = setup_node_with_store(&chain_source, config_a, store_a);
 
-	assert_eq!(logs_a.count(UNLOCKED_UNREFERENCED_OUTPUT), 0);
-	assert_eq!(node_a.list_balances().spendable_onchain_balance_sats, 0);
+	assert_eq!(
+		logs_a.count(UNLOCKED_UNREFERENCED_OUTPUT),
+		0,
+		"the start sweep unlocked the disconnected splice's leftover or the pending funding's inputs"
+	);
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();
+	node_c.stop().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -6058,8 +6064,7 @@ async fn a_send_cannot_spend_a_broadcast_rounds_change_before_a_sync_sees_the_ro
 	node_b.onchain_payment().send_to_address(&address, 1_200_000, None, None).unwrap();
 }
 
-/// On an inbound channel, LDK stops listing a splice once it locks, and a lagging sync can evict it:
-/// the round's record keeps its inputs locked across a restart until it is deep.
+/// A locked inbound splice a lagging sync evicted keeps its inputs locked across a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_restart_keeps_the_inputs_of_a_locked_splice_a_lagging_sync_evicted_locked() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
@@ -12503,7 +12508,13 @@ async fn lsps2_service_defers_buy_on_operator_splice_out_race_and_unlocks_utxo()
 	let amount_msat = 50_000_000;
 	let payer_payment_id = pay_jit_invoice(&client_node, &payer_node, amount_msat);
 	assert_logged(&service_logs, ": Splice(").await;
-	tokio::time::sleep(Duration::from_millis(200)).await;
+	tokio::time::timeout(Duration::from_secs(30), async {
+		while service_store.wallet_writes_held.load(Ordering::Acquire) == 0 {
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("the buy's coin selection never wrote the wallet");
 
 	let user_channel_id = service_node
 		.list_channels()
