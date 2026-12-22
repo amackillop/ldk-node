@@ -5177,6 +5177,43 @@ mod fail_stop_tests {
 		}
 
 		#[test]
+		fn an_offer_that_expires_during_its_reserve_is_rolled_back() {
+			use std::time::{SystemTime, UNIX_EPOCH};
+			for (seed, with_amount) in [(152, false), (154, true)] {
+				let Pair { payee, node, store } = pair(seed);
+				let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+				let expiry = now() + Duration::from_secs(2);
+				let offer = lightning::offers::offer::OfferBuilder::new(payee.node_id())
+					.chain(bitcoin::Network::Testnet)
+					.amount_msats(10_000)
+					.absolute_expiry(expiry)
+					.build()
+					.unwrap();
+				let reserved = gate(&node.fail_stop.hooks.after_reserve);
+				let sender = Arc::clone(&node);
+				let sending = std::thread::spawn(move || match with_amount {
+					true => {
+						sender.bolt12_payment().send_using_amount(&offer, 10_000, None, None, None)
+					},
+					false => sender.bolt12_payment().send(&offer, None, None, None),
+				});
+				arrive(&node, &reserved);
+				wait_until("the offer expires", || now() > expiry + Duration::from_secs(1));
+				reserved.1.notify_one();
+
+				assert_eq!(sending.join().unwrap(), Err(Error::InvoiceRequestCreationFailed));
+				let payments = node.list_payments(None).unwrap().payments;
+				let [record] = payments.as_slice() else { panic!("{:?}", payments) };
+				assert_eq!(
+					stored(&store, record.id),
+					(Some((Some(0), PaymentStatus::Failed)), None)
+				);
+				assert_eq!(failures(&node), vec![(record.id, None)]);
+				assert_eq!(hand_offs(&node), 1);
+			}
+		}
+
+		#[test]
 		fn a_retry_inside_a_rollback_keeps_its_own_entry() {
 			let Pair { payee, node, store } = pair(78);
 			let invoice = invoice_from(&payee);

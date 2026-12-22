@@ -198,8 +198,6 @@ impl Bolt12Payment {
 		let attempt = self.runtime.block_on(self.reservations.reserve(record, None, None))?;
 		self.runtime.block_on(self.reservations.admit_hand_off())?;
 
-		self.check_offer(&offer, Some(amount_msat), quantity)?;
-
 		let params = OptionalOfferPaymentParams {
 			payer_note: payer_note.clone(),
 			retry_strategy,
@@ -244,6 +242,7 @@ impl Bolt12Payment {
 					Bolt12SemanticError::InvalidQuantity
 					| Bolt12SemanticError::MissingQuantity
 					| Bolt12SemanticError::UnexpectedQuantity => Error::InvalidQuantity,
+					Bolt12SemanticError::AlreadyExpired => Error::InvoiceRequestCreationFailed,
 					_ => Error::PaymentSendingFailed,
 				};
 				Err(self
@@ -410,8 +409,6 @@ impl Bolt12Payment {
 		);
 		let attempt = self.runtime.block_on(self.reservations.reserve(record, None, None))?;
 		self.runtime.block_on(self.reservations.admit_hand_off())?;
-
-		self.check_offer(&offer, None, quantity)?;
 
 		let params = OptionalOfferPaymentParams {
 			payer_note: payer_note.clone(),
