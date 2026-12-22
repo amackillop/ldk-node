@@ -1554,8 +1554,12 @@ where
 		&self, their_network_key: &PublicKey, channel_id: &ChannelId, splice_amount_sats: u64,
 		user_splice_id: u128,
 	) -> Result<(), SpliceStartError> {
-		// Held from the coin selection to the handoff to LDK.
-		let owners = self.wallet.lock_owners().await;
+		// Dropped before LDK takes the contribution, it lets another selection take its inputs.
+		let selection = self
+			.wallet
+			.begin_selection()
+			.await
+			.map_err(|e| SpliceStartError::Reservation(e.into()))?;
 		let cur_anchor_reserve_sats =
 			total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
 		let available_sats =
@@ -1595,26 +1599,30 @@ where
 			.map_err(SpliceStartError::from)?
 			.with_user_splice_id(user_splice_id);
 		let inputs = contribution.inputs().iter().map(|input| input.outpoint()).collect();
-		if let Err(e) = self.wallet.reserve_inputs(&owners, *channel_id, inputs).await {
-			let inputs = contribution.reserved_inputs().map(|input| input.outpoint()).collect();
+		if let Err(e) = self.wallet.reserve_inputs(selection.owners(), *channel_id, inputs).await {
 			let outputs = contribution.reserved_outputs().cloned().collect();
-			if let Err(e) = self.wallet.release_inputs_and_outputs(inputs, outputs).await {
+			if let Err(e) = self.wallet.release_selection(&selection, outputs).await {
 				log_error!(self.logger, "Failed to release an unreserved contribution: {}", e);
 			}
-			return Err(SpliceStartError::Reservation(e));
+			return Err(SpliceStartError::Reservation(e.into()));
 		}
 		let contributed = self
 			.channel_manager
 			.funding_contributed(channel_id, their_network_key, contribution, None)
 			.map_err(SpliceStartError::from);
 		if contributed.is_err() {
-			if let Err(e) = self.wallet.reconcile_reservation(&owners, *channel_id).await {
+			let reconciled =
+				self.wallet.reconcile_reservation(selection.owners(), *channel_id).await;
+			if let Err(e) = reconciled {
 				log_error!(
 					self.logger,
 					"Failed to reconcile the inputs of channel {}: {}",
 					channel_id,
 					e
 				);
+				if e == crate::wallet::OwnerError::FailStopped {
+					return Err(SpliceStartError::Reservation(e.into()));
+				}
 			}
 		}
 		contributed

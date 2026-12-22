@@ -435,7 +435,7 @@ impl Node {
 			},
 		))?;
 
-		// Must run before event processing and any coin selection, which change the owners.
+		// Before event processing and any coin selection, which change the owners it reads.
 		self.runtime.block_on(self.wallet.sweep_locks_at_start())?;
 
 		// Apply configured splice settings to existing channels before peers connect, and before
@@ -1774,10 +1774,10 @@ impl Node {
 	}
 
 	/// Checks, now that the fee of `contribution` is known, that it leaves the anchor reserve in
-	/// place. Otherwise, fails with [`Error::ChannelSplicingFailed`], after returning the inputs
-	/// and outputs `contribution` reserved for itself to the wallet via
-	/// `Wallet::release_inputs_and_outputs`. Those it inherited from a pending splice stay
-	/// reserved.
+	/// place. Otherwise, fails with [`Error::ChannelSplicingFailed`], after returning to the wallet
+	/// the inputs `selection` locked and the outputs `contribution` reserved, via
+	/// `Wallet::release_selection`. Inputs locked before `selection` began, those inherited from a
+	/// pending splice among them, stay reserved.
 	///
 	/// Once the transaction of `contribution` confirms, we hold `confirmed_unlocked_sats`, read
 	/// before `contribution` was built as building it locks the inputs it selects, plus the inputs
@@ -1786,8 +1786,8 @@ impl Node {
 	/// [`max_wallet_spend_sats`], must leave the anchor reserve of those funds, unless it takes no
 	/// more than `prior_contribution` already may.
 	fn check_sufficient_onchain_funds_for_contribution(
-		&self, contribution: FundingContribution, prior_contribution: Option<&FundingContribution>,
-		confirmed_unlocked_sats: u64,
+		&self, selection: &wallet::SelectionGuard<'_>, contribution: FundingContribution,
+		prior_contribution: Option<&FundingContribution>, confirmed_unlocked_sats: u64,
 	) -> Result<FundingContribution, Error> {
 		let required_funds_sats = max_wallet_spend_sats(&contribution);
 		if required_funds_sats <= prior_contribution.map_or(0, max_wallet_spend_sats) {
@@ -1816,13 +1816,10 @@ impl Node {
 			required_funds_sats,
 		);
 
-		// Return what was set aside for the contribution we drop, but nothing it inherited from a
-		// pending splice: that splice's transaction may still confirm.
-		let inputs = contribution.reserved_inputs().map(|input| input.outpoint()).collect();
+		// Return what the selection set aside for the contribution we drop, but nothing locked
+		// before it: a pending splice's transaction may still confirm.
 		let outputs = contribution.reserved_outputs().cloned().collect();
-		if let Err(e) =
-			self.runtime.block_on(self.wallet.release_inputs_and_outputs(inputs, outputs))
-		{
+		if let Err(e) = self.runtime.block_on(self.wallet.release_selection(selection, outputs)) {
 			log_error!(
 				self.logger,
 				"Failed to release the inputs of a dropped splice contribution: {}",
@@ -2117,8 +2114,8 @@ impl Node {
 		source: SpliceInSource<'_>, min_fee_rate: Option<bitcoin::FeeRate>,
 		max_fee_rate: Option<bitcoin::FeeRate>, user_splice_id: UserSpliceId,
 	) -> Result<SpliceContribution, Error> {
-		// Held from the coin selection to the handoff to LDK.
-		let owners = self.runtime.block_on(self.wallet.lock_owners());
+		// Dropped before LDK takes the contribution, it lets another selection take its inputs.
+		let selection = self.runtime.block_on(self.wallet.begin_selection())?;
 		let open_channels =
 			self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
 		if let Some(channel_details) =
@@ -2173,6 +2170,7 @@ impl Node {
 					// The fee for our contribution is paid from the same on-chain funds as the
 					// amount, and coin selection doesn't keep the anchor reserve aside.
 					self.check_sufficient_onchain_funds_for_contribution(
+						&selection,
 						contribution,
 						None,
 						confirmed_unlocked_sats,
@@ -2200,7 +2198,7 @@ impl Node {
 			};
 
 			self.contribute_splice(
-				&owners,
+				Some(&selection),
 				&channel_details.channel_id,
 				counterparty_node_id,
 				contribution,
@@ -2670,7 +2668,6 @@ impl Node {
 		splice_amount: FundingAmount, min_fee_rate: Option<bitcoin::FeeRate>,
 		max_fee_rate: Option<bitcoin::FeeRate>, user_splice_id: UserSpliceId,
 	) -> Result<SpliceContribution, Error> {
-		let owners = self.runtime.block_on(self.wallet.lock_owners());
 		let channel_details = self.splice_channel_details(user_channel_id, counterparty_node_id)?;
 		let SpliceOut { funding_template, output, feerate, max_feerate } = self.build_splice_out(
 			&channel_details,
@@ -2685,8 +2682,9 @@ impl Node {
 				Error::ChannelSplicingFailed
 			})?;
 
+		// No wallet inputs: taking the owners mutex would only wait on an unrelated selection.
 		self.contribute_splice(
-			&owners,
+			None,
 			&channel_details.channel_id,
 			counterparty_node_id,
 			contribution,
@@ -2695,31 +2693,43 @@ impl Node {
 		)
 	}
 
-	/// Reserves the inputs of `contribution` for the channel and hands it to LDK, under
-	/// `user_splice_id` if one is given and otherwise under the id it carries, and returns it as
-	/// handed over. `operation` names it in the log.
+	/// Reserves the inputs of `contribution` for the channel under `selection`, and hands it to
+	/// LDK, under `user_splice_id` if one is given and otherwise under the id it carries, and
+	/// returns it as handed over. `operation` names it in the log.
 	fn contribute_splice(
-		&self, owners: &wallet::OwnersGuard<'_>, channel_id: &lightning::ln::types::ChannelId,
-		counterparty_node_id: PublicKey, contribution: FundingContribution,
-		user_splice_id: Option<UserSpliceId>, operation: &str,
+		&self, selection: Option<&wallet::SelectionGuard<'_>>,
+		channel_id: &lightning::ln::types::ChannelId, counterparty_node_id: PublicKey,
+		contribution: FundingContribution, user_splice_id: Option<UserSpliceId>, operation: &str,
 	) -> Result<SpliceContribution, Error> {
 		let contribution = match user_splice_id {
 			Some(id) => contribution.with_user_splice_id(id.0),
 			None => contribution,
 		};
 		let reported = SpliceContribution::from(&contribution);
-		let inputs = contribution.inputs().iter().map(|input| input.outpoint()).collect();
-		if let Err(e) =
-			self.runtime.block_on(self.wallet.reserve_inputs(owners, *channel_id, inputs))
-		{
-			let inputs = contribution.reserved_inputs().map(|input| input.outpoint()).collect();
-			let outputs = contribution.reserved_outputs().cloned().collect();
-			if let Err(e) =
-				self.runtime.block_on(self.wallet.release_inputs_and_outputs(inputs, outputs))
-			{
-				log_error!(self.logger, "Failed to release an unreserved contribution: {}", e);
+		let inputs: Vec<bitcoin::OutPoint> =
+			contribution.inputs().iter().map(|input| input.outpoint()).collect();
+		if let Some(selection) = selection {
+			let reserved = self.runtime.block_on(self.wallet.reserve_inputs(
+				selection.owners(),
+				*channel_id,
+				inputs,
+			));
+			if let Err(e) = reserved {
+				log_error!(self.logger, "Failed to {} channel: {}", operation, e);
+				let outputs = contribution.reserved_outputs().cloned().collect();
+				if let Err(e) =
+					self.runtime.block_on(self.wallet.release_selection(selection, outputs))
+				{
+					log_error!(self.logger, "Failed to release an unreserved contribution: {}", e);
+				}
+				return Err(e.into());
 			}
-			log_error!(self.logger, "Failed to {} channel: {}", operation, e);
+		} else if !inputs.is_empty() {
+			log_error!(
+				self.logger,
+				"Failed to {} channel: inputs selected outside a selection",
+				operation
+			);
 			return Err(Error::ChannelSplicingFailed);
 		}
 		if let Err(e) = self.channel_manager.funding_contributed(
@@ -2729,15 +2739,21 @@ impl Node {
 			None,
 		) {
 			log_error!(self.logger, "Failed to {} channel: {:?}", operation, e);
-			if let Err(e) =
-				self.runtime.block_on(self.wallet.reconcile_reservation(owners, *channel_id))
-			{
-				log_error!(
-					self.logger,
-					"Failed to reconcile the inputs of channel {}: {}",
-					channel_id,
-					e
-				);
+			if let Some(selection) = selection {
+				let reconciled = self
+					.runtime
+					.block_on(self.wallet.reconcile_reservation(selection.owners(), *channel_id));
+				if let Err(e) = reconciled {
+					log_error!(
+						self.logger,
+						"Failed to reconcile the inputs of channel {}: {}",
+						channel_id,
+						e
+					);
+					if e == wallet::OwnerError::FailStopped {
+						return Err(Error::FailStopped);
+					}
+				}
 			}
 			return Err(Error::ChannelSplicingFailed);
 		}
@@ -2893,8 +2909,8 @@ impl Node {
 		let min_fee_rate = maybe_map_fee_rate_opt(min_fee_rate);
 		let max_fee_rate = maybe_map_fee_rate_opt(max_fee_rate);
 
-		// Held from the coin selection to the handoff to LDK.
-		let owners = self.runtime.block_on(self.wallet.lock_owners());
+		// Dropped before LDK takes the contribution, it lets another selection take its inputs.
+		let selection = self.runtime.block_on(self.wallet.begin_selection())?;
 		let open_channels =
 			self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
 		if let Some(channel_details) =
@@ -2972,6 +2988,7 @@ impl Node {
 				// splice-out whose channel balance can't cover it is funded from our wallet
 				// entirely. Neither keeps the anchor reserve aside.
 				Some(contribution) => self.check_sufficient_onchain_funds_for_contribution(
+					&selection,
 					contribution,
 					funding_template.prior_contribution(),
 					confirmed_unlocked_sats,
@@ -2994,7 +3011,7 @@ impl Node {
 			};
 
 			self.contribute_splice(
-				&owners,
+				Some(&selection),
 				&channel_details.channel_id,
 				counterparty_node_id,
 				contribution,

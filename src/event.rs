@@ -81,7 +81,7 @@ use crate::types::{
 use crate::wallet::provenance::{ChannelOutputRole, ChannelTxFacts, FactsRecordOutcome};
 use crate::wallet::{
 	closed_channel_tracked_rounds, funding_candidates, tracked_splice_rounds, DiscardedFunding,
-	SignedFundingRecord, SignedRoundError,
+	OwnerError, SignedFundingRecord, SignedRoundError,
 };
 use crate::{
 	apply_zero_conf_splice_min_depths, hex_utils, trusts_peer_0conf, BumpTransactionEventHandler,
@@ -1664,14 +1664,24 @@ where
 				let fee_rate_override =
 					self.pending_funding_fee_rates.lock().expect("lock").remove(&user_channel_id);
 
-				// Sign the final funding transaction and broadcast it. The owners mutex is held
-				// until LDK took the transaction or it was released.
+				// Sign the final funding transaction and broadcast it.
 				let channel_amount = Amount::from_sat(channel_value_satoshis);
-				let owners = self.wallet.lock_owners().await;
+				let selection = match self.wallet.begin_selection().await {
+					Ok(selection) => selection,
+					Err(e) => {
+						log_error!(
+							self.logger,
+							"Not funding channel {}: {}",
+							temporary_channel_id,
+							e
+						);
+						return Err(ReplayEvent());
+					},
+				};
 				let funding_transaction = self
 					.wallet
 					.create_funding_transaction(
-						&owners,
+						&selection,
 						user_channel_id,
 						output_script.clone(),
 						channel_amount,
@@ -1685,8 +1695,18 @@ where
 						// LDK reports a transaction it took and then lets go, but not one it
 						// never took. For the latter the wallet state held for the transaction
 						// is returned here.
-						let release_unused_funding =
-							|tx: bitcoin::Transaction| self.wallet.release_unused_open(&owners, tx);
+						let release_unused_funding = |tx: bitcoin::Transaction| async {
+							let released =
+								self.wallet.release_unused_open(selection.owners(), tx).await;
+							if let Err(e) = &released {
+								log_error!(
+									self.logger,
+									"Failed to release the inputs of an unused funding transaction: {}",
+									e
+								);
+							}
+							released
+						};
 
 						// Record what the transaction is before handing it to LDK, which is what
 						// authorizes either party to broadcast it. LDK identifies the funding
@@ -1718,7 +1738,7 @@ where
 								)
 								.await
 							{
-								release_unused_funding(final_tx).await;
+								let _ = release_unused_funding(final_tx).await;
 								return Err(ReplayEvent());
 							}
 							let facts = ChannelTxFacts::new(txid)
@@ -1754,7 +1774,7 @@ where
 										e,
 									);
 									// The replayed event builds another transaction.
-									release_unused_funding(final_tx).await;
+									let _ = release_unused_funding(final_tx).await;
 									return Err(ReplayEvent());
 								},
 							}
@@ -1795,8 +1815,9 @@ where
 							)
 						};
 
-						if result.is_err() {
-							release_unused_funding(unused_tx).await;
+						// A failed release stopped the node or left only the addresses marked used.
+						if result.is_err() && release_unused_funding(unused_tx).await.is_err() {
+							return Err(ReplayEvent());
 						}
 						match result {
 							Ok(()) => {},
@@ -1823,6 +1844,14 @@ where
 								);
 							},
 						}
+					},
+					Err(Error::FailStopped) => {
+						log_error!(
+							self.logger,
+							"Not funding channel {}: the node fail-stopped",
+							temporary_channel_id
+						);
+						return Err(ReplayEvent());
 					},
 					Err(err) => {
 						log_error!(self.logger, "Failed to create funding transaction: {}", err);
@@ -3327,7 +3356,9 @@ where
 							channel_id,
 							e,
 						);
-						return Err(ReplayEvent());
+						if e == OwnerError::FailStopped {
+							return Err(ReplayEvent());
+						}
 					}
 				}
 
@@ -3462,14 +3493,16 @@ where
 					},
 				};
 
-				// LDK may still list the channel here, and an open never broadcast for it is retired.
-				if let Err(e) = self.wallet.retire_owners_at_close(channel_id).await {
+				if let Err(e) = self.wallet.retire_absent_opens().await {
 					log_error!(
 						self.logger,
 						"Failed to retire the wallet's input owners at the close of channel {}: {}",
 						channel_id,
 						e,
 					);
+					if e == OwnerError::FailStopped {
+						return Err(ReplayEvent());
+					}
 				}
 
 				// `counterparty_node_id` has been set on every `ChannelClosed` since LDK 0.0.117.
@@ -3609,8 +3642,7 @@ where
 					return Err(ReplayEvent());
 				}
 
-				// A discard only triggers the wallet's own reconcile: a signed round or a sent open
-				// keeps the inputs it names.
+				// A signed round or a sent open keeps the inputs a discard names.
 				let discarded = match funding_info {
 					FundingInfo::Tx { transaction } => DiscardedFunding::Open {
 						txid: transaction.compute_txid(),
@@ -3640,9 +3672,20 @@ where
 						outputs: Vec::new(),
 					},
 				};
-				if let Err(e) = self.wallet.discard_funding(channel_id, discarded).await {
-					log_error!(self.logger, "Failed reclaiming unused wallet state: {}", e);
-					return Err(ReplayEvent());
+				match self.wallet.discard_funding(channel_id, discarded).await {
+					Ok(()) => {},
+					// Nothing moves until a start reads the owners, and a replay would meet the
+					// same refusal.
+					Err(OwnerError::Unreadable) => {
+						log_error!(
+							self.logger,
+							"Not reclaiming unused wallet state: owners unreadable"
+						);
+					},
+					Err(e) => {
+						log_error!(self.logger, "Failed reclaiming unused wallet state: {}", e);
+						return Err(ReplayEvent());
+					},
 				}
 			},
 			LdkEvent::HTLCIntercepted {
@@ -3884,7 +3927,7 @@ where
 					return Ok(());
 				}
 				match self.wallet.sign_owned_inputs(unsigned_transaction) {
-					Ok(partially_signed_tx) => {
+					Ok((partially_signed_tx, signed_inputs)) => {
 						let prev_funding = self
 							.channel_manager
 							.list_channels_with_counterparty(&counterparty_node_id)
@@ -3904,10 +3947,23 @@ where
 						// The round owns its inputs' locks before any signature leaves the node.
 						match self
 							.wallet
-							.record_signed_round(channel_id, &partially_signed_tx, prev_funding)
+							.record_signed_round(
+								channel_id,
+								&partially_signed_tx,
+								&signed_inputs,
+								prev_funding,
+							)
 							.await
 						{
 							Ok(()) => {},
+							Err(SignedRoundError::FailStopped) => {
+								log_error!(
+									self.logger,
+									"Failed to record the owner of the splice round of channel {}",
+									channel_id,
+								);
+								return Err(ReplayEvent());
+							},
 							Err(SignedRoundError::Refused(refusal)) => {
 								log_error!(
 									self.logger,
@@ -3918,13 +3974,15 @@ where
 								self.cancel_splice(counterparty_node_id, channel_id);
 								return Ok(());
 							},
-							Err(SignedRoundError::PersistenceFailed) => {
+							// A replay would meet the same refusal until a start reads the owners.
+							Err(SignedRoundError::Unreadable) => {
 								log_error!(
 									self.logger,
-									"Failed to record the owner of the splice round of channel {}",
+									"Not signing the funding transaction for channel {}, aborting the splice: the wallet's input owners could not be read",
 									channel_id,
 								);
-								return Err(ReplayEvent());
+								self.cancel_splice(counterparty_node_id, channel_id);
+								return Ok(());
 							},
 						}
 						// Record the splice round before handing our signatures to LDK:
@@ -4142,6 +4200,9 @@ where
 						channel_id,
 						e,
 					);
+					if e == OwnerError::FailStopped {
+						return Err(ReplayEvent());
+					}
 				}
 
 				let user_splice_id =

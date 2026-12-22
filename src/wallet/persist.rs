@@ -229,6 +229,11 @@ impl KVStoreWalletPersister {
 		self.pending_change_set.merge(change_set);
 	}
 
+	/// Whether a change set is pending, staged or kept from a failed persist.
+	pub(super) fn has_pending(&self) -> bool {
+		!self.pending_change_set.is_empty()
+	}
+
 	/// Persists the pending change set, retaining it for retry on failure.
 	pub(super) async fn persist_staged(&mut self) -> Result<(), std::io::Error> {
 		Self::persist_inner(

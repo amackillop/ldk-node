@@ -8,10 +8,32 @@
 //! Who holds each lock the on-chain wallet takes on an output it hands to LDK.
 //!
 //! The wallet locks the outputs a channel funding transaction or a splice contribution spends, so
-//! that no other selection spends them while that transaction can still confirm. Every such lock
-//! has an owner on record, and an output is unlocked only once no owner lists it. An owner retires
-//! only on evidence that its transaction can no longer confirm or that its outputs are spent for
-//! good; when that is unclear, it stays.
+//! that no other selection spends them while that transaction can still confirm. An output an
+//! owner lists stays locked, and is unlocked only once no owner lists it. An owner retires only on
+//! evidence that its transaction can no longer confirm or that its outputs are spent for good;
+//! when that is unclear, it stays.
+//!
+//! The transitions: R reserves a splice contribution's inputs for its channel, S records a signed
+//! round, P its promotion, O a channel open the wallet built, and B an open's broadcast attempt.
+//! A reservation's inputs leave it only when S records them in a round or a reconcile drops those
+//! LDK no longer lists. A round or an open retires by these rules, where deep is
+//! `ANTI_REORG_DELAY`:
+//! - 1: its own transaction is deep, or a transaction spending one of its inputs is, by the
+//!   wallet's chain.
+//! - 2, a round of a listed channel with funding F: (a) F is its previous funding, it is not
+//!   promoted, LDK does not track it, and the monitor, present, does not watch it; (b) F is the
+//!   round, which keeps it; (c) F is neither, the round is not promoted, and LDK counts F deep.
+//! - 2d, a round of a channel LDK no longer lists: retire it if the monitor's funding M is its
+//!   previous funding and the monitor does not watch the round, or if M is neither that nor the
+//!   round and the wallet holds M deep. A missing monitor keeps it.
+//! - 3, an open: unattempted, once LDK lists no channel for it; attempted, once its channel's
+//!   funding is another transaction LDK counts deep.
+//!
+//! The start sweep: (1) read the owners, (2) reconcile reservations and adopt as a round every
+//! candidate with a txid and inputs of this node, (3) retire by every rule, (4) lock what an owner
+//! lists, (5) unlock what no owner, unnegotiated candidate or recorded outbound funding holds,
+//! unless an unconfirmed outbound funding has no recorded inputs or a record cannot be read,
+//! (6) write the owners and then the locks.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
@@ -34,7 +56,7 @@ use crate::wallet::tracked_splice_rounds;
 pub(crate) enum Owner {
 	/// Outputs handed, or about to be handed, to LDK for a splice of the channel, not yet signed.
 	Reservation { channel_id: ChannelId, inputs: Vec<OutPoint> },
-	/// A splice round of the channel that this node signed with outputs of its own.
+	/// A negotiated splice round of the channel that spends outputs of this wallet.
 	Round {
 		channel_id: ChannelId,
 		txid: Txid,
@@ -88,6 +110,13 @@ impl Owner {
 	fn is_round(&self, txid: &Txid) -> bool {
 		matches!(self, Owner::Round { txid: round, .. } if round == txid)
 	}
+
+	fn unsent_open(&self) -> Option<Txid> {
+		match self {
+			Owner::Open { txid, broadcast_attempted: false, .. } => Some(*txid),
+			_ => None,
+		}
+	}
 }
 
 /// Every live owner of a wallet output lock.
@@ -120,6 +149,8 @@ pub(crate) enum SignRefusal {
 	SpentElsewhere { outpoint: OutPoint, spender: Txid },
 	/// The round does not spend the channel's current funding.
 	NotSpendingFunding { funding: OutPoint },
+	/// The round is on record for another channel or another previous funding.
+	RecordedOtherwise { txid: Txid },
 }
 
 impl InputOwners {
@@ -143,6 +174,17 @@ impl InputOwners {
 			.iter()
 			.filter_map(|owner| match owner {
 				Owner::Round { channel_id: of, txid, .. } if *of == channel_id => Some(*txid),
+				_ => None,
+			})
+			.collect()
+	}
+
+	/// The channel opens on record.
+	pub(crate) fn open_txids(&self) -> HashSet<Txid> {
+		self.owners
+			.iter()
+			.filter_map(|owner| match owner {
+				Owner::Open { txid, .. } => Some(*txid),
 				_ => None,
 			})
 			.collect()
@@ -204,9 +246,10 @@ impl InputOwners {
 	}
 
 	/// S: records `round`, taking its inputs out of the channel's reservation. A round already on
-	/// record is left as it is. Refused if another channel's splice or an open owns an input.
+	/// record gains any of the inputs it lacks. Refused if another channel's splice or an open owns
+	/// an input, or if the round is on record for another channel or previous funding.
 	pub(crate) fn sign(mut self, round: SignedRound) -> Result<Self, SignRefusal> {
-		if round.inputs.is_empty() || self.owners.iter().any(|owner| owner.is_round(&round.txid)) {
+		if round.inputs.is_empty() {
 			return Ok(self);
 		}
 		let foreign = |owner: &Owner| match owner {
@@ -222,13 +265,26 @@ impl InputOwners {
 		}
 		let signed: HashSet<OutPoint> = round.inputs.iter().copied().collect();
 		self = self.reconcile_with(round.channel_id, |input| !signed.contains(input));
-		self.owners.push(Owner::Round {
-			channel_id: round.channel_id,
-			txid: round.txid,
-			inputs: round.inputs,
-			prev_funding: round.prev_funding,
-			promoted: false,
-		});
+		let recorded = self.owners.iter_mut().find(|owner| owner.is_round(&round.txid));
+		match recorded {
+			Some(Owner::Round { channel_id, prev_funding, inputs, .. }) => {
+				if *channel_id != round.channel_id || *prev_funding != round.prev_funding {
+					return Err(SignRefusal::RecordedOtherwise { txid: round.txid });
+				}
+				for input in round.inputs {
+					if !inputs.contains(&input) {
+						inputs.push(input);
+					}
+				}
+			},
+			_ => self.owners.push(Owner::Round {
+				channel_id: round.channel_id,
+				txid: round.txid,
+				inputs: round.inputs,
+				prev_funding: round.prev_funding,
+				promoted: false,
+			}),
+		}
 		Ok(self)
 	}
 
@@ -259,8 +315,14 @@ impl InputOwners {
 		self
 	}
 
-	/// O: records the channel open `txid`. An open already on record is left as it is.
+	/// O: records the channel open `txid`, retiring any other open of the channel that no
+	/// broadcast was attempted for, since LDK funds a channel once. An open already on record is
+	/// left as it is.
 	pub(crate) fn open(mut self, user_channel_id: u128, txid: Txid, inputs: Vec<OutPoint>) -> Self {
+		self.owners.retain(|owner| {
+			!matches!(owner, Owner::Open { user_channel_id: of, txid: open, broadcast_attempted: false, .. }
+				if *of == user_channel_id && *open != txid)
+		});
 		if !self
 			.owners
 			.iter()
@@ -276,15 +338,22 @@ impl InputOwners {
 		self
 	}
 
-	/// Retires the open `txid` if no broadcast of it was attempted, returning whether it did. An
-	/// open that may have left the node waits for the chain instead.
-	pub(crate) fn retire_unbroadcast_open(mut self, txid: &Txid) -> (Self, bool) {
-		let before = self.owners.len();
-		self.owners.retain(|owner| {
-			!matches!(owner, Owner::Open { txid: open, broadcast_attempted: false, .. } if open == txid)
-		});
-		let retired = self.owners.len() != before;
-		(self, retired)
+	/// Retires the open `txid` if no broadcast of it was attempted. An open that may have left the
+	/// node waits for the chain instead.
+	pub(crate) fn retire_unbroadcast_open(mut self, txid: &Txid) -> Self {
+		self.owners.retain(|owner| owner.unsent_open() != Some(*txid));
+		self
+	}
+
+	/// The opens no broadcast was attempted for that `self` lists and `after` does not: their
+	/// transactions must not be sent.
+	pub(crate) fn unsent_opens_retired(&self, after: &InputOwners) -> Vec<Txid> {
+		let kept = after.open_txids();
+		self.owners
+			.iter()
+			.filter_map(Owner::unsent_open)
+			.filter(|txid| !kept.contains(txid))
+			.collect()
 	}
 
 	/// B: records that a broadcast of each open among `txids` is attempted.
@@ -299,79 +368,42 @@ impl InputOwners {
 		self
 	}
 
-	/// Retires every round and open the evidence shows can no longer confirm or is spent for good,
-	/// returning the opens retired without a broadcast attempt.
-	pub(crate) fn retire(self, ldk: &LdkView, chain: &impl ChainDepth) -> Retired {
-		let mut unbroadcast_opens = Vec::new();
-		let owners = self
-			.owners
-			.into_iter()
-			.filter(|owner| {
-				let retire = match owner {
-					Owner::Reservation { .. } => false,
-					Owner::Round { .. } => {
-						spent_for_good(owner, chain) || round_cannot_confirm(owner, ldk, chain)
-					},
-					Owner::Open { txid, broadcast_attempted: false, user_channel_id, .. } => {
-						let gone = !ldk
-							.channels
-							.iter()
-							.any(|channel| channel.user_channel_id == *user_channel_id);
-						if gone {
-							unbroadcast_opens.push(*txid);
-						}
-						gone || spent_for_good(owner, chain)
-					},
-					Owner::Open { txid, user_channel_id, .. } => {
-						spent_for_good(owner, chain)
-							|| ldk
-								.channels
-								.iter()
-								.find(|channel| channel.user_channel_id == *user_channel_id)
-								.is_some_and(|channel| funding_moved_deep(channel, txid))
-					},
-				};
-				!retire
-			})
-			.collect();
-		Retired { owners: InputOwners { owners }, unbroadcast_opens }
-	}
-
-	/// Rule 1 alone, for when LDK's view cannot be read.
-	pub(crate) fn retire_spent(self, chain: &impl ChainDepth) -> Self {
+	/// Retires every owner `scope`'s rules show can no longer confirm or is spent for good. With
+	/// no `ldk` view, only [`Retirement::All`]'s rule 1 applies.
+	pub(crate) fn retire(
+		self, scope: &Retirement, ldk: Option<&LdkView>, chain: &impl ChainDepth,
+	) -> Self {
 		let owners =
-			self.owners.into_iter().filter(|owner| !spent_for_good(owner, chain)).collect();
+			self.owners.into_iter().filter(|owner| !retires(owner, scope, ldk, chain)).collect();
 		InputOwners { owners }
 	}
 
-	/// Sweep step 2: makes every candidate LDK lists with a txid, and with an input among
-	/// `wallet_outputs`, a round on record.
-	pub(crate) fn adopt_candidates(
-		mut self, ldk: &LdkView, wallet_outputs: &HashSet<OutPoint>,
-	) -> Self {
+	/// Sweep step 2: makes every candidate LDK lists with a txid and with inputs of this node a
+	/// round on record, and adds to a round on record the candidate's inputs it lacks.
+	pub(crate) fn adopt_candidates(mut self, ldk: &LdkView) -> Self {
 		for channel in &ldk.channels {
 			let Some(funding) = channel.funding else { continue };
 			for candidate in &channel.candidates {
 				let Some(txid) = candidate.txid else { continue };
-				if self.owners.iter().any(|owner| owner.is_round(&txid)) {
+				if candidate.inputs.is_empty() {
 					continue;
 				}
-				let inputs: Vec<OutPoint> = candidate
-					.inputs
-					.iter()
-					.filter(|input| wallet_outputs.contains(input))
-					.copied()
-					.collect();
-				if inputs.is_empty() {
-					continue;
+				match self.owners.iter_mut().find(|owner| owner.is_round(&txid)) {
+					Some(Owner::Round { inputs, .. }) => {
+						for input in &candidate.inputs {
+							if !inputs.contains(input) {
+								inputs.push(*input);
+							}
+						}
+					},
+					_ => self.owners.push(Owner::Round {
+						channel_id: channel.channel_id,
+						txid,
+						inputs: candidate.inputs.clone(),
+						prev_funding: funding,
+						promoted: false,
+					}),
 				}
-				self.owners.push(Owner::Round {
-					channel_id: channel.channel_id,
-					txid,
-					inputs,
-					prev_funding: funding,
-					promoted: false,
-				});
 			}
 		}
 		self
@@ -393,12 +425,58 @@ impl InputOwners {
 	}
 }
 
-/// The result of [`InputOwners::retire`].
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Retired {
-	pub owners: InputOwners,
-	/// Opens retired that no broadcast was attempted for: their transactions must not be sent.
-	pub unbroadcast_opens: Vec<Txid>,
+/// Which retirement rules a transition applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Retirement {
+	/// Every rule: at start and after each persisted sync.
+	All,
+	/// Rule 3's absence check alone: at a channel's close.
+	AbsentOpens,
+	/// None: R, S, O and B.
+	None,
+	/// Rule 2a for the rounds of one channel: on that channel's reconcile triggers.
+	Unwatched(ChannelId),
+}
+
+fn retires(
+	owner: &Owner, scope: &Retirement, ldk: Option<&LdkView>, chain: &impl ChainDepth,
+) -> bool {
+	match (scope, ldk, owner) {
+		(Retirement::None, ..) | (_, _, Owner::Reservation { .. }) => false,
+		(Retirement::All, None, _) => spent_for_good(owner, chain),
+		(Retirement::All, Some(ldk), Owner::Round { .. }) => {
+			spent_for_good(owner, chain) || round_cannot_confirm(owner, ldk, chain)
+		},
+		(Retirement::All, Some(ldk), Owner::Open { broadcast_attempted: false, .. }) => {
+			open_absent(owner, ldk) || spent_for_good(owner, chain)
+		},
+		(Retirement::All, Some(ldk), Owner::Open { txid, user_channel_id, .. }) => {
+			spent_for_good(owner, chain)
+				|| ldk
+					.channels
+					.iter()
+					.find(|channel| channel.user_channel_id == *user_channel_id)
+					.is_some_and(|channel| funding_moved_deep(channel, txid))
+		},
+		(Retirement::AbsentOpens, Some(ldk), Owner::Open { broadcast_attempted: false, .. }) => {
+			open_absent(owner, ldk)
+		},
+		(Retirement::Unwatched(channel_id), Some(ldk), Owner::Round { channel_id: of, .. }) => {
+			of == channel_id
+				&& ldk
+					.channels
+					.iter()
+					.find(|channel| channel.channel_id == *of)
+					.is_some_and(|channel| round_unwatched(owner, channel, ldk))
+		},
+		(Retirement::AbsentOpens | Retirement::Unwatched(_), ..) => false,
+	}
+}
+
+/// Rule 3's absence check: LDK lists no channel with the open's `user_channel_id`.
+fn open_absent(open: &Owner, ldk: &LdkView) -> bool {
+	matches!(open, Owner::Open { user_channel_id, .. }
+		if !ldk.channels.iter().any(|channel| channel.user_channel_id == *user_channel_id))
 }
 
 /// Rule 1: the owner's own transaction is deep, or a transaction spending one of its inputs is.
@@ -411,6 +489,19 @@ fn spent_for_good(owner: &Owner, chain: &impl ChainDepth) -> bool {
 		|| owner.inputs().iter().any(|input| chain.spent_deep(input))
 }
 
+/// Rule 2a for a round of the listed `channel`.
+fn round_unwatched(round: &Owner, channel: &LdkChannel, ldk: &LdkView) -> bool {
+	let Owner::Round { channel_id, txid, prev_funding, promoted, .. } = round else {
+		return false;
+	};
+	// At 9eddac4ff LDK sends our `tx_signatures` once the monitor watches the round (channel.rs
+	// 9041), and only a promotion or a matured close unwatches it (channelmonitor.rs 4285, 6148).
+	channel.funding == Some(*prev_funding)
+		&& !*promoted
+		&& !channel.tracked_rounds.contains(txid)
+		&& ldk.monitors.get(channel_id).is_some_and(|monitor| !monitor.watched.contains(txid))
+}
+
 /// Rule 2 for a round: what LDK and the channel's monitor say about it.
 fn round_cannot_confirm(round: &Owner, ldk: &LdkView, chain: &impl ChainDepth) -> bool {
 	let Owner::Round { channel_id, txid, prev_funding, promoted, .. } = round else {
@@ -420,14 +511,7 @@ fn round_cannot_confirm(round: &Owner, ldk: &LdkView, chain: &impl ChainDepth) -
 		Some(channel) => {
 			let Some(funding) = channel.funding else { return false };
 			if funding == *prev_funding {
-				// 2a: LDK holds our `tx_signatures` until the monitor has the round, and only a
-				// promotion or a matured close takes it off the monitor.
-				!*promoted
-					&& !channel.tracked_rounds.contains(txid)
-					&& ldk
-						.monitors
-						.get(channel_id)
-						.is_some_and(|monitor| !monitor.watched.contains(txid))
+				round_unwatched(round, channel, ldk)
 			} else if funding.txid == *txid {
 				false
 			} else {
@@ -525,7 +609,6 @@ pub(crate) struct SweepInput<'a> {
 	/// `None` when the record could not be read.
 	pub owners: Option<InputOwners>,
 	pub locked: HashSet<OutPoint>,
-	pub wallet_outputs: HashSet<OutPoint>,
 	pub ldk: &'a LdkView,
 	/// The recorded inputs of outbound channels' fundings, or `None` to keep every unowned lock.
 	pub outbound_funding_inputs: Option<HashSet<OutPoint>>,
@@ -538,22 +621,21 @@ pub(crate) struct SweepPlan {
 	pub owners: Option<InputOwners>,
 	pub lock: Vec<OutPoint>,
 	pub unlock: Vec<OutPoint>,
-	pub unbroadcast_opens: Vec<Txid>,
 }
 
-/// The start sweep, steps 1 to 5.
+/// The start sweep's steps 2 to 5.
 pub(crate) fn plan_sweep(input: SweepInput<'_>, chain: &impl ChainDepth) -> SweepPlan {
 	let Some(owners) = input.owners else {
 		return SweepPlan::default();
 	};
-	let Retired { owners, unbroadcast_opens } = owners
-		.reconcile_all(input.ldk)
-		.adopt_candidates(input.ldk, &input.wallet_outputs)
-		.retire(input.ldk, chain);
+	let owners = owners.reconcile_all(input.ldk).adopt_candidates(input.ldk).retire(
+		&Retirement::All,
+		Some(input.ldk),
+		chain,
+	);
 	let owned = owners.owned();
 	let mut lock: Vec<OutPoint> = owned.difference(&input.locked).copied().collect();
 	lock.sort();
-	// A candidate with a txid is a round on record by now, which the rules above decide.
 	let listed = input.ldk.unnegotiated_candidate_inputs();
 	let mut unlock: Vec<OutPoint> = match &input.outbound_funding_inputs {
 		None => Vec::new(),
@@ -569,7 +651,7 @@ pub(crate) fn plan_sweep(input: SweepInput<'_>, chain: &impl ChainDepth) -> Swee
 			.collect(),
 	};
 	unlock.sort();
-	SweepPlan { owners: Some(owners), lock, unlock, unbroadcast_opens }
+	SweepPlan { owners: Some(owners), lock, unlock }
 }
 
 /// Reads LDK's view of the node's channels for the wallet.
@@ -634,27 +716,42 @@ impl FundingView for NodeFundingView {
 				.collect(),
 			})
 			.collect();
-		// The monitor's guard is not `Send`, so everything is copied out before it drops.
 		let monitors = chain_monitor
 			.list_monitors()
 			.into_iter()
 			.filter_map(|channel_id| {
 				let monitor = chain_monitor.get_monitor(channel_id).ok()?;
-				Some((
-					channel_id,
-					LdkMonitor {
-						funding: monitor.get_funding_txo().into_bitcoin_outpoint(),
-						watched: monitor
-							.get_outputs_to_watch()
-							.into_iter()
-							.map(|(txid, _)| txid)
-							.collect(),
-					},
-				))
+				Some((channel_id, sample_monitor(&*monitor)?))
 			})
 			.collect();
 		Some(LdkView { channels, monitors })
 	}
+}
+
+/// What [`sample_monitor`] reads from a channel monitor.
+pub(crate) trait MonitorReads {
+	fn funding(&self) -> OutPoint;
+	fn watched(&self) -> HashSet<Txid>;
+}
+
+impl MonitorReads
+	for lightning::chain::channelmonitor::ChannelMonitor<lightning::sign::InMemorySigner>
+{
+	fn funding(&self) -> OutPoint {
+		self.get_funding_txo().into_bitcoin_outpoint()
+	}
+
+	fn watched(&self) -> HashSet<Txid> {
+		self.get_outputs_to_watch().into_iter().map(|(txid, _)| txid).collect()
+	}
+}
+
+/// The monitor's funding and watched outputs as one state, or `None` if its funding moved between
+/// the reads, as the two take the monitor's lock separately.
+pub(crate) fn sample_monitor(monitor: &impl MonitorReads) -> Option<LdkMonitor> {
+	let funding = monitor.funding();
+	let watched = monitor.watched();
+	(monitor.funding() == funding).then_some(LdkMonitor { funding, watched })
 }
 
 /// The durable copy of [`InputOwners`], one key rewritten whole on every change.
@@ -770,6 +867,10 @@ mod tests {
 		InputOwners::default().sign(signed(channel, round, inputs, prev_funding)).unwrap()
 	}
 
+	fn all(owners: &InputOwners, ldk: &LdkView, chain: &Chain) -> InputOwners {
+		owners.clone().retire(&Retirement::All, Some(ldk), chain)
+	}
+
 	#[test]
 	fn the_record_round_trips_and_an_unknown_owner_fails_the_read() {
 		let owners = InputOwners::default()
@@ -782,12 +883,23 @@ mod tests {
 		let bytes = owners.encode();
 		assert_eq!(InputOwners::read(&mut &bytes[..]).unwrap(), owners);
 
-		let reservation = InputOwners::default().reserve(chan(1), &[op(1)]);
-		let mut unknown = reservation.encode();
+		// At 9eddac4ff an upgradable reader skips an unknown odd variant (ser_macros.rs 1477), and
+		// a skipped owner's coins would look unowned.
+		for tag in [251, 252] {
+			assert_eq!(
+				InputOwners::read(&mut &with_owner_tag(tag)[..]),
+				Err(lightning::ln::msgs::DecodeError::UnknownRequiredFeature)
+			);
+		}
+	}
+
+	/// A record holding one reservation whose variant tag is `tag`.
+	pub(crate) fn with_owner_tag(tag: u8) -> Vec<u8> {
+		let mut bytes = InputOwners::default().reserve(chan(1), &[op(1)]).encode();
 		let variant = Owner::Reservation { channel_id: chan(1), inputs: vec![op(1)] }.encode();
-		let at = unknown.windows(variant.len()).position(|window| window == variant).unwrap();
-		unknown[at] = 252;
-		assert!(InputOwners::read(&mut &unknown[..]).is_err());
+		let at = bytes.windows(variant.len()).position(|window| window == variant).unwrap();
+		bytes[at] = tag;
+		bytes
 	}
 
 	#[test]
@@ -821,7 +933,6 @@ mod tests {
 				},
 			]
 		);
-		// A bump of the same channel may spend the round's coin; another channel may not.
 		let bumped = owners.clone().sign(signed(1, 11, &[op(1), op(2)], op(9))).unwrap();
 		assert_eq!(bumped.round_txids(chan(1)), [txid(10), txid(11)].into());
 		assert_eq!(
@@ -836,12 +947,30 @@ mod tests {
 	}
 
 	#[test]
-	fn a_replayed_signing_leaves_the_round_as_recorded() {
+	fn a_replayed_signing_rechecks_every_input_and_fills_the_round() {
 		let owners = round_of(1, 10, &[op(1)], op(9)).promote(chan(1), txid(10));
-		assert_eq!(owners.clone().sign(signed(1, 10, &[op(1), op(2)], op(9))), Ok(owners));
+		let filled = owners.clone().sign(signed(1, 10, &[op(1), op(2)], op(9))).unwrap();
+		assert_eq!(
+			filled.owners(),
+			&[Owner::Round {
+				channel_id: chan(1),
+				txid: txid(10),
+				inputs: vec![op(1), op(2)],
+				prev_funding: op(9),
+				promoted: true
+			}]
+		);
+		assert_eq!(
+			owners.clone().sign(signed(1, 10, &[op(1)], op(8))),
+			Err(SignRefusal::RecordedOtherwise { txid: txid(10) })
+		);
+		let reopened = owners.open(5, txid(30), vec![op(2)]);
+		assert_eq!(
+			reopened.sign(signed(1, 10, &[op(1), op(2)], op(9))),
+			Err(SignRefusal::OwnedElsewhere { outpoint: op(2) })
+		);
 	}
 
-	/// Codex B1: a failed bump's discard reconciles the bump's reservation; the round keeps X.
 	#[test]
 	fn a_discard_never_takes_a_signed_rounds_coin() {
 		let owners = round_of(1, 10, &[op(1)], op(9)).reserve(chan(1), &[op(1), op(2)]);
@@ -862,84 +991,77 @@ mod tests {
 			vec![(chan(1), op(9), vec![txid(10), txid(11)])],
 		);
 		let chain = Chain { spent: [op(1)].into(), ..Default::default() };
-		let retired = owners.retire(&ldk, &chain);
-		assert_eq!(retired.owners.owned(), [op(2), op(3)].into());
-		assert!(retired.unbroadcast_opens.is_empty());
+		assert_eq!(all(&owners, &ldk, &chain).owned(), [op(2), op(3)].into());
 	}
 
-	/// Codex B3: an unwatched round on an unmoved channel never had our signatures leave.
 	#[test]
 	fn rule_2a_retires_only_a_round_neither_ldk_nor_the_monitor_tracks() {
 		let owners = round_of(1, 10, &[op(1)], op(9));
 		let unmoved = channel(1, op(9), 6);
 		let chain = Chain::default();
 		let untracked = view(vec![unmoved.clone()], vec![(chan(1), op(9), vec![])]);
-		assert!(owners.clone().retire(&untracked, &chain).owners.is_empty());
+		assert!(all(&owners, &untracked, &chain).is_empty());
 
 		let tracked = view(
 			vec![LdkChannel { tracked_rounds: [txid(9), txid(10)].into(), ..unmoved.clone() }],
 			vec![(chan(1), op(9), vec![])],
 		);
-		assert_eq!(owners.clone().retire(&tracked, &chain).owners, owners);
+		assert_eq!(all(&owners, &tracked, &chain), owners);
 		let watched = view(vec![unmoved.clone()], vec![(chan(1), op(9), vec![txid(10)])]);
-		assert_eq!(owners.clone().retire(&watched, &chain).owners, owners);
+		assert_eq!(all(&owners, &watched, &chain), owners);
 		let no_monitor = view(vec![unmoved.clone()], vec![]);
-		assert_eq!(owners.clone().retire(&no_monitor, &chain).owners, owners);
+		assert_eq!(all(&owners, &no_monitor, &chain), owners);
 		let promoted = owners.promote(chan(1), txid(10));
-		assert_eq!(promoted.clone().retire(&untracked, &chain).owners, promoted);
+		assert_eq!(all(&promoted, &untracked, &chain), promoted);
 	}
 
-	/// Codex fix3 H1: the round LDK made the funding keeps its coin though the wallet never saw it.
+	/// The round LDK made the funding keeps its coin though the wallet never saw it.
 	#[test]
 	fn rule_2b_keeps_the_round_that_is_the_funding() {
 		let owners = round_of(1, 10, &[op(1)], op(9)).promote(chan(1), txid(10));
 		let ldk = view(vec![channel(1, OutPoint::new(txid(10), 0), 1)], vec![]);
-		assert_eq!(owners.clone().retire(&ldk, &Chain::default()).owners, owners);
+		assert_eq!(all(&owners, &ldk, &Chain::default()), owners);
 	}
 
-	/// Codex S4: a sibling revived by a one-block reorg keeps its coin until the winner is deep.
+	/// A sibling revived by a one-block reorg keeps its coin until the winner is deep.
 	#[test]
 	fn rule_2c_retires_a_sibling_once_the_funding_is_deep_and_leaves_a_promoted_round_to_rule_1() {
 		let loser = round_of(1, 10, &[op(1)], op(9));
 		let shallow = view(vec![channel(1, OutPoint::new(txid(11), 0), 5)], vec![]);
-		assert_eq!(loser.clone().retire(&shallow, &Chain::default()).owners, loser);
+		assert_eq!(all(&loser, &shallow, &Chain::default()), loser);
 		let deep = view(vec![channel(1, OutPoint::new(txid(11), 0), 6)], vec![]);
-		assert!(loser.clone().retire(&deep, &Chain::default()).owners.is_empty());
+		assert!(all(&loser, &deep, &Chain::default()).is_empty());
 
 		let ancestor = loser.promote(chan(1), txid(10));
-		assert_eq!(ancestor.clone().retire(&deep, &Chain::default()).owners, ancestor);
+		assert_eq!(all(&ancestor, &deep, &Chain::default()), ancestor);
 		let seen = Chain { deep: [txid(10)].into(), ..Default::default() };
-		assert!(ancestor.retire(&deep, &seen).owners.is_empty());
+		assert!(all(&ancestor, &deep, &seen).is_empty());
 	}
 
-	/// Fable B2: once the channel is gone, the monitor's own funding decides, not a close event.
+	/// Once the channel is gone, the monitor's own funding decides, not a close event.
 	#[test]
 	fn rule_2d_reads_the_monitors_funding() {
 		let loser = round_of(1, 10, &[op(1)], op(9));
 		let winner = OutPoint::new(txid(11), 0);
 		let none = Chain::default();
-		// The winner locked at depth 1, a reorg undid it and LDK force-closed: M is the winner.
 		let closed_on_winner = view(vec![], vec![(chan(1), winner, vec![txid(11)])]);
-		assert_eq!(loser.clone().retire(&closed_on_winner, &none).owners, loser);
+		assert_eq!(all(&loser, &closed_on_winner, &none), loser);
 		let winner_deep = Chain { deep: [txid(11)].into(), ..Default::default() };
-		assert!(loser.clone().retire(&closed_on_winner, &winner_deep).owners.is_empty());
+		assert!(all(&loser, &closed_on_winner, &winner_deep).is_empty());
 
-		// M is the round's own funding: rule 1 only.
 		let promoted = round_of(1, 11, &[op(2)], op(9)).promote(chan(1), txid(11));
-		assert_eq!(promoted.clone().retire(&closed_on_winner, &none).owners, promoted);
-		assert!(promoted.retire(&closed_on_winner, &winner_deep).owners.is_empty());
+		assert_eq!(all(&promoted, &closed_on_winner, &none), promoted);
+		assert!(all(&promoted, &closed_on_winner, &winner_deep).is_empty());
 
-		// M is the funding the round spends: kept while watched, retired once not.
 		let watched = view(vec![], vec![(chan(1), op(9), vec![txid(10)])]);
-		assert_eq!(loser.clone().retire(&watched, &none).owners, loser);
+		assert_eq!(all(&loser, &watched, &none), loser);
 		let unwatched = view(vec![], vec![(chan(1), op(9), vec![])]);
-		assert!(loser.clone().retire(&unwatched, &none).owners.is_empty());
+		assert!(all(&loser, &unwatched, &none).is_empty());
 
-		// A missing monitor keeps the round.
-		assert_eq!(loser.clone().retire(&LdkView::default(), &winner_deep).owners, loser);
+		assert_eq!(all(&loser, &LdkView::default(), &winner_deep), loser);
 	}
 
-	/// Fable B1 and PM ruling 1: an open that never left the node retires with its channel.
+	/// An open that never left the node retires with its channel.
 	#[test]
 	fn rule_3_retires_an_unbroadcast_open_whose_channel_is_gone() {
 		let owners = InputOwners::default().open(7, txid(30), vec![op(3)]);
@@ -947,28 +1069,105 @@ mod tests {
 			vec![LdkChannel { user_channel_id: 7, funding: None, ..channel(1, op(9), 0) }],
 			vec![],
 		);
-		assert_eq!(owners.clone().retire(&listed, &Chain::default()).owners, owners);
-		let gone = owners.clone().retire(&LdkView::default(), &Chain::default());
-		assert!(gone.owners.is_empty());
-		assert_eq!(gone.unbroadcast_opens, vec![txid(30)]);
+		assert_eq!(all(&owners, &listed, &Chain::default()), owners);
+		let gone = all(&owners, &LdkView::default(), &Chain::default());
+		assert!(gone.is_empty());
+		assert_eq!(owners.unsent_opens_retired(&gone), vec![txid(30)]);
 
 		let sent = owners.mark_broadcast(&[txid(30)].into());
-		let kept = sent.clone().retire(&LdkView::default(), &Chain::default());
-		assert_eq!(kept.owners, sent);
-		assert!(kept.unbroadcast_opens.is_empty());
+		let kept = all(&sent, &LdkView::default(), &Chain::default());
+		assert_eq!(kept, sent);
 		let confirmed = Chain { deep: [txid(30)].into(), ..Default::default() };
-		assert!(sent.retire(&LdkView::default(), &confirmed).owners.is_empty());
+		let retired = all(&sent, &LdkView::default(), &confirmed);
+		assert!(retired.is_empty());
+		assert!(sent.unsent_opens_retired(&retired).is_empty());
 	}
 
 	#[test]
 	fn a_discard_retires_only_an_open_no_broadcast_was_attempted_for() {
 		let owners = InputOwners::default().open(7, txid(30), vec![op(3)]);
-		let (retired, did) = owners.clone().retire_unbroadcast_open(&txid(30));
-		assert!(did && retired.is_empty());
+		let retired = owners.clone().retire_unbroadcast_open(&txid(30));
+		assert!(retired.is_empty());
+		assert_eq!(owners.unsent_opens_retired(&retired), vec![txid(30)]);
 		let sent = owners.mark_broadcast(&[txid(30)].into());
-		let (kept, did) = sent.clone().retire_unbroadcast_open(&txid(30));
-		assert!(!did);
-		assert_eq!(kept, sent);
+		assert_eq!(sent.clone().retire_unbroadcast_open(&txid(30)), sent);
+	}
+
+	#[test]
+	fn an_open_retires_an_unsent_open_of_its_channel() {
+		let first = InputOwners::default().open(7, txid(30), vec![op(3)]);
+		let rebuilt = first.clone().open(7, txid(31), vec![op(3), op(4)]);
+		assert_eq!(rebuilt.open_txids(), [txid(31)].into());
+		assert_eq!(rebuilt.owned(), [op(3), op(4)].into());
+		assert_eq!(first.unsent_opens_retired(&rebuilt), vec![txid(30)]);
+		assert_eq!(first.clone().open(7, txid(30), vec![op(3)]), first);
+		let sent = first.mark_broadcast(&[txid(30)].into());
+		assert_eq!(
+			sent.clone().open(7, txid(31), vec![op(4)]).open_txids(),
+			[txid(30), txid(31)].into()
+		);
+		let other = InputOwners::default().open(8, txid(32), vec![op(5)]);
+		assert_eq!(other.open(7, txid(31), vec![op(4)]).open_txids(), [txid(31), txid(32)].into());
+	}
+
+	#[test]
+	fn each_retirement_scope_applies_only_its_rules() {
+		let reserved = InputOwners::default().reserve(chan(3), &[op(5)]);
+		let rounds = round_of(1, 10, &[op(1)], op(9))
+			.sign(signed(2, 20, &[op(2)], op(8)))
+			.unwrap()
+			.open(7, txid(30), vec![op(3)]);
+		let owners = InputOwners { owners: [reserved.owners(), rounds.owners()].concat() };
+		let ldk = view(
+			vec![channel(1, op(9), 6), channel(2, op(8), 6)],
+			vec![(chan(1), op(9), vec![]), (chan(2), op(8), vec![])],
+		);
+		let chain = Chain {
+			deep: [txid(10), txid(20), txid(30)].into(),
+			spent: [op(1), op(2), op(3), op(5)].into(),
+		};
+		assert_eq!(owners.clone().retire(&Retirement::None, Some(&ldk), &chain), owners);
+		let unwatched = owners.clone().retire(&Retirement::Unwatched(chan(1)), Some(&ldk), &chain);
+		assert_eq!(unwatched.round_txids(chan(1)), HashSet::new());
+		assert_eq!(unwatched.owned(), [op(2), op(3), op(5)].into());
+		let absent = owners.clone().retire(&Retirement::AbsentOpens, Some(&ldk), &chain);
+		assert_eq!(absent.owned(), [op(1), op(2), op(5)].into());
+		assert_eq!(owners.clone().retire(&Retirement::All, None, &chain), reserved);
+		assert_eq!(owners.clone().retire(&Retirement::Unwatched(chan(1)), None, &chain), owners);
+		assert_eq!(owners.retire(&Retirement::All, Some(&ldk), &chain), reserved);
+	}
+
+	struct TornMonitor {
+		fundings: std::cell::RefCell<Vec<OutPoint>>,
+		watched: HashSet<Txid>,
+	}
+
+	impl MonitorReads for TornMonitor {
+		fn funding(&self) -> OutPoint {
+			let mut fundings = self.fundings.borrow_mut();
+			if fundings.len() > 1 {
+				fundings.remove(0)
+			} else {
+				fundings[0]
+			}
+		}
+		fn watched(&self) -> HashSet<Txid> {
+			self.watched.clone()
+		}
+	}
+
+	/// A promotion between the reads would pair the old funding with the watch set it left, which
+	/// no longer lists the losing round.
+	#[test]
+	fn a_monitor_sample_whose_funding_moved_is_missing_evidence() {
+		let watched: HashSet<Txid> = [txid(11)].into();
+		let torn = TornMonitor {
+			fundings: vec![op(9), OutPoint::new(txid(11), 0)].into(),
+			watched: watched.clone(),
+		};
+		assert_eq!(sample_monitor(&torn), None);
+		let still = TornMonitor { fundings: vec![op(9)].into(), watched: watched.clone() };
+		assert_eq!(sample_monitor(&still), Some(LdkMonitor { funding: op(9), watched }));
 	}
 
 	#[test]
@@ -982,8 +1181,8 @@ mod tests {
 				vec![],
 			)
 		};
-		assert_eq!(sent.clone().retire(&spliced(5), &Chain::default()).owners, sent);
-		assert!(sent.retire(&spliced(6), &Chain::default()).owners.is_empty());
+		assert_eq!(all(&sent, &spliced(5), &Chain::default()), sent);
+		assert!(all(&sent, &spliced(6), &Chain::default()).is_empty());
 	}
 
 	fn sweep_input<'a>(
@@ -993,13 +1192,12 @@ mod tests {
 		SweepInput {
 			owners,
 			locked: locked.iter().copied().collect(),
-			wallet_outputs: (1..=20).map(op).collect(),
 			ldk,
 			outbound_funding_inputs: outbound.map(|inputs| inputs.iter().copied().collect()),
 		}
 	}
 
-	/// Codex B4 and r3 S1: neither zero locks nor zero owners skips the sweep.
+	/// Neither zero locks nor zero owners skips the sweep.
 	#[test]
 	fn the_sweep_never_skips() {
 		let ldk = LdkView::default();
@@ -1016,7 +1214,6 @@ mod tests {
 			&Chain::default(),
 		);
 		assert_eq!(plan.lock, vec![op(1)]);
-		// Zero locks with owners left still re-locks the owners' coins.
 		let owners = InputOwners::default()
 			.open(7, txid(30), vec![op(3)])
 			.mark_broadcast(&[txid(30)].into());
@@ -1026,7 +1223,7 @@ mod tests {
 		assert_eq!(plan.lock, vec![op(3)]);
 	}
 
-	/// H2 and r3 S4: an unreadable record keeps every lock and writes nothing.
+	/// An unreadable record keeps every lock and writes nothing.
 	#[test]
 	fn an_unreadable_record_keeps_every_lock() {
 		let ldk = LdkView::default();
@@ -1053,12 +1250,13 @@ mod tests {
 		assert!(keep_all.unlock.is_empty());
 	}
 
-	/// Fable S1 and r3 S1: every candidate with a txid becomes a round, so rule 1 can retire it and
-	/// a promotion cannot reconcile it away.
+	/// Every candidate with a txid becomes a round with all its inputs, whatever the wallet's
+	/// current view of their parents, so rule 1 can retire it and a promotion cannot reconcile it
+	/// away.
 	#[test]
 	fn the_sweep_adopts_every_candidate_with_a_txid_as_a_round() {
 		let mut listed = channel(1, op(9), 6);
-		listed.tracked_rounds = [txid(9), txid(10), txid(11)].into();
+		listed.tracked_rounds = [txid(9), txid(10), txid(11), txid(12)].into();
 		listed.candidates = vec![
 			LdkCandidate { txid: Some(txid(10)), inputs: vec![op(1), op(2)] },
 			LdkCandidate { txid: Some(txid(11)), inputs: vec![op(5)] },
@@ -1071,17 +1269,21 @@ mod tests {
 			&Chain::default(),
 		);
 		let owners = plan.owners.unwrap();
-		assert_eq!(owners.round_txids(chan(1)), [txid(10), txid(11)].into());
-		assert_eq!(plan.lock, vec![op(1), op(2), op(5)]);
+		assert_eq!(owners.round_txids(chan(1)), [txid(10), txid(11), txid(12)].into());
+		assert_eq!(plan.lock, vec![op(1), op(2), op(5), op(99)]);
 		assert!(plan.unlock.is_empty());
 
-		// A deep foreign spend retires the adopted round again, so the reload frees Y.
+		let partial = round_of(1, 10, &[op(1)], op(9));
+		let plan =
+			plan_sweep(sweep_input(Some(partial), &[op(1)], &ldk, Some(&[])), &Chain::default());
+		assert!(plan.lock.contains(&op(2)));
+
 		let chain = Chain { spent: [op(1)].into(), ..Default::default() };
 		let plan = plan_sweep(
 			sweep_input(Some(InputOwners::default()), &[op(1), op(2)], &ldk, Some(&[])),
 			&chain,
 		);
-		assert_eq!(plan.owners.unwrap().round_txids(chan(1)), [txid(11)].into());
+		assert_eq!(plan.owners.unwrap().round_txids(chan(1)), [txid(11), txid(12)].into());
 		assert_eq!(plan.unlock, vec![op(1), op(2)]);
 	}
 
@@ -1089,10 +1291,12 @@ mod tests {
 	fn the_sweep_retires_an_unbroadcast_open_lost_with_its_channel() {
 		let owners = InputOwners::default().open(7, txid(30), vec![op(3)]);
 		let ldk = LdkView::default();
-		let plan =
-			plan_sweep(sweep_input(Some(owners), &[op(3)], &ldk, Some(&[])), &Chain::default());
+		let plan = plan_sweep(
+			sweep_input(Some(owners.clone()), &[op(3)], &ldk, Some(&[])),
+			&Chain::default(),
+		);
 		assert_eq!(plan.owners, Some(InputOwners::default()));
 		assert_eq!(plan.unlock, vec![op(3)]);
-		assert_eq!(plan.unbroadcast_opens, vec![txid(30)]);
+		assert_eq!(owners.unsent_opens_retired(&InputOwners::default()), vec![txid(30)]);
 	}
 }

@@ -20,10 +20,12 @@ use lightning::chain::channelmonitor::ANTI_REORG_DELAY;
 use lightning::ln::types::ChannelId;
 
 use super::input_owners::{
-	plan_sweep, ChainDepth, FundingView, InputOwners, InputOwnersStore, LdkView, Retired,
+	plan_sweep, ChainDepth, FundingView, InputOwners, InputOwnersStore, LdkView, Retirement,
 	SignRefusal, SignedRound, SweepInput,
 };
+use super::persist::KVStoreWalletPersister;
 use super::Wallet;
+use crate::fail_stop::{FailStopCell, FailStopOperation, FailStopRecord};
 use crate::logger::{log_error, log_info, LdkLogger};
 use crate::tx_broadcaster::BroadcastPackage;
 use crate::Error;
@@ -33,11 +35,19 @@ use crate::Error;
 pub(crate) const HELD_BROADCAST_RETRY: Duration = Duration::from_secs(10);
 
 /// The owners as the wallet holds them in memory.
-pub(crate) enum OwnersCopy {
+enum OwnersCopy {
 	Readable(InputOwners),
 	/// The record could not be read at start: every owner write fails and nothing is unlocked,
 	/// until a later start reads it.
 	Unreadable,
+}
+
+/// What the wallet holds in memory of [`input_owners`](super::input_owners).
+struct OwnersMemory {
+	copy: OwnersCopy,
+	/// Opens retired without a broadcast attempt, whose transactions must not be sent. It changes
+	/// only together with `copy`, so the broadcast loop never finds an open in neither.
+	unsent: HashSet<Txid>,
 }
 
 /// The wallet's state for [`input_owners`](super::input_owners).
@@ -45,27 +55,28 @@ pub(crate) struct OwnersState {
 	/// Serializes every owner write and lock change from a coin's selection to its handoff.
 	transitions: tokio::sync::Mutex<()>,
 	/// Taken after the wallet's own lock, and never held across an await.
-	copy: Mutex<OwnersCopy>,
-	/// Opens retired without a broadcast attempt, whose transactions must not be sent.
-	unbroadcast: Mutex<HashSet<Txid>>,
+	memory: Mutex<OwnersMemory>,
 	store: InputOwnersStore,
 	view: OnceLock<Arc<dyn FundingView>>,
 	retire_wake: tokio::sync::Notify,
+	fail_stop: Arc<FailStopCell>,
 }
 
 impl OwnersState {
-	pub(crate) fn new(store: InputOwnersStore, read: Result<InputOwners, ()>) -> Self {
+	pub(crate) fn new(
+		store: InputOwnersStore, read: Result<InputOwners, ()>, fail_stop: Arc<FailStopCell>,
+	) -> Self {
 		let copy = match read {
 			Ok(owners) => OwnersCopy::Readable(owners),
 			Err(()) => OwnersCopy::Unreadable,
 		};
 		Self {
 			transitions: tokio::sync::Mutex::new(()),
-			copy: Mutex::new(copy),
-			unbroadcast: Mutex::new(HashSet::new()),
+			memory: Mutex::new(OwnersMemory { copy, unsent: HashSet::new() }),
 			store,
 			view: OnceLock::new(),
 			retire_wake: tokio::sync::Notify::new(),
+			fail_stop,
 		}
 	}
 }
@@ -73,12 +84,61 @@ impl OwnersState {
 /// Proof that the caller holds the transitions mutex.
 pub(crate) struct OwnersGuard<'a>(#[allow(dead_code)] tokio::sync::MutexGuard<'a, ()>);
 
+/// The transitions mutex held from a coin selection on, with the outputs locked when it began.
+pub(crate) struct SelectionGuard<'a> {
+	owners: OwnersGuard<'a>,
+	locked_before: HashSet<OutPoint>,
+}
+
+impl<'a> SelectionGuard<'a> {
+	pub(crate) fn owners(&self) -> &OwnersGuard<'a> {
+		&self.owners
+	}
+}
+
+/// Why an owner transition did not complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnerError {
+	/// A write's outcome is unknown and the node is stopping: nothing more may move.
+	FailStopped,
+	/// The owners could not be read at start, so nothing was written.
+	Unreadable,
+	/// The owners and locks are settled, but the write that frees the addresses of a released
+	/// transaction's outputs failed.
+	WalletWrite,
+}
+
+impl From<OwnerError> for Error {
+	fn from(e: OwnerError) -> Self {
+		match e {
+			OwnerError::FailStopped => Error::FailStopped,
+			OwnerError::Unreadable | OwnerError::WalletWrite => Error::PersistenceFailed,
+		}
+	}
+}
+
+impl std::fmt::Display for OwnerError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			OwnerError::FailStopped => {
+				f.write_str("a write's outcome is unknown and the node is stopping")
+			},
+			OwnerError::Unreadable => f.write_str("the wallet's input owners could not be read"),
+			OwnerError::WalletWrite => {
+				f.write_str("the wallet's address marks could not be written")
+			},
+		}
+	}
+}
+
 /// Why a signing round may not proceed.
 #[derive(Debug)]
 pub(crate) enum SignedRoundError {
+	/// A write's outcome is unknown and the node is stopping: nothing may be handed to LDK.
+	FailStopped,
 	Refused(SignRefusal),
-	/// Nothing was written, or the owners were but the locks were not.
-	PersistenceFailed,
+	/// The owners could not be read at start, so the round cannot be recorded.
+	Unreadable,
 }
 
 /// What LDK let go of in a `DiscardFunding` event.
@@ -135,66 +195,112 @@ impl Wallet {
 		OwnersGuard(self.input_owners.transitions.lock().await)
 	}
 
+	fn admit(&self) -> Result<(), OwnerError> {
+		match self.input_owners.fail_stop.is_set() {
+			true => Err(OwnerError::FailStopped),
+			false => Ok(()),
+		}
+	}
+
+	/// Takes the mutex for a coin selection and its handoff, refused once the node fail-stopped.
+	pub(crate) async fn begin_selection(&self) -> Result<SelectionGuard<'_>, OwnerError> {
+		let owners = self.lock_owners().await;
+		self.admit()?;
+		let locked_before = self.inner.lock().expect("lock").list_locked_outpoints().collect();
+		Ok(SelectionGuard { owners, locked_before })
+	}
+
 	fn snapshot(&self) -> Option<LdkView> {
 		self.input_owners.view.get().and_then(|view| view.snapshot())
 	}
 
 	fn owners_copy(&self) -> Option<InputOwners> {
-		match &*self.input_owners.copy.lock().expect("lock") {
+		match &self.input_owners.memory.lock().expect("lock").copy {
 			OwnersCopy::Readable(owners) => Some(owners.clone()),
 			OwnersCopy::Unreadable => None,
 		}
 	}
 
-	/// The outputs some owner lists, or `None` if the record is unreadable.
+	/// The outputs some owner lists, or `None` if the record is unreadable or the node
+	/// fail-stopped, when the copy may differ from the store.
 	pub(super) fn owned_outpoints(&self) -> Option<HashSet<OutPoint>> {
+		if self.input_owners.fail_stop.is_set() {
+			return None;
+		}
 		self.owners_copy().map(|owners| owners.owned())
 	}
 
-	/// Writes `owners` and then updates the in-memory copy, before any lock moves.
-	async fn write_owners(&self, owners: &InputOwners, unbroadcast: &[Txid]) -> Result<(), Error> {
-		self.input_owners.store.write(owners).await.map_err(|e| {
+	/// Writes `after` and then, in one step, makes it the in-memory copy and updates the opens not
+	/// to send, before any lock moves.
+	async fn write_owners(
+		&self, before: &InputOwners, after: &InputOwners,
+	) -> Result<(), OwnerError> {
+		let armed = self
+			.input_owners
+			.fail_stop
+			.arm_on(FailStopOperation::InputOwnersWrite, FailStopRecord::InputOwners);
+		armed.observe(self.input_owners.store.write(after).await).map_err(|e| {
 			log_error!(self.logger, "Failed to write the wallet's input owners: {}", e);
-			Error::PersistenceFailed
+			OwnerError::FailStopped
 		})?;
-		*self.input_owners.copy.lock().expect("lock") = OwnersCopy::Readable(owners.clone());
-		self.input_owners.unbroadcast.lock().expect("lock").extend(unbroadcast.iter().copied());
+		let mut memory = self.input_owners.memory.lock().expect("lock");
+		memory.unsent.extend(before.unsent_opens_retired(after));
+		for txid in after.open_txids() {
+			memory.unsent.remove(&txid);
+		}
+		memory.copy = OwnersCopy::Readable(after.clone());
 		Ok(())
 	}
 
-	/// Applies `change` to the owners, retires what the evidence allows, writes the result, and
-	/// then locks every owned output and unlocks every output the change left without an owner,
-	/// along with those of `extra_unlock` no owner lists. `view` is LDK's, read inside the mutex.
+	/// Persists what `persister` holds pending, stopping the node if the write fails or is
+	/// abandoned.
+	async fn persist_guarded(
+		&self, persister: &mut KVStoreWalletPersister, operation: FailStopOperation,
+	) -> Result<(), OwnerError> {
+		let armed = self.input_owners.fail_stop.arm_on(operation, FailStopRecord::Wallet);
+		let persisted = persister.persist_staged().await.map_err(lightning::io::Error::from);
+		armed.observe(persisted).map_err(|e| {
+			log_error!(self.logger, "Failed to persist wallet: {}", e);
+			OwnerError::FailStopped
+		})
+	}
+
+	/// Applies `change`, retires what `scope` allows and writes the owners, then locks what they
+	/// list and unlocks what lost its owner and what of `extra_unlock` no owner lists.
 	async fn settle_with(
-		&self, _guard: &OwnersGuard<'_>, view: Option<LdkView>,
+		&self, _guard: &OwnersGuard<'_>, view: Option<LdkView>, scope: Retirement,
 		change: impl FnOnce(InputOwners, Option<&LdkView>) -> InputOwners,
 		extra_unlock: Vec<OutPoint>,
-	) -> Result<(), Error> {
+	) -> Result<(), OwnerError> {
+		self.admit()?;
 		let before = self.owners_copy().ok_or_else(|| {
 			log_error!(
 				self.logger,
 				"Not changing the wallet's input owners: they could not be read"
 			);
-			Error::PersistenceFailed
+			OwnerError::Unreadable
 		})?;
-		// Held from the depth read to the lock write, so that the depth read is one a sync has
-		// persisted.
 		let mut locked_persister = self.persister.lock().await;
-		let Retired { owners: after, unbroadcast_opens } = {
+		if scope == Retirement::All {
+			// Depth is read from the live graph: retiring on an unpersisted sync frees a coin a
+			// restart finds unspent.
+			let staged = self.inner.lock().expect("lock").take_staged();
+			if let Some(staged) = staged {
+				locked_persister.stage(staged);
+			}
+			if locked_persister.has_pending() {
+				self.persist_guarded(&mut locked_persister, FailStopOperation::WalletFlush).await?;
+			}
+		}
+		let after = {
 			let locked_wallet = self.inner.lock().expect("lock");
 			let changed = change(before.clone(), view.as_ref());
-			match &view {
-				Some(view) => changed.retire(view, &wallet_chain(&locked_wallet)),
-				None => Retired {
-					owners: changed.retire_spent(&wallet_chain(&locked_wallet)),
-					unbroadcast_opens: Vec::new(),
-				},
-			}
+			changed.retire(&scope, view.as_ref(), &wallet_chain(&locked_wallet))
 		};
 		if after != before {
-			self.write_owners(&after, &unbroadcast_opens).await?;
+			self.write_owners(&before, &after).await?;
 		}
-		let change_set = {
+		{
 			let mut locked_wallet = self.inner.lock().expect("lock");
 			let owned = after.owned();
 			for outpoint in &owned {
@@ -213,85 +319,118 @@ impl Wallet {
 					locked_wallet.unlock_outpoint(outpoint);
 				}
 			}
-			locked_wallet.take_staged().unwrap_or_default()
-		};
-		locked_persister.persist_changeset(change_set).await.map_err(|e| {
-			log_error!(self.logger, "Failed to persist wallet: {}", e);
-			Error::PersistenceFailed
-		})
+			if let Some(staged) = locked_wallet.take_staged() {
+				locked_persister.stage(staged);
+			}
+		}
+		self.persist_guarded(&mut locked_persister, FailStopOperation::OwnedLockWrite).await
 	}
 
 	async fn settle(
-		&self, guard: &OwnersGuard<'_>,
+		&self, guard: &OwnersGuard<'_>, scope: Retirement,
 		change: impl FnOnce(InputOwners, Option<&LdkView>) -> InputOwners,
 		extra_unlock: Vec<OutPoint>,
-	) -> Result<(), Error> {
+	) -> Result<(), OwnerError> {
 		let view = self.snapshot();
-		self.settle_with(guard, view, change, extra_unlock).await
+		self.settle_with(guard, view, scope, change, extra_unlock).await
 	}
 
 	/// R: records `inputs` as reserved for a splice of `channel_id`, before LDK takes them.
 	pub(crate) async fn reserve_inputs(
 		&self, guard: &OwnersGuard<'_>, channel_id: ChannelId, inputs: Vec<OutPoint>,
-	) -> Result<(), Error> {
-		self.settle(guard, |owners, _| owners.reserve(channel_id, &inputs), Vec::new()).await
-	}
-
-	/// Reconcile: drops the reservation inputs of `channel_id` LDK no longer lists, then retires
-	/// what the evidence allows.
-	pub(crate) async fn reconcile_reservation(
-		&self, guard: &OwnersGuard<'_>, channel_id: ChannelId,
-	) -> Result<(), Error> {
+	) -> Result<(), OwnerError> {
+		if inputs.is_empty() {
+			return Ok(());
+		}
 		self.settle(
 			guard,
-			|owners, view| match view {
-				Some(view) => owners.reconcile(channel_id, &view.candidate_inputs(channel_id)),
-				None => owners,
-			},
+			Retirement::None,
+			|owners, _| owners.reserve(channel_id, &inputs),
 			Vec::new(),
 		)
 		.await
 	}
 
+	/// Unlocks the outputs locked since `selection` began that no owner lists, and frees the
+	/// addresses `outputs` pay, for a selection LDK never took. Refused once the node
+	/// fail-stopped, when an owner write may have committed.
+	pub(crate) async fn release_selection(
+		&self, selection: &SelectionGuard<'_>, outputs: Vec<TxOut>,
+	) -> Result<(), OwnerError> {
+		self.admit()?;
+		// Unreadable, no owner was written since the selection began.
+		let owned = self.owned_outpoints().unwrap_or_default();
+		let unlocked: Vec<OutPoint> = {
+			let locked_wallet = self.inner.lock().expect("lock");
+			locked_wallet
+				.list_locked_outpoints()
+				.filter(|outpoint| {
+					!selection.locked_before.contains(outpoint) && !owned.contains(outpoint)
+				})
+				.collect()
+		};
+		self.release_inputs_and_outputs(unlocked, outputs)
+			.await
+			.map_err(|_| OwnerError::WalletWrite)
+	}
+
+	/// Reconcile: drops the reservation inputs of `channel_id` LDK no longer lists, then retires
+	/// the channel's rounds rule 2a allows.
+	pub(crate) async fn reconcile_reservation(
+		&self, guard: &OwnersGuard<'_>, channel_id: ChannelId,
+	) -> Result<(), OwnerError> {
+		self.reconcile_with_extra(guard, channel_id, |owners| owners, Vec::new()).await
+	}
+
 	/// Reconciles `channel_id` for an event that names no inputs of its own.
-	pub(crate) async fn reconcile_owners(&self, channel_id: ChannelId) -> Result<(), Error> {
+	pub(crate) async fn reconcile_owners(&self, channel_id: ChannelId) -> Result<(), OwnerError> {
 		let guard = self.lock_owners().await;
 		self.reconcile_reservation(&guard, channel_id).await
 	}
 
-	/// P: records that LDK made the round `txid` the funding of `channel_id`, and reconciles.
-	pub(crate) async fn promote_round(
-		&self, channel_id: ChannelId, txid: Txid,
-	) -> Result<(), Error> {
-		let guard = self.lock_owners().await;
+	async fn reconcile_with_extra(
+		&self, guard: &OwnersGuard<'_>, channel_id: ChannelId,
+		change: impl FnOnce(InputOwners) -> InputOwners, extra_unlock: Vec<OutPoint>,
+	) -> Result<(), OwnerError> {
 		self.settle(
-			&guard,
+			guard,
+			Retirement::Unwatched(channel_id),
 			|owners, view| {
-				let owners = owners.promote(channel_id, txid);
+				let owners = change(owners);
 				match view {
 					Some(view) => owners.reconcile(channel_id, &view.candidate_inputs(channel_id)),
 					None => owners,
 				}
 			},
+			extra_unlock,
+		)
+		.await
+	}
+
+	/// P: records that LDK made the round `txid` the funding of `channel_id`, and reconciles.
+	pub(crate) async fn promote_round(
+		&self, channel_id: ChannelId, txid: Txid,
+	) -> Result<(), OwnerError> {
+		let guard = self.lock_owners().await;
+		self.reconcile_with_extra(
+			&guard,
+			channel_id,
+			|owners| owners.promote(channel_id, txid),
 			Vec::new(),
 		)
 		.await
 	}
 
-	/// Retires what the evidence allows.
-	pub(crate) async fn retire_owners(&self) -> Result<(), Error> {
+	/// Retires what every rule allows.
+	pub(crate) async fn retire_owners(&self) -> Result<(), OwnerError> {
 		let guard = self.lock_owners().await;
-		self.settle(&guard, |owners, _| owners, Vec::new()).await
+		self.settle(&guard, Retirement::All, |owners, _| owners, Vec::new()).await
 	}
 
-	/// Retires what the evidence allows, with `channel_id` closed even if LDK still lists it.
-	pub(crate) async fn retire_owners_at_close(&self, channel_id: ChannelId) -> Result<(), Error> {
+	/// Retires every open no broadcast was attempted for whose channel LDK no longer lists.
+	pub(crate) async fn retire_absent_opens(&self) -> Result<(), OwnerError> {
 		let guard = self.lock_owners().await;
-		let view = self.snapshot().map(|mut view| {
-			view.channels.retain(|channel| channel.channel_id != channel_id);
-			view
-		});
-		self.settle_with(&guard, view, |owners, _| owners, Vec::new()).await
+		self.settle(&guard, Retirement::AbsentOpens, |owners, _| owners, Vec::new()).await
 	}
 
 	/// Wakes [`Self::continuously_retire_owners`] after a sync is persisted.
@@ -315,22 +454,21 @@ impl Wallet {
 		}
 	}
 
-	/// Handles LDK's `DiscardFunding`: a discard is only a trigger and takes no input from an
+	/// Handles LDK's `DiscardFunding`: a discard reconciles the channel and takes no input from an
 	/// owner. An input no owner lists is released as before owners were recorded.
 	pub(crate) async fn discard_funding(
 		&self, channel_id: ChannelId, discarded: DiscardedFunding,
-	) -> Result<(), Error> {
+	) -> Result<(), OwnerError> {
 		let guard = self.lock_owners().await;
 		let owned_before = self.owned_outpoints().ok_or_else(|| {
 			log_error!(self.logger, "Not releasing discarded funding inputs: owners unreadable");
-			Error::PersistenceFailed
+			match self.input_owners.fail_stop.is_set() {
+				true => OwnerError::FailStopped,
+				false => OwnerError::Unreadable,
+			}
 		})?;
-		let (outputs, named) = match discarded {
-			DiscardedFunding::Contribution { inputs, outputs } => {
-				self.reconcile_with_extra(&guard, channel_id, unowned(inputs, &owned_before))
-					.await?;
-				return self.release_inputs_and_outputs(Vec::new(), outputs).await;
-			},
+		let (txid, inputs, outputs) = match discarded {
+			DiscardedFunding::Contribution { inputs, outputs } => (None, inputs, outputs),
 			DiscardedFunding::Open { txid, inputs, outputs } => {
 				let named = match inputs {
 					Some(inputs) => inputs,
@@ -339,53 +477,42 @@ impl Wallet {
 						None => self.locked_funding_inputs(&txid).await,
 					},
 				};
-				(outputs, (txid, named))
+				(Some(txid), named, outputs)
 			},
 		};
-		let (txid, inputs) = named;
-		let mut unbroadcast = false;
-		self.settle(
+		if !inputs.is_empty() || !outputs.is_empty() {
+			log_info!(
+				self.logger,
+				"Reclaiming unused wallet state from channel {} funding",
+				channel_id
+			);
+		}
+		self.reconcile_with_extra(
 			&guard,
-			|owners, _| {
-				let (owners, retired) = owners.retire_unbroadcast_open(&txid);
-				unbroadcast = retired;
-				owners
+			channel_id,
+			|owners| match &txid {
+				Some(txid) => owners.retire_unbroadcast_open(txid),
+				None => owners,
 			},
 			unowned(inputs, &owned_before),
 		)
 		.await?;
-		if unbroadcast {
-			self.input_owners.unbroadcast.lock().expect("lock").insert(txid);
-		}
 		// An open that may have left the node keeps its outputs' addresses as used.
-		let sent = self.owners_copy().is_some_and(|owners| owners.open_inputs(&txid).is_some());
+		let sent = txid.is_some_and(|txid| {
+			self.owners_copy().is_some_and(|owners| owners.open_inputs(&txid).is_some())
+		});
 		if sent {
 			return Ok(());
 		}
-		self.release_inputs_and_outputs(Vec::new(), outputs).await
+		self.release_inputs_and_outputs(Vec::new(), outputs)
+			.await
+			.map_err(|_| OwnerError::WalletWrite)
 	}
 
-	async fn reconcile_with_extra(
-		&self, guard: &OwnersGuard<'_>, channel_id: ChannelId, extra_unlock: Vec<OutPoint>,
-	) -> Result<(), Error> {
-		self.settle(
-			guard,
-			|owners, view| match view {
-				Some(view) => owners.reconcile(channel_id, &view.candidate_inputs(channel_id)),
-				None => owners,
-			},
-			extra_unlock,
-		)
-		.await
-	}
-
-	/// S: records the splice round `tx` of `channel_id` before its signatures go to LDK. Refuses a
-	/// round that does not spend `prev_funding`, that spends an output another channel or an open
-	/// owns, or that spends an output a canonical transaction other than a round of this channel
-	/// spends. The check and the lock of an unowned input happen under one wallet lock, so no send
-	/// can take the input in between.
+	/// S: records the round `tx`, with `signed` (what [`Wallet::sign_owned_inputs`] signed) as its
+	/// inputs, before its signatures go to LDK, refusing as [`SignRefusal`] says.
 	pub(crate) async fn record_signed_round(
-		&self, channel_id: ChannelId, tx: &Transaction, prev_funding: OutPoint,
+		&self, channel_id: ChannelId, tx: &Transaction, signed: &[OutPoint], prev_funding: OutPoint,
 	) -> Result<(), SignedRoundError> {
 		if !tx.input.iter().any(|txin| txin.previous_output == prev_funding) {
 			return Err(SignedRoundError::Refused(SignRefusal::NotSpendingFunding {
@@ -393,21 +520,16 @@ impl Wallet {
 			}));
 		}
 		let _guard = self.lock_owners().await;
-		let before = self.owners_copy().ok_or(SignedRoundError::PersistenceFailed)?;
+		if self.input_owners.fail_stop.is_set() {
+			return Err(SignedRoundError::FailStopped);
+		}
+		let before = self.owners_copy().ok_or(SignedRoundError::Unreadable)?;
 		let txid = tx.compute_txid();
 		let siblings = before.round_txids(channel_id);
 		let mut locked_persister = self.persister.lock().await;
-		let (after, newly_locked, change_set) = {
+		let after = {
 			let mut locked_wallet = self.inner.lock().expect("lock");
-			let wallet_outputs: HashSet<OutPoint> =
-				locked_wallet.list_output().map(|output| output.outpoint).collect();
-			let inputs: Vec<OutPoint> = tx
-				.input
-				.iter()
-				.map(|txin| txin.previous_output)
-				.filter(|outpoint| wallet_outputs.contains(outpoint))
-				.collect();
-			for input in &inputs {
+			for input in signed {
 				let spender =
 					locked_wallet.tx_graph().outspends(*input).iter().copied().find(|spender| {
 						*spender != txid
@@ -423,59 +545,60 @@ impl Wallet {
 			}
 			let after = before
 				.clone()
-				.sign(SignedRound { channel_id, txid, inputs: inputs.clone(), prev_funding })
+				.sign(SignedRound { channel_id, txid, inputs: signed.to_vec(), prev_funding })
 				.map_err(SignedRoundError::Refused)?;
-			let newly_locked: Vec<OutPoint> = inputs
-				.into_iter()
-				.filter(|input| !locked_wallet.is_outpoint_locked(*input))
-				.collect();
-			for input in &newly_locked {
-				locked_wallet.lock_outpoint(*input);
+			for input in signed {
+				if !locked_wallet.is_outpoint_locked(*input) {
+					locked_wallet.lock_outpoint(*input);
+				}
 			}
-			(after, newly_locked, locked_wallet.take_staged().unwrap_or_default())
+			// Staged before any await, so a failed or abandoned write below keeps these changes.
+			if let Some(staged) = locked_wallet.take_staged() {
+				locked_persister.stage(staged);
+			}
+			after
 		};
 		if after != before {
-			if let Err(e) = self.write_owners(&after, &[]).await {
-				log_error!(self.logger, "Failed to record splice round {}: {}", txid, e);
-				let mut locked_wallet = self.inner.lock().expect("lock");
-				for input in newly_locked {
-					locked_wallet.unlock_outpoint(input);
-				}
-				return Err(SignedRoundError::PersistenceFailed);
-			}
+			self.write_owners(&before, &after).await.map_err(|_| {
+				log_error!(self.logger, "Failed to record splice round {}", txid);
+				SignedRoundError::FailStopped
+			})?;
 		}
-		locked_persister.persist_changeset(change_set).await.map_err(|e| {
-			log_error!(self.logger, "Failed to persist the locks of splice round {}: {}", txid, e);
-			SignedRoundError::PersistenceFailed
-		})
+		self.persist_guarded(&mut locked_persister, FailStopOperation::OwnedLockWrite)
+			.await
+			.map_err(|_| SignedRoundError::FailStopped)
 	}
 
 	/// O: records the channel open `txid` the wallet built, before LDK gets it.
 	pub(super) async fn record_open(
 		&self, guard: &OwnersGuard<'_>, user_channel_id: u128, txid: Txid, inputs: Vec<OutPoint>,
-	) -> Result<(), Error> {
-		self.input_owners.unbroadcast.lock().expect("lock").remove(&txid);
-		self.settle(guard, |owners, _| owners.open(user_channel_id, txid, inputs), Vec::new()).await
+	) -> Result<(), OwnerError> {
+		self.settle(
+			guard,
+			Retirement::None,
+			|owners, _| owners.open(user_channel_id, txid, inputs),
+			Vec::new(),
+		)
+		.await
 	}
 
 	/// Returns what the wallet held for a channel open LDK never took: retires its owner, unlocks
-	/// its inputs and frees the addresses its outputs pay.
-	pub(crate) async fn release_unused_open(&self, guard: &OwnersGuard<'_>, tx: Transaction) {
+	/// its inputs and then frees the addresses its outputs pay.
+	pub(crate) async fn release_unused_open(
+		&self, guard: &OwnersGuard<'_>, tx: Transaction,
+	) -> Result<(), OwnerError> {
 		let txid = tx.compute_txid();
 		let inputs: Vec<OutPoint> = tx.input.iter().map(|txin| txin.previous_output).collect();
-		let retired = self
-			.settle(guard, |owners, _| owners.retire_unbroadcast_open(&txid).0, inputs)
+		self.settle(
+			guard,
+			Retirement::None,
+			|owners, _| owners.retire_unbroadcast_open(&txid),
+			inputs,
+		)
+		.await?;
+		self.release_inputs_and_outputs(Vec::new(), tx.output)
 			.await
-			.and(self.release_inputs_and_outputs(Vec::new(), tx.output).await);
-		self.input_owners.unbroadcast.lock().expect("lock").insert(txid);
-		if let Err(e) = retired {
-			log_error!(
-				self.logger,
-				"Failed to release the inputs of unused funding {}: {}",
-				txid,
-				e
-			);
-		}
+			.map_err(|_| OwnerError::WalletWrite)
 	}
 
 	/// B: records that a broadcast of every open `package` carries is attempted, and drops from
@@ -484,13 +607,13 @@ impl Wallet {
 		&self, package: BroadcastPackage,
 	) -> Result<BroadcastPackage, BroadcastPackage> {
 		let txids = package.txid_set();
-		let needs_transition = |copy: &Option<InputOwners>| {
-			let unbroadcast = self.input_owners.unbroadcast.lock().expect("lock");
-			copy.as_ref().map_or(package.has_funding(), |owners| {
-				owners.names_open(&txids) || txids.iter().any(|txid| unbroadcast.contains(txid))
-			})
+		let needs_transition = |memory: &OwnersMemory| match &memory.copy {
+			OwnersCopy::Readable(owners) => {
+				owners.names_open(&txids) || txids.iter().any(|txid| memory.unsent.contains(txid))
+			},
+			OwnersCopy::Unreadable => package.has_funding(),
 		};
-		if !needs_transition(&self.owners_copy()) {
+		if !needs_transition(&self.input_owners.memory.lock().expect("lock")) {
 			return Ok(package);
 		}
 		let guard = self.lock_owners().await;
@@ -500,7 +623,13 @@ impl Wallet {
 		};
 		if owners.names_open(&txids) {
 			if let Err(e) = self
-				.settle_with(&guard, None, |owners, _| owners.mark_broadcast(&txids), Vec::new())
+				.settle_with(
+					&guard,
+					None,
+					Retirement::None,
+					|owners, _| owners.mark_broadcast(&txids),
+					Vec::new(),
+				)
 				.await
 			{
 				log_error!(self.logger, "Holding a funding broadcast back: {}", e);
@@ -508,8 +637,8 @@ impl Wallet {
 			}
 		}
 		let dropped: HashSet<Txid> = {
-			let unbroadcast = self.input_owners.unbroadcast.lock().expect("lock");
-			txids.iter().filter(|txid| unbroadcast.contains(*txid)).copied().collect()
+			let memory = self.input_owners.memory.lock().expect("lock");
+			txids.iter().filter(|txid| memory.unsent.contains(*txid)).copied().collect()
 		};
 		for txid in &dropped {
 			log_info!(
@@ -521,38 +650,50 @@ impl Wallet {
 		Ok(package.without(&dropped))
 	}
 
-	/// The start sweep: reconciles, adopts what LDK lists, retires, re-locks every owned output
-	/// and unlocks what nothing holds.
-	pub(crate) async fn sweep_locks_at_start(&self) -> Result<(), Error> {
-		let guard = self.lock_owners().await;
-		let Some(owners) = self.owners_copy() else {
-			log_error!(
-				self.logger,
-				"Keeping every wallet lock: the input owners could not be read"
-			);
-			return Ok(());
+	/// The start sweep: reads the owners again and settles them and the locks against LDK.
+	pub(crate) async fn sweep_locks_at_start(&self) -> Result<(), OwnerError> {
+		let _guard = self.lock_owners().await;
+		self.admit()?;
+		let owners = match self.input_owners.store.read().await {
+			Ok(owners) => owners,
+			Err(e) => {
+				log_error!(
+					self.logger,
+					"Keeping every wallet lock: the input owners could not be read: {}",
+					e
+				);
+				self.input_owners.memory.lock().expect("lock").copy = OwnersCopy::Unreadable;
+				return Ok(());
+			},
 		};
+		self.input_owners.memory.lock().expect("lock").copy = OwnersCopy::Readable(owners.clone());
 		let Some(view) = self.snapshot() else {
 			log_error!(self.logger, "Keeping every wallet lock: the channel state is unavailable");
 			return Ok(());
 		};
 		let outbound_funding_inputs = self.outbound_funding_inputs(&view).await;
 		let mut locked_persister = self.persister.lock().await;
+		let staged = self.inner.lock().expect("lock").take_staged();
+		if let Some(staged) = staged {
+			locked_persister.stage(staged);
+		}
+		if locked_persister.has_pending() {
+			self.persist_guarded(&mut locked_persister, FailStopOperation::WalletFlush).await?;
+		}
 		let plan = {
 			let locked_wallet = self.inner.lock().expect("lock");
 			let input = SweepInput {
 				owners: Some(owners.clone()),
 				locked: locked_wallet.list_locked_outpoints().collect(),
-				wallet_outputs: locked_wallet.list_output().map(|output| output.outpoint).collect(),
 				ldk: &view,
 				outbound_funding_inputs,
 			};
 			plan_sweep(input, &wallet_chain(&locked_wallet))
 		};
 		if let Some(after) = plan.owners.as_ref().filter(|after| **after != owners) {
-			self.write_owners(after, &plan.unbroadcast_opens).await?;
+			self.write_owners(&owners, after).await?;
 		}
-		let change_set = {
+		{
 			let mut locked_wallet = self.inner.lock().expect("lock");
 			for outpoint in &plan.lock {
 				locked_wallet.lock_outpoint(*outpoint);
@@ -561,14 +702,11 @@ impl Wallet {
 				log_info!(self.logger, "Unlocking wallet output {}: nothing holds it", outpoint);
 				locked_wallet.unlock_outpoint(*outpoint);
 			}
-			locked_wallet.take_staged().unwrap_or_default()
-		};
-		let persisted = locked_persister.persist_changeset(change_set).await.map_err(|e| {
-			log_error!(self.logger, "Failed to persist wallet: {}", e);
-			Error::PersistenceFailed
-		});
-		drop(guard);
-		persisted
+			if let Some(staged) = locked_wallet.take_staged() {
+				locked_persister.stage(staged);
+			}
+		}
+		self.persist_guarded(&mut locked_persister, FailStopOperation::OwnedLockWrite).await
 	}
 
 	/// The inputs the wallet recorded for its outbound channels' fundings, or `None` to keep every

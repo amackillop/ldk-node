@@ -2254,6 +2254,7 @@ fn build_with_store_internal(
 			BuildError::ReadFailed
 		})?;
 
+	let (fail_stop, fail_stop_woken) = FailStopCell::new(fail_stop_handler);
 	let input_owners_store = InputOwnersStore::new(Arc::clone(&kv_store));
 	let input_owners = runtime.block_on(input_owners_store.read()).map_err(|e| {
 		// Every lock is kept and no owner is written until a start reads the record.
@@ -2275,7 +2276,7 @@ fn build_with_store_internal(
 		Arc::clone(&payment_tracker),
 		Arc::clone(&channel_tx_facts_store),
 		unreported_rounds,
-		OwnersState::new(input_owners_store, input_owners),
+		OwnersState::new(input_owners_store, input_owners, Arc::clone(&fail_stop)),
 	));
 
 	// Fill the address pool up front so LDK's sync `SignerProvider` callbacks can hand out
@@ -2931,7 +2932,6 @@ fn build_with_store_internal(
 
 	runtime.block_on(inbound_payment_hash_index.backfill_if_needed(&payment_store))?;
 
-	let (fail_stop, fail_stop_woken) = FailStopCell::new(fail_stop_handler);
 	let stop_sequence = StopSequence {
 		runtime: Arc::clone(&runtime),
 		stop_sender: stop_sender.clone(),
