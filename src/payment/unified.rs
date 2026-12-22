@@ -31,6 +31,7 @@ use lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescription, Description};
 
 use crate::config::HRN_RESOLUTION_TIMEOUT_SECS;
 use crate::error::Error;
+use crate::fail_stop::FailStopCell;
 use crate::ffi::maybe_wrap;
 use crate::logger::{log_error, LdkLogger, Logger};
 use crate::payment::{Bolt11Payment, Bolt12Payment, HRNResolver, OnchainPayment};
@@ -74,6 +75,7 @@ pub struct UnifiedPayment {
 	#[cfg(not(hrn_tests))]
 	config: Arc<Config>,
 	is_running: Arc<RwLock<bool>>,
+	fail_stop: Arc<FailStopCell>,
 	logger: Arc<Logger>,
 	hrn_resolver: HRNResolver,
 	#[cfg(hrn_tests)]
@@ -84,7 +86,7 @@ impl UnifiedPayment {
 	pub(crate) fn new(
 		onchain_payment: Arc<OnchainPayment>, bolt11_invoice: Arc<Bolt11Payment>,
 		bolt12_payment: Arc<Bolt12Payment>, config: Arc<Config>, is_running: Arc<RwLock<bool>>,
-		logger: Arc<Logger>, hrn_resolver: HRNResolver,
+		fail_stop: Arc<FailStopCell>, logger: Arc<Logger>, hrn_resolver: HRNResolver,
 	) -> Self {
 		#[cfg(hrn_tests)]
 		let _ = config;
@@ -96,6 +98,7 @@ impl UnifiedPayment {
 			#[cfg(not(hrn_tests))]
 			config,
 			is_running,
+			fail_stop,
 			logger,
 			hrn_resolver,
 			#[cfg(hrn_tests)]
@@ -197,6 +200,7 @@ impl UnifiedPayment {
 		&self, uri_str: &str, amount_msat: Option<u64>,
 		route_parameters: Option<RouteParametersConfig>,
 	) -> Result<UnifiedPaymentResult, Error> {
+		self.fail_stop.admit()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -277,6 +281,7 @@ impl UnifiedPayment {
 		for method in sorted_payment_methods {
 			match method {
 				PaymentMethod::LightningBolt12(_offer) => {
+					self.fail_stop.admit()?;
 					#[cfg(not(hrn_tests))]
 					let offer = maybe_wrap(_offer.clone());
 
@@ -327,6 +332,8 @@ impl UnifiedPayment {
 						self.bolt12_payment.send(&offer, None, None, route_parameters)
 					};
 
+					#[cfg(test)]
+					self.fail_stop.after_unified_method();
 					match payment_result {
 						Ok(payment_id) => {
 							return Ok(UnifiedPaymentResult::Bolt12 { payment_id });
@@ -349,15 +356,19 @@ impl UnifiedPayment {
 							log_error!(self.logger, "Failed to send BOLT12 offer: PersistenceFailed. This is part of a unified payment. Aborting to avoid a potential duplicate payment.");
 							return Err(Error::PersistenceFailed);
 						},
+						Err(e) if self.fail_stop.is_set() => return Err(e),
 						Err(e) => {
 							log_error!(self.logger, "Failed to send BOLT12 offer: {:?}. This is part of a unified payment. Falling back to the BOLT11 invoice.", e);
 						},
 					}
 				},
 				PaymentMethod::LightningBolt11(invoice) => {
+					self.fail_stop.admit()?;
 					let invoice = maybe_wrap(invoice.clone());
 					let payment_result = self.bolt11_invoice.send(&invoice, route_parameters);
 
+					#[cfg(test)]
+					self.fail_stop.after_unified_method();
 					match payment_result {
 						Ok(payment_id) => {
 							return Ok(UnifiedPaymentResult::Bolt11 { payment_id });
@@ -380,6 +391,7 @@ impl UnifiedPayment {
 							log_error!(self.logger, "Failed to send BOLT11 invoice: PersistenceFailed. This is part of a unified payment. Aborting to avoid a potential duplicate payment.");
 							return Err(Error::PersistenceFailed);
 						},
+						Err(e) if self.fail_stop.is_set() => return Err(e),
 						Err(e) => {
 							log_error!(self.logger, "Failed to send BOLT11 invoice: {:?}. This is part of a unified payment. Falling back to the on-chain transaction.", e);
 						},
@@ -399,6 +411,7 @@ impl UnifiedPayment {
 						Error::InvalidAmount
 					})?;
 
+					self.fail_stop.admit()?;
 					if !*self.is_running.read().expect("lock") {
 						return Err(Error::NotRunning);
 					}

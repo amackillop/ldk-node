@@ -68,6 +68,7 @@ use crate::connection::ConnectionManager;
 use crate::data_store::{KeepAllEntries, KeepLeastRecentlyUsed};
 use crate::entropy::NodeEntropy;
 use crate::event::EventQueue;
+use crate::fail_stop::{FailStop, FailStopCell, FailStopHandler};
 use crate::fee_estimator::OnchainFeeEstimator;
 use crate::gossip::GossipSource;
 #[cfg(feature = "storage-filesystem")]
@@ -119,7 +120,7 @@ use crate::types::{
 use crate::wallet::persist::{read_address_pool, KVStoreWalletPersister};
 use crate::wallet::provenance::NodeChannelLiveness;
 use crate::wallet::Wallet;
-use crate::{Node, NodeMetrics, PersistedNodeMetrics};
+use crate::{spawn_fail_stop_task, Node, NodeMetrics, PersistedNodeMetrics, StopSequence};
 
 const LSPS_HARDENED_CHILD_INDEX: u32 = 577;
 const PERSISTER_MAX_PENDING_UPDATES: u64 = 100;
@@ -377,6 +378,7 @@ pub struct NodeBuilder {
 	pathfinding_scores_sync_config: Option<PathfindingScoresSyncConfig>,
 	probing_config: Option<ProbingConfig>,
 	network_graph_capacity: Option<NetworkGraphCapacity>,
+	fail_stop_handler: Option<FailStopHandler>,
 }
 
 #[cfg(feature = "uniffi")]
@@ -421,7 +423,28 @@ impl NodeBuilder {
 			pathfinding_scores_sync_config,
 			probing_config,
 			network_graph_capacity: None,
+			fail_stop_handler: None,
 		}
+	}
+
+	/// Sets what the node calls when a payment-path store call has an unknown outcome: a write or
+	/// removal that returned an error, or whose future was dropped before it completed.
+	///
+	/// The node then refuses every payment operation with [`Error::FailStopped`] and stops
+	/// itself, and only a new build recovers. The handler is called once per session, in the
+	/// thread whose store call failed, before anything on that path logs, and possibly under a
+	/// payment lock or in a `Drop` impl. It must return or exit the process: one that blocks
+	/// keeps the node from stopping. It must not call back into the node. A panic in it is
+	/// caught, and the node stops as if it had returned, except while that thread is already
+	/// unwinding, when it aborts the process.
+	///
+	/// [`Error::FailStopped`]: crate::NodeError::FailStopped
+	#[cfg_attr(feature = "uniffi", allow(dead_code))]
+	pub fn set_fail_stop_handler(
+		&mut self, handler: impl Fn(&FailStop) + Send + Sync + 'static,
+	) -> &mut Self {
+		self.fail_stop_handler = Some(FailStopHandler(Arc::new(handler)));
+		self
 	}
 
 	/// Configures the [`Node`] instance to (re-)use a specific `tokio` runtime.
@@ -1058,6 +1081,7 @@ impl NodeBuilder {
 			runtime,
 			logger,
 			Arc::new(DynStoreWrapper(kv_store)),
+			self.fail_stop_handler.clone(),
 		)
 	}
 }
@@ -1629,7 +1653,7 @@ fn build_with_store_internal(
 	pathfinding_scores_sync_config: Option<&PathfindingScoresSyncConfig>,
 	probing_config: Option<&ProbingConfig>, network_graph_capacity: Option<NetworkGraphCapacity>,
 	async_payments_role: Option<AsyncPaymentsRole>, seed_bytes: [u8; 64], runtime: Arc<Runtime>,
-	logger: Arc<Logger>, kv_store: Arc<DynStore>,
+	logger: Arc<Logger>, kv_store: Arc<DynStore>, fail_stop_handler: Option<FailStopHandler>,
 ) -> Result<Node, BuildError> {
 	if optionally_install_rustls_cryptoprovider().is_none() {
 		log_error!(logger, "No rustls CryptoProvider is installed and aws-lc-rs is disabled.");
@@ -2777,6 +2801,25 @@ fn build_with_store_internal(
 
 	runtime.block_on(inbound_payment_hash_index.backfill_if_needed(&payment_store))?;
 
+	let (fail_stop, fail_stop_woken) = FailStopCell::new(fail_stop_handler);
+	let stop_sequence = StopSequence {
+		runtime: Arc::clone(&runtime),
+		stop_sender: stop_sender.clone(),
+		background_processor_stop_sender: background_processor_stop_sender.clone(),
+		peer_manager: Arc::clone(&peer_manager),
+		logger: Arc::clone(&logger),
+	};
+	spawn_fail_stop_task(
+		fail_stop_woken,
+		Arc::downgrade(&fail_stop),
+		Arc::clone(&is_running),
+		stop_sequence,
+	)
+	.map_err(|e| {
+		log_error!(logger, "Failed to spawn the fail-stop task: {}", e);
+		BuildError::RuntimeSetupFailed
+	})?;
+
 	Ok(Node {
 		runtime,
 		stop_sender,
@@ -2811,6 +2854,7 @@ fn build_with_store_internal(
 		forwarded_payment_aggregation_retention_secs,
 		lnurl_auth,
 		is_running,
+		fail_stop,
 		node_metrics,
 		om_mailbox,
 		async_payments_role,

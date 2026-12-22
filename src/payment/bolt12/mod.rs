@@ -33,6 +33,7 @@ pub(crate) use offers::NodeOffersMessageHandler;
 use crate::config::{AsyncPaymentsRole, Config};
 use crate::connection::ConnectionManager;
 use crate::error::Error;
+use crate::fail_stop::FailStopCell;
 use crate::ffi::{maybe_deref, maybe_wrap};
 use crate::liquidity::client::lsps2::state::LeaseCacheTargetId;
 use crate::liquidity::LiquiditySource;
@@ -107,6 +108,7 @@ pub struct Bolt12Payment {
 	payment_store: Arc<PaymentStore>,
 	config: Arc<Config>,
 	is_running: Arc<RwLock<bool>>,
+	fail_stop: Arc<FailStopCell>,
 	logger: Arc<Logger>,
 	async_payments_role: Option<AsyncPaymentsRole>,
 }
@@ -117,7 +119,8 @@ impl Bolt12Payment {
 		liquidity_source: Arc<LiquiditySource<Arc<Logger>>>,
 		connection_manager: Arc<ConnectionManager<Arc<Logger>>>, keys_manager: Arc<KeysManager>,
 		payment_store: Arc<PaymentStore>, config: Arc<Config>, is_running: Arc<RwLock<bool>>,
-		logger: Arc<Logger>, async_payments_role: Option<AsyncPaymentsRole>,
+		fail_stop: Arc<FailStopCell>, logger: Arc<Logger>,
+		async_payments_role: Option<AsyncPaymentsRole>,
 	) -> Self {
 		Self {
 			runtime,
@@ -128,6 +131,7 @@ impl Bolt12Payment {
 			payment_store,
 			config,
 			is_running,
+			fail_stop,
 			logger,
 			async_payments_role,
 		}
@@ -345,6 +349,7 @@ impl Bolt12Payment {
 		&self, offer: &Offer, quantity: Option<u64>, payer_note: Option<String>,
 		route_parameters: Option<RouteParametersConfig>,
 	) -> Result<PaymentId, Error> {
+		self.fail_stop.admit()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -473,6 +478,7 @@ impl Bolt12Payment {
 		&self, offer: &Offer, amount_msat: u64, quantity: Option<u64>, payer_note: Option<String>,
 		route_parameters: Option<RouteParametersConfig>,
 	) -> Result<PaymentId, Error> {
+		self.fail_stop.admit()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -653,6 +659,7 @@ impl Bolt12Payment {
 		&self, amount_msat: u64, expiry_secs: u32, quantity: Option<u64>,
 		payer_note: Option<String>, route_parameters: Option<RouteParametersConfig>,
 	) -> Result<Refund, Error> {
+		self.fail_stop.admit()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}

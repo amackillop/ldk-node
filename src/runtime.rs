@@ -27,6 +27,8 @@ pub(crate) struct Runtime {
 	cancellable_background_tasks: Mutex<CancellableBackgroundTasks>,
 	background_processor_task: Mutex<Option<JoinHandle<()>>>,
 	logger: Arc<Logger>,
+	#[cfg(test)]
+	pub(crate) cancellation_begun: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 struct CancellableBackgroundTasks {
@@ -84,6 +86,8 @@ impl Runtime {
 			cancellable_background_tasks,
 			background_processor_task,
 			logger,
+			#[cfg(test)]
+			cancellation_begun: Mutex::new(None),
 		})
 	}
 
@@ -99,6 +103,8 @@ impl Runtime {
 			cancellable_background_tasks,
 			background_processor_task,
 			logger,
+			#[cfg(test)]
+			cancellation_begun: Mutex::new(None),
 		}
 	}
 
@@ -187,6 +193,10 @@ impl Runtime {
 			cancellable_background_tasks.cancellation_token.cancel();
 			cancellable_background_tasks.tasks.clone()
 		};
+		#[cfg(test)]
+		if let Some(begun) = self.cancellation_begun.lock().expect("lock").take() {
+			let _ = begun.send(());
+		}
 		self.block_on(tasks.wait())
 	}
 

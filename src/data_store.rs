@@ -16,6 +16,9 @@ use lightning::io::ErrorKind;
 use lightning::util::persist::{KVStore, PageToken, PaginatedKVStore, PaginatedListResponse};
 use lightning::util::ser::{Readable, Writeable};
 
+use lightning::ln::channelmanager::PaymentId;
+
+use crate::fail_stop::{FailStopCell, FailStopGuard, FailStopOperation};
 use crate::io::utils::process_kv_store_reads;
 use crate::logger::{log_debug, log_error, LdkLogger};
 use crate::types::DynStore;
@@ -475,6 +478,34 @@ where
 		Ok(Some(new_object))
 	}
 
+	/// Like [`Self::mutate`], for a payment-path write (J11): refused with
+	/// [`Error::FailStopped`] once `fail_stop` is set, checked under the mutation lock, and its
+	/// write is guarded for `operation` on `payment_id`.
+	pub(crate) async fn mutate_guarded<F: FnOnce(Option<&SO>) -> Option<SO>>(
+		&self, id: &SO::Id, fail_stop: &FailStopCell, operation: FailStopOperation,
+		payment_id: PaymentId, f: F,
+	) -> Result<Option<SO>, Error> {
+		let _guard = self.mutation_lock.write().await;
+		if fail_stop.is_set() {
+			return Err(Error::FailStopped);
+		}
+
+		let current = self.lookup(id).await?;
+		let new_object = match f(current.as_ref()) {
+			Some(new_object) => new_object,
+			None => return Ok(None),
+		};
+		debug_assert!(new_object.id() == *id, "mutate closure must not change the object's id");
+
+		let (store_key, data) = Self::encode_object(&new_object);
+		// Armed after the lock guard, so it drops first and the cause is set before the lock
+		// is released.
+		let armed = fail_stop.arm(operation, payment_id);
+		self.persist_encoded_guarded(store_key, data, Some(armed)).await?;
+		self.cache.lock().expect("lock").insert(new_object.id(), new_object.clone());
+		Ok(Some(new_object))
+	}
+
 	/// Returns whether an object is stored under `id`.
 	pub(crate) async fn contains_key(&self, id: &SO::Id) -> Result<bool, Error> {
 		let _guard = self.mutation_lock.read().await;
@@ -726,15 +757,27 @@ where
 	}
 
 	async fn persist_encoded(&self, store_key: String, data: Vec<u8>) -> Result<(), Error> {
-		KVStore::write(
+		self.persist_encoded_guarded(store_key, data, None).await
+	}
+
+	/// Writes `data` under `store_key`. With `fail_stop`, the write's result goes to that guard
+	/// before anything logs, and dropping this future mid-write records the write as abandoned.
+	async fn persist_encoded_guarded(
+		&self, store_key: String, data: Vec<u8>, fail_stop: Option<FailStopGuard<'_>>,
+	) -> Result<(), Error> {
+		let written = KVStore::write(
 			&*self.kv_store,
 			&self.primary_namespace,
 			&self.secondary_namespace,
 			&store_key,
 			data,
 		)
-		.await
-		.map_err(|e| {
+		.await;
+		let written = match fail_stop {
+			Some(guard) => guard.observe(written),
+			None => written,
+		};
+		written.map_err(|e| {
 			log_error!(
 				self.logger,
 				"Write for key {}/{}/{} failed due to: {}",

@@ -20,6 +20,7 @@ use lightning_types::payment::{PaymentHash, PaymentPreimage};
 
 use crate::config::{apply_route_parameters_config, Config};
 use crate::error::Error;
+use crate::fail_stop::FailStopCell;
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
 use crate::payment::attempt::{attempt_id, next_attempt};
 use crate::payment::store::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
@@ -42,6 +43,7 @@ pub struct SpontaneousPayment {
 	payment_store: Arc<PaymentStore>,
 	config: Arc<Config>,
 	is_running: Arc<RwLock<bool>>,
+	fail_stop: Arc<FailStopCell>,
 	logger: Arc<Logger>,
 }
 
@@ -49,9 +51,18 @@ impl SpontaneousPayment {
 	pub(crate) fn new(
 		runtime: Arc<Runtime>, channel_manager: Arc<ChannelManager>,
 		keys_manager: Arc<KeysManager>, payment_store: Arc<PaymentStore>, config: Arc<Config>,
-		is_running: Arc<RwLock<bool>>, logger: Arc<Logger>,
+		is_running: Arc<RwLock<bool>>, fail_stop: Arc<FailStopCell>, logger: Arc<Logger>,
 	) -> Self {
-		Self { runtime, channel_manager, keys_manager, payment_store, config, is_running, logger }
+		Self {
+			runtime,
+			channel_manager,
+			keys_manager,
+			payment_store,
+			config,
+			is_running,
+			fail_stop,
+			logger,
+		}
 	}
 
 	fn send_inner(
@@ -166,6 +177,7 @@ impl SpontaneousPayment {
 		&self, amount_msat: u64, node_id: PublicKey,
 		route_parameters: Option<RouteParametersConfig>,
 	) -> Result<PaymentId, Error> {
+		self.fail_stop.admit()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -178,6 +190,7 @@ impl SpontaneousPayment {
 		&self, amount_msat: u64, node_id: PublicKey,
 		route_parameters: Option<RouteParametersConfig>, custom_tlvs: Vec<CustomTlvRecord>,
 	) -> Result<PaymentId, Error> {
+		self.fail_stop.admit()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -190,6 +203,7 @@ impl SpontaneousPayment {
 		&self, amount_msat: u64, node_id: PublicKey, preimage: PaymentPreimage,
 		route_parameters: Option<RouteParametersConfig>,
 	) -> Result<PaymentId, Error> {
+		self.fail_stop.admit()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -202,6 +216,7 @@ impl SpontaneousPayment {
 		&self, amount_msat: u64, node_id: PublicKey, custom_tlvs: Vec<CustomTlvRecord>,
 		preimage: PaymentPreimage, route_parameters: Option<RouteParametersConfig>,
 	) -> Result<PaymentId, Error> {
+		self.fail_stop.admit()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}

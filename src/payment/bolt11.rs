@@ -27,6 +27,7 @@ use crate::config::{apply_route_parameters_config, Config};
 use crate::connection::ConnectionManager;
 use crate::data_store::UpdatableObject;
 use crate::error::Error;
+use crate::fail_stop::FailStopCell;
 use crate::ffi::{maybe_deref, maybe_try_convert_enum, maybe_wrap};
 use crate::liquidity::{LSPS2Offer, LiquiditySource};
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
@@ -66,6 +67,7 @@ pub struct Bolt11Payment {
 	peer_store: Arc<PeerStore<Arc<Logger>>>,
 	config: Arc<Config>,
 	is_running: Arc<RwLock<bool>>,
+	fail_stop: Arc<FailStopCell>,
 	logger: Arc<Logger>,
 }
 
@@ -83,7 +85,7 @@ impl Bolt11Payment {
 		liquidity_source: Arc<LiquiditySource<Arc<Logger>>>, payment_store: Arc<PaymentStore>,
 		inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
 		peer_store: Arc<PeerStore<Arc<Logger>>>, config: Arc<Config>,
-		is_running: Arc<RwLock<bool>>, logger: Arc<Logger>,
+		is_running: Arc<RwLock<bool>>, fail_stop: Arc<FailStopCell>, logger: Arc<Logger>,
 	) -> Self {
 		Self {
 			runtime,
@@ -95,6 +97,7 @@ impl Bolt11Payment {
 			peer_store,
 			config,
 			is_running,
+			fail_stop,
 			logger,
 		}
 	}
@@ -288,6 +291,7 @@ impl Bolt11Payment {
 	pub fn send(
 		&self, invoice: &Bolt11Invoice, route_parameters: Option<RouteParametersConfig>,
 	) -> Result<PaymentId, Error> {
+		self.fail_stop.admit()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -315,6 +319,7 @@ impl Bolt11Payment {
 		&self, invoice: &Bolt11Invoice, amount_msat: u64,
 		route_parameters: Option<RouteParametersConfig>,
 	) -> Result<PaymentId, Error> {
+		self.fail_stop.admit()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -354,6 +359,7 @@ impl Bolt11Payment {
 		&self, invoice: &Bolt11Invoice, amount_msat: u64,
 		route_parameters: Option<RouteParametersConfig>,
 	) -> Result<PaymentId, Error> {
+		self.fail_stop.admit()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}

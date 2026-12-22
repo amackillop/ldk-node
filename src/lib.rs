@@ -93,6 +93,7 @@ mod data_store;
 pub mod entropy;
 mod error;
 mod event;
+mod fail_stop;
 mod fee_estimator;
 mod ffi;
 mod gossip;
@@ -143,6 +144,8 @@ pub use event::{
 	SpliceOutput, SpliceParameters,
 };
 use event::{EventHandler, EventQueue};
+use fail_stop::FailStopCell;
+pub use fail_stop::{FailStop, FailStopCause, FailStopOperation};
 use fee_estimator::{
 	rbf_splice_feerate, splice_bid_feerate, splice_max_feerate, ConfirmationTarget, FeeEstimator,
 	OnchainFeeEstimator,
@@ -296,6 +299,7 @@ pub struct Node {
 	forwarded_payment_aggregation_retention_secs: u64,
 	lnurl_auth: Arc<LnurlAuth>,
 	is_running: Arc<RwLock<bool>>,
+	fail_stop: Arc<FailStopCell>,
 	node_metrics: Arc<PersistedNodeMetrics>,
 	om_mailbox: Option<Arc<OnionMessageMailbox>>,
 	async_payments_role: Option<AsyncPaymentsRole>,
@@ -319,12 +323,21 @@ impl Node {
 	pub fn start(&self) -> Result<(), Error> {
 		// Acquire a run lock and hold it until we're setup.
 		let mut is_running_lock = self.is_running.write().expect("lock");
+		self.fail_stop.admit()?;
 		if *is_running_lock {
 			return Err(Error::AlreadyRunning);
 		}
 
 		match self.start_inner(&mut is_running_lock) {
-			Ok(()) => Ok(()),
+			Ok(()) => {
+				drop(is_running_lock);
+				// Outside the run lock: a panicking log line must not poison it (J11).
+				log_info!(self.logger, "Startup complete.");
+				Ok(())
+			},
+			// The fail-stop task owns the shutdown: it waits for runtime tasks only once it no
+			// longer holds the run lock (J11).
+			Err(_) if self.fail_stop.is_set() => Err(Error::FailStopped),
 			Err(e) => {
 				// Startup spawns background tasks before it can fail, e.g., when binding our
 				// listening addresses. Wind them all back down rather than leaving them running
@@ -863,6 +876,7 @@ impl Node {
 			Arc::clone(&self.logger),
 			Arc::clone(&self.config),
 			Arc::clone(&self.pending_funding_fee_rates),
+			Arc::clone(&self.fail_stop),
 		));
 
 		if let Some(prober) = self.prober.clone() {
@@ -1051,7 +1065,8 @@ impl Node {
 			});
 		}
 
-		log_info!(self.logger, "Startup complete.");
+		// The startup decision point: a cause set after this check is the stop task's to act on.
+		self.fail_stop.admit()?;
 		*is_running_lock = true;
 		Ok(())
 	}
@@ -1061,7 +1076,8 @@ impl Node {
 	/// After this returns most API methods will return [`Error::NotRunning`].
 	pub fn stop(&self) -> Result<(), Error> {
 		let mut is_running_lock = self.is_running.write().expect("lock");
-		if !*is_running_lock {
+		// Once the cause is set the stop task owns the shutdown, and runs it without this lock.
+		if !*is_running_lock || self.fail_stop.is_set() {
 			return Err(Error::NotRunning);
 		}
 
@@ -1081,33 +1097,24 @@ impl Node {
 	/// some of the background tasks below were never spawned and the shutdown signals accordingly
 	/// find no receivers.
 	fn shutdown(&self) {
-		// Stop background tasks.
-		match self.stop_sender.send(()) {
-			Ok(()) => log_trace!(self.logger, "Sent shutdown signal to background tasks."),
-			Err(_) => log_trace!(self.logger, "No background tasks to signal shutdown to."),
+		self.stop_sequence().run();
+	}
+
+	fn stop_sequence(&self) -> StopSequence {
+		StopSequence {
+			runtime: Arc::clone(&self.runtime),
+			stop_sender: self.stop_sender.clone(),
+			background_processor_stop_sender: self.background_processor_stop_sender.clone(),
+			peer_manager: Arc::clone(&self.peer_manager),
+			logger: Arc::clone(&self.logger),
 		}
+	}
 
-		// Cancel cancellable background tasks
-		self.runtime.abort_cancellable_background_tasks();
-
-		// Disconnect all peers.
-		self.peer_manager.disconnect_all_peers();
-		log_debug!(self.logger, "Disconnected all network peers.");
-
-		// Wait until non-cancellable background tasks (mod LDK's background processor) are done.
-		self.runtime.wait_on_background_tasks();
-
-		// Stop the background processor.
-		match self.background_processor_stop_sender.send(()) {
-			Ok(()) => log_trace!(self.logger, "Sent shutdown signal to background processor."),
-			Err(_) => log_trace!(self.logger, "No background processor to signal shutdown to."),
-		}
-
-		// Finally, wait until background processing stopped, at least until a timeout is reached.
-		self.runtime.wait_on_background_processor_task();
-
-		#[cfg(tokio_unstable)]
-		self.runtime.log_metrics();
+	/// Returns why the node fail-stopped, if it has: the first payment-path store call of this
+	/// session whose outcome is unknown. Once set, payment operations return
+	/// [`Error::FailStopped`], the node stops itself, and only a new build recovers.
+	pub fn fail_stop(&self) -> Option<FailStop> {
+		self.fail_stop.get().cloned()
 	}
 
 	/// Returns the status of the [`Node`].
@@ -1243,6 +1250,7 @@ impl Node {
 			Arc::clone(&self.peer_store),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
+			Arc::clone(&self.fail_stop),
 			Arc::clone(&self.logger),
 		)
 	}
@@ -1262,6 +1270,7 @@ impl Node {
 			Arc::clone(&self.peer_store),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
+			Arc::clone(&self.fail_stop),
 			Arc::clone(&self.logger),
 		))
 	}
@@ -1280,6 +1289,7 @@ impl Node {
 			Arc::clone(&self.payment_store),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
+			Arc::clone(&self.fail_stop),
 			Arc::clone(&self.logger),
 			self.async_payments_role,
 		)
@@ -1299,6 +1309,7 @@ impl Node {
 			Arc::clone(&self.payment_store),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
+			Arc::clone(&self.fail_stop),
 			Arc::clone(&self.logger),
 			self.async_payments_role,
 		))
@@ -1314,6 +1325,7 @@ impl Node {
 			Arc::clone(&self.payment_store),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
+			Arc::clone(&self.fail_stop),
 			Arc::clone(&self.logger),
 		)
 	}
@@ -1328,6 +1340,7 @@ impl Node {
 			Arc::clone(&self.payment_store),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
+			Arc::clone(&self.fail_stop),
 			Arc::clone(&self.logger),
 		))
 	}
@@ -1340,6 +1353,7 @@ impl Node {
 			Arc::clone(&self.channel_manager),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
+			Arc::clone(&self.fail_stop),
 			Arc::clone(&self.runtime),
 			Arc::clone(&self.logger),
 		)
@@ -1353,6 +1367,7 @@ impl Node {
 			Arc::clone(&self.channel_manager),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
+			Arc::clone(&self.fail_stop),
 			Arc::clone(&self.runtime),
 			Arc::clone(&self.logger),
 		))
@@ -1375,6 +1390,7 @@ impl Node {
 			self.bolt12_payment().into(),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
+			Arc::clone(&self.fail_stop),
 			Arc::clone(&self.logger),
 			self.hrn_resolver.clone(),
 		)
@@ -1400,6 +1416,7 @@ impl Node {
 			self.bolt12_payment(),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
+			Arc::clone(&self.fail_stop),
 			Arc::clone(&self.logger),
 			self.hrn_resolver.clone(),
 		))
@@ -3186,6 +3203,7 @@ impl Node {
 
 	/// Remove the payment with the given id from the store.
 	pub fn remove_payment(&self, payment_id: &PaymentId) -> Result<(), Error> {
+		self.fail_stop.admit()?;
 		self.runtime.block_on(async {
 			let claim_guard = self.inbound_payment_hash_index.lock_claim().await;
 			let inbound_bolt11_hash = match self.payment_store.get(payment_id).await? {
@@ -3498,8 +3516,103 @@ fn max_wallet_spend_sats(contribution: &FundingContribution) -> u64 {
 
 impl Drop for Node {
 	fn drop(&mut self) {
+		// The fail-stop task owns the shutdown, and this may run while unwinding.
+		if self.fail_stop.is_set() {
+			return;
+		}
 		let _ = self.stop();
+		self.fail_stop.retire();
 	}
+}
+
+/// What [`Node::start`] may have brought up, wound down in order.
+pub(crate) struct StopSequence {
+	pub(crate) runtime: Arc<Runtime>,
+	pub(crate) stop_sender: tokio::sync::watch::Sender<()>,
+	pub(crate) background_processor_stop_sender: tokio::sync::watch::Sender<()>,
+	pub(crate) peer_manager: Arc<PeerManager>,
+	pub(crate) logger: Arc<Logger>,
+}
+
+impl StopSequence {
+	/// Makes no assumption about how far startup progressed: some of the tasks below may never
+	/// have been spawned, or already be stopped, and their shutdown signals then find no
+	/// receivers.
+	fn run(&self) {
+		// Stop background tasks.
+		match self.stop_sender.send(()) {
+			Ok(()) => log_trace!(self.logger, "Sent shutdown signal to background tasks."),
+			Err(_) => log_trace!(self.logger, "No background tasks to signal shutdown to."),
+		}
+
+		// Cancel cancellable background tasks
+		self.runtime.abort_cancellable_background_tasks();
+
+		// Disconnect all peers.
+		self.peer_manager.disconnect_all_peers();
+		log_debug!(self.logger, "Disconnected all network peers.");
+
+		// Wait until non-cancellable background tasks (mod LDK's background processor) are done.
+		self.runtime.wait_on_background_tasks();
+
+		// Stop the background processor.
+		match self.background_processor_stop_sender.send(()) {
+			Ok(()) => log_trace!(self.logger, "Sent shutdown signal to background processor."),
+			Err(_) => log_trace!(self.logger, "No background processor to signal shutdown to."),
+		}
+
+		// Finally, wait until background processing stopped, at least until a timeout is reached.
+		self.runtime.wait_on_background_processor_task();
+
+		#[cfg(tokio_unstable)]
+		self.runtime.log_metrics();
+	}
+}
+
+/// Spawns the thread that stops the node once its fail-stop cell is set (J11, rule 4). It
+/// returns without stopping anything when the session's cell is dropped unset.
+pub(crate) fn spawn_fail_stop_task(
+	woken: std::sync::mpsc::Receiver<fail_stop::StopTaskWake>, cell: std::sync::Weak<FailStopCell>,
+	is_running: Arc<RwLock<bool>>, sequence: StopSequence,
+) -> std::io::Result<()> {
+	std::thread::Builder::new().name("ldk-node-fail-stop".to_string()).spawn(move || {
+		if woken.recv() != Ok(fail_stop::StopTaskWake::FailStopped) {
+			return;
+		}
+		// Held to the end, so the cause and test hooks outlive the node's drop.
+		let cell = cell.upgrade();
+		if let Some(cell) = &cell {
+			if let Some(stop) = cell.get() {
+				log_error!(
+					sequence.logger,
+					"Stopping: the {} for payment {} has an unknown outcome: {}",
+					stop.operation,
+					stop.payment_id,
+					stop.cause
+				);
+			}
+			#[cfg(test)]
+			let gate = cell.hooks.claim_gate.lock().expect("lock").take();
+			#[cfg(test)]
+			if let Some(gate) = gate {
+				let _ = gate.recv();
+			}
+		}
+		// Released before the sequence waits: a task blocked on this lock may be one it waits
+		// for. A lock poisoned by a panicking start is claimed all the same.
+		{
+			let mut is_running = is_running.write().unwrap_or_else(|e| e.into_inner());
+			*is_running = false;
+		}
+		sequence.run();
+		log_info!(sequence.logger, "Shutdown after a fail-stop complete.");
+		#[cfg(test)]
+		if let Some(stopped) = cell.and_then(|cell| cell.hooks.stopped.lock().expect("lock").take())
+		{
+			let _ = stopped.send(());
+		}
+	})?;
+	Ok(())
 }
 
 /// The best known block as identified by its hash and height.
@@ -3843,5 +3956,458 @@ mod tests {
 		);
 		// So is change that can't even cover the higher fee.
 		assert_eq!(max_wallet_spend_sats(&test_splice_in_contribution(Some(400), 1_500)), 100_000);
+	}
+}
+
+#[cfg(all(test, not(feature = "uniffi")))]
+mod fail_stop_tests {
+	use std::sync::atomic::{AtomicUsize, Ordering};
+	use std::sync::mpsc::{channel, Receiver, Sender};
+	use std::sync::Weak;
+
+	use lightning::io;
+
+	use super::*;
+	use crate::builder::NodeBuilder;
+	use crate::entropy::NodeEntropy;
+	use crate::io::test_utils::InMemoryStore;
+	use crate::logger::{LogRecord, LogWriter};
+	use lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescription};
+	use lightning_types::payment::PaymentPreimage;
+
+	const DEADLINE: Duration = Duration::from_secs(120);
+
+	/// Serves the Esplora calls a Testnet node makes to start, for a chain of only its genesis.
+	fn fake_esplora() -> String {
+		use std::io::{Read, Write};
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}", listener.local_addr().unwrap());
+		let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Testnet);
+		let hash = genesis.block_hash().to_string();
+		let header = bitcoin::consensus::encode::serialize_hex(&genesis.header);
+		std::thread::spawn(move || {
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let mut buf = [0u8; 4096];
+				let read = stream.read(&mut buf).unwrap_or(0);
+				let request = String::from_utf8_lossy(&buf[..read]).to_string();
+				let path = request.split(' ').nth(1).unwrap_or("").to_string();
+				let body = match path.as_str() {
+					"/fee-estimates" => "{}".to_string(),
+					"/blocks/tip/hash" => hash.clone(),
+					"/blocks/tip/height" => "0".to_string(),
+					p if p.starts_with("/block-height/") => hash.clone(),
+					p if p.ends_with("/header") => header.clone(),
+					p if p.ends_with("/status") => r#"{"in_best_chain":true,"height":0}"#.into(),
+					_ => "[]".to_string(),
+				};
+				let response = format!(
+					"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					body.len(),
+					body
+				);
+				let _ = stream.write_all(response.as_bytes());
+			}
+		});
+		url
+	}
+
+	fn free_port() -> u16 {
+		std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+	}
+
+	/// Calls its function with each log line's text, from the thread that logs it.
+	struct LineHook(Box<dyn Fn(&str) + Send + Sync>);
+
+	impl LogWriter for LineHook {
+		fn log<'a>(&self, record: LogRecord<'a>) {
+			(self.0)(&record.args.to_string());
+		}
+	}
+
+	struct Setup {
+		seed: u8,
+		handler: Option<Box<dyn Fn(&FailStop) + Send + Sync>>,
+		runtime: Option<tokio::runtime::Handle>,
+		on_line: Option<Box<dyn Fn(&str) + Send + Sync>>,
+		listen: bool,
+	}
+
+	impl Setup {
+		fn new(seed: u8) -> Self {
+			Self { seed, handler: None, runtime: None, on_line: None, listen: false }
+		}
+
+		/// A Testnet node on a fake Esplora, listening on a free local port if `listen` is set.
+		fn build(self) -> (Node, SocketAddress) {
+			let port = free_port();
+			let address = SocketAddress::TcpIpV4 { addr: [127, 0, 0, 1], port };
+			let mut config = Config::default();
+			config.network = bitcoin::Network::Testnet;
+			config.listening_addresses = self.listen.then(|| vec![address.clone()]);
+			let mut builder = NodeBuilder::from_config(config);
+			builder.set_chain_source_esplora(fake_esplora(), None);
+			match self.on_line {
+				Some(on_line) => {
+					builder.set_custom_logger(Arc::new(LineHook(on_line)));
+				},
+				None => {
+					builder.set_log_facade_logger();
+				},
+			}
+			if let Some(handler) = self.handler {
+				builder.set_fail_stop_handler(handler);
+			}
+			if let Some(runtime) = self.runtime {
+				builder.set_runtime(runtime).unwrap();
+			}
+			let entropy = NodeEntropy::from_seed_bytes([self.seed; 64]);
+			(builder.build_with_store(entropy, InMemoryStore::new()).unwrap(), address)
+		}
+	}
+
+	fn fail_a_write(cell: &FailStopCell) {
+		let error = io::Error::new(io::ErrorKind::Other, "injected write failure");
+		let _ = cell
+			.arm(FailStopOperation::PaymentSentWrite, PaymentId([9; 32]))
+			.observe::<()>(Err(error));
+	}
+
+	fn gate_claim(node: &Node) -> Sender<()> {
+		let (release, gate) = channel();
+		*node.fail_stop.hooks.claim_gate.lock().unwrap() = Some(gate);
+		release
+	}
+
+	fn watch_stopped(node: &Node) -> Receiver<()> {
+		let (stopped, watch) = channel();
+		*node.fail_stop.hooks.stopped.lock().unwrap() = Some(stopped);
+		watch
+	}
+
+	fn wait_until(what: &str, done: impl Fn() -> bool) {
+		let start = Instant::now();
+		while !done() {
+			assert!(start.elapsed() < DEADLINE, "timed out waiting until {}", what);
+			std::thread::sleep(Duration::from_millis(10));
+		}
+	}
+
+	fn invoice_from(payee: &Node) -> Bolt11Invoice {
+		let description = Bolt11InvoiceDescription::Direct(
+			lightning_invoice::Description::new("x".to_string()).unwrap(),
+		);
+		payee.bolt11_payment().receive(10_000, &description, 3600).unwrap()
+	}
+
+	#[test]
+	fn a_returning_handler_never_deadlocks_the_self_stop() {
+		let (done, finished) = channel();
+		std::thread::spawn(move || {
+			let runtime = tokio::runtime::Builder::new_multi_thread()
+				.worker_threads(1)
+				.enable_all()
+				.build()
+				.unwrap();
+			let calls = Arc::new(AtomicUsize::new(0));
+			let counted = Arc::clone(&calls);
+			let mut setup = Setup::new(1);
+			setup.handler = Some(Box::new(move |_: &FailStop| {
+				counted.fetch_add(1, Ordering::SeqCst);
+			}));
+			setup.runtime = Some(runtime.handle().clone());
+			let (node, _) = setup.build();
+			let node = Arc::new(node);
+			let mut peer = Setup::new(2);
+			peer.listen = true;
+			let (peer, peer_address) = peer.build();
+			node.start().unwrap();
+			peer.start().unwrap();
+			node.connect(peer.node_id(), peer_address, false).unwrap();
+			assert_eq!(node.list_peers().len(), 1);
+
+			let (begun, cancellation_begun) = channel();
+			*node.runtime.cancellation_begun.lock().unwrap() = Some(begun);
+			let stopped = watch_stopped(&node);
+
+			// Hold the only worker synchronously until the stop sequence waits on cancellation.
+			let (entered, worker_held) = channel();
+			let (release, released) = channel::<()>();
+			let (status_tx, status) = channel();
+			let status_node = Arc::clone(&node);
+			runtime.spawn(async move {
+				entered.send(()).unwrap();
+				released.recv().unwrap();
+				status_tx.send(status_node.status().is_running).unwrap();
+			});
+			worker_held.recv_timeout(DEADLINE).unwrap();
+
+			fail_a_write(&node.fail_stop);
+			assert_eq!(calls.load(Ordering::SeqCst), 1);
+			cancellation_begun.recv_timeout(DEADLINE).unwrap();
+			release.send(()).unwrap();
+
+			assert_eq!(status.recv_timeout(DEADLINE), Ok(false));
+			stopped.recv_timeout(DEADLINE).unwrap();
+			assert!(node.list_peers().is_empty());
+			assert_eq!(node.stop(), Err(Error::NotRunning));
+			assert_eq!(node.start(), Err(Error::FailStopped));
+			assert_eq!(calls.load(Ordering::SeqCst), 1);
+			peer.stop().unwrap();
+			done.send(()).unwrap();
+		});
+		finished.recv_timeout(DEADLINE).expect("the self-stop deadlocked");
+	}
+
+	#[test]
+	fn a_host_stop_after_the_cause_leaves_the_shutdown_to_the_stop_task() {
+		let (node, _) = Setup::new(3).build();
+		node.start().unwrap();
+		let release = gate_claim(&node);
+		let stopped = watch_stopped(&node);
+
+		fail_a_write(&node.fail_stop);
+		assert_eq!(node.stop(), Err(Error::NotRunning));
+		assert!(node.status().is_running, "the stop task has not claimed the shutdown yet");
+
+		release.send(()).unwrap();
+		stopped.recv_timeout(DEADLINE).unwrap();
+		assert!(!node.status().is_running);
+		assert_eq!(node.start(), Err(Error::FailStopped));
+	}
+
+	#[test]
+	fn a_cause_set_during_startup_refuses_the_start() {
+		let cell: Arc<Mutex<Option<Arc<FailStopCell>>>> = Arc::new(Mutex::new(None));
+		let hooked = Arc::clone(&cell);
+		let calls = Arc::new(AtomicUsize::new(0));
+		let counted = Arc::clone(&calls);
+		let mut setup = Setup::new(4);
+		setup.handler = Some(Box::new(move |_: &FailStop| {
+			counted.fetch_add(1, Ordering::SeqCst);
+		}));
+		setup.on_line = Some(Box::new(move |line: &str| {
+			if line.starts_with("Starting up LDK Node") {
+				if let Some(cell) = hooked.lock().unwrap().as_ref() {
+					fail_a_write(cell);
+				}
+			}
+		}));
+		let (node, _) = setup.build();
+		*cell.lock().unwrap() = Some(Arc::clone(&node.fail_stop));
+		let stopped = watch_stopped(&node);
+
+		assert_eq!(node.start(), Err(Error::FailStopped));
+		stopped.recv_timeout(DEADLINE).unwrap();
+		assert!(!node.status().is_running);
+		assert_eq!(node.start(), Err(Error::FailStopped));
+		assert_eq!(calls.load(Ordering::SeqCst), 1);
+	}
+
+	#[test]
+	fn a_panic_in_the_startup_log_after_the_cause_still_stops_the_node() {
+		let cell: Arc<Mutex<Option<Arc<FailStopCell>>>> = Arc::new(Mutex::new(None));
+		let hooked = Arc::clone(&cell);
+		let mut setup = Setup::new(5);
+		setup.on_line = Some(Box::new(move |line: &str| {
+			if line == "Startup complete." {
+				if let Some(cell) = hooked.lock().unwrap().as_ref() {
+					fail_a_write(cell);
+					panic!("log writer failed");
+				}
+			}
+		}));
+		let (node, _) = setup.build();
+		*cell.lock().unwrap() = Some(Arc::clone(&node.fail_stop));
+		let stopped = watch_stopped(&node);
+
+		let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| node.start()));
+		assert!(started.is_err());
+		stopped.recv_timeout(DEADLINE).unwrap();
+		assert!(!node.is_running.is_poisoned());
+		assert!(!node.status().is_running);
+		assert_eq!(node.start(), Err(Error::FailStopped));
+	}
+
+	#[test]
+	fn a_healthy_drop_retires_the_stop_task() {
+		let (node, _) = Setup::new(6).build();
+		node.start().unwrap();
+		node.stop().unwrap();
+		node.start().unwrap();
+		let peer_manager: Weak<PeerManager> = Arc::downgrade(&node.peer_manager);
+		// An owner of the cell besides the node, so only the retirement ends the task's wait.
+		let cell = Arc::clone(&node.fail_stop);
+		drop(node);
+		wait_until("the stop task releases the peer manager", || peer_manager.strong_count() == 0);
+		drop(cell);
+	}
+
+	#[test]
+	fn a_fail_stopped_drop_leaves_the_shutdown_to_the_paused_stop_task() {
+		let (node, _) = Setup::new(7).build();
+		node.start().unwrap();
+		let release = gate_claim(&node);
+		let stopped = watch_stopped(&node);
+		let is_running = Arc::clone(&node.is_running);
+		let peer_manager: Weak<PeerManager> = Arc::downgrade(&node.peer_manager);
+
+		fail_a_write(&node.fail_stop);
+		drop(node);
+		assert!(*is_running.read().unwrap(), "the drop must not stop the node itself");
+		assert!(peer_manager.strong_count() > 0);
+
+		release.send(()).unwrap();
+		stopped.recv_timeout(DEADLINE).unwrap();
+		assert!(!*is_running.read().unwrap());
+		wait_until("the stop task exits", || peer_manager.strong_count() == 0);
+	}
+
+	#[test]
+	fn a_fail_stopped_node_refuses_every_send() {
+		let (payee, _) = Setup::new(8).build();
+		payee.start().unwrap();
+		let invoice = invoice_from(&payee);
+		let (node, _) = Setup::new(9).build();
+		node.start().unwrap();
+		let address = node.onchain_payment().new_address().unwrap();
+
+		fail_a_write(&node.fail_stop);
+		assert_eq!(node.bolt11_payment().send(&invoice, None), Err(Error::FailStopped));
+		assert_eq!(
+			node.bolt11_payment().send_using_amount(&invoice, 20_000, None),
+			Err(Error::FailStopped)
+		);
+		assert_eq!(
+			node.bolt11_payment().send_using_amount_underpaying(&invoice, 5_000, None),
+			Err(Error::FailStopped)
+		);
+		let offer = lightning::offers::offer::OfferBuilder::new(payee.node_id())
+			.chain(bitcoin::Network::Testnet)
+			.build()
+			.unwrap();
+		assert_eq!(node.bolt12_payment().send(&offer, None, None, None), Err(Error::FailStopped));
+		assert_eq!(
+			node.bolt12_payment().send_using_amount(&offer, 10_000, None, None, None),
+			Err(Error::FailStopped)
+		);
+		assert_eq!(
+			node.bolt12_payment().initiate_refund(10_000, 3600, None, None, None),
+			Err(Error::FailStopped)
+		);
+		let spontaneous = node.spontaneous_payment();
+		let payee_id = payee.node_id();
+		let preimage = PaymentPreimage([3; 32]);
+		assert_eq!(spontaneous.send(10_000, payee_id, None), Err(Error::FailStopped));
+		assert_eq!(
+			spontaneous.send_with_custom_tlvs(10_000, payee_id, None, Vec::new()),
+			Err(Error::FailStopped)
+		);
+		assert_eq!(
+			spontaneous.send_with_preimage(10_000, payee_id, preimage, None),
+			Err(Error::FailStopped)
+		);
+		assert_eq!(
+			spontaneous.send_with_preimage_and_custom_tlvs(
+				10_000,
+				payee_id,
+				Vec::new(),
+				preimage,
+				None
+			),
+			Err(Error::FailStopped)
+		);
+		assert_eq!(
+			node.onchain_payment().send_to_address(&address, 10_000, None, None),
+			Err(Error::FailStopped)
+		);
+		assert_eq!(
+			node.onchain_payment().send_all_to_address(&address, false, None, None),
+			Err(Error::FailStopped)
+		);
+		assert_eq!(
+			node.onchain_payment().bump_fee_rbf(PaymentId([1; 32]), None),
+			Err(Error::FailStopped)
+		);
+		assert_eq!(node.remove_payment(&PaymentId([1; 32])), Err(Error::FailStopped));
+		#[cfg(feature = "unified-payments")]
+		{
+			let unified = node.unified_payment();
+			let uri = format!("bitcoin:{}?lightning={}", address, invoice);
+			let sent = node.runtime.block_on(unified.send(&uri, None, None));
+			assert_eq!(sent.map(|_| ()), Err(Error::FailStopped));
+			let hrn = node.runtime.block_on(unified.send("\u{20bf}alice@example.com", None, None));
+			assert_eq!(hrn.map(|_| ()), Err(Error::FailStopped));
+		}
+		payee.stop().unwrap();
+	}
+
+	#[cfg(feature = "unified-payments")]
+	struct UnifiedTwice {
+		healthy: Result<(), Error>,
+		poisoned: Result<(), Error>,
+		bolt11_ran_healthy: bool,
+		bolt11_ran_poisoned: bool,
+	}
+
+	/// Sends to `uri` from a new node, healthy and then with the cause set right after the first
+	/// method returns.
+	#[cfg(feature = "unified-payments")]
+	fn unified_twice(
+		seed: u8, uri: impl Fn(&bitcoin::Address) -> String, invoice: &Bolt11Invoice,
+	) -> UnifiedTwice {
+		let (node, _) = Setup::new(seed).build();
+		node.start().unwrap();
+		let address = node.onchain_payment().new_address().unwrap();
+		let uri = uri(&address);
+		let unified = node.unified_payment();
+		let healthy = node.runtime.block_on(unified.send(&uri, None, None)).map(|_| ());
+
+		let record = PaymentId(invoice.payment_hash().0);
+		let stored = || node.runtime.block_on(node.payment_store.get_stored(&record)).unwrap();
+		let before = stored();
+		node.fail_stop.hooks.fail_after_unified_method.store(true, Ordering::SeqCst);
+		let poisoned = node.runtime.block_on(unified.send(&uri, None, None)).map(|_| ());
+		assert!(node.fail_stop().is_some());
+		UnifiedTwice {
+			healthy,
+			poisoned,
+			bolt11_ran_healthy: before.is_some(),
+			bolt11_ran_poisoned: stored() != before,
+		}
+	}
+
+	#[cfg(feature = "unified-payments")]
+	#[test]
+	fn a_unified_send_never_falls_through_after_the_cause() {
+		let (payee, _) = Setup::new(10).build();
+		payee.start().unwrap();
+		let invoice = invoice_from(&payee);
+
+		// With no channel BOLT11 fails, and a healthy send falls through to the chain, where the
+		// node cannot build the transaction. Once the cause is set, BOLT11's error is returned.
+		let uri = |address: &bitcoin::Address| {
+			format!("bitcoin:{}?amount=0.0000001&lightning={}", address, invoice)
+		};
+		let sent = unified_twice(11, uri, &invoice);
+		assert_eq!(sent.healthy, Err(Error::OnchainTxCreationFailed));
+		assert_eq!(sent.poisoned, Err(Error::RouteNotFound));
+
+		// BOLT 12 runs first, and fails to request an invoice from a payee it cannot reach. A
+		// healthy send then tries BOLT11 and the chain; once the cause is set, neither runs.
+		let offer = lightning::offers::offer::OfferBuilder::new(payee.node_id())
+			.chain(bitcoin::Network::Testnet)
+			.amount_msats(10_000)
+			.build()
+			.unwrap();
+		let uri = |address: &bitcoin::Address| {
+			format!("bitcoin:{}?amount=0.0000001&lightning={}&lno={}", address, invoice, offer)
+		};
+		let sent = unified_twice(12, uri, &invoice);
+		assert_eq!(sent.healthy, Err(Error::OnchainTxCreationFailed));
+		assert!(sent.bolt11_ran_healthy);
+		assert_eq!(sent.poisoned, Err(Error::InvoiceRequestCreationFailed));
+		assert!(!sent.bolt11_ran_poisoned);
+		payee.stop().unwrap();
 	}
 }

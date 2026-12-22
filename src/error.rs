@@ -163,6 +163,9 @@ pub enum Error {
 	InvalidOutpoint,
 	/// The built splice contribution did not match the caller's expected bounds.
 	SpliceContributionMismatch,
+	/// A payment-path store call had an unknown outcome, so the node refuses payment operations
+	/// and stops itself. [`crate::Node::fail_stop`] names the call; only a new build recovers.
+	FailStopped,
 }
 
 impl fmt::Display for Error {
@@ -170,6 +173,9 @@ impl fmt::Display for Error {
 		match *self {
 			Self::AlreadyRunning => write!(f, "Node is already running."),
 			Self::NotRunning => write!(f, "Node is not running."),
+			Self::FailStopped => {
+				write!(f, "Node stopped after a payment store call with an unknown outcome.")
+			},
 			Self::OnchainTxCreationFailed => {
 				write!(f, "On-chain transaction could not be created.")
 			},

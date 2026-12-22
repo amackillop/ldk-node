@@ -48,6 +48,7 @@ use lightning_types::string::UntrustedString;
 use crate::config::{may_announce_channel, Config, PEER_RECONNECTION_INTERVAL};
 use crate::connection::ConnectionManager;
 use crate::data_store::{DataStoreUpdateResult, UpdatableObject};
+use crate::fail_stop::{FailStopCell, FailStopOperation};
 use crate::fee_estimator::ConfirmationTarget;
 #[cfg(feature = "uniffi")]
 use crate::ffi::PaidBolt12Invoice;
@@ -1124,6 +1125,7 @@ where
 	pending_funding_fee_rates: Arc<Mutex<HashMap<u128, FeeRate>>>,
 	/// Why LDK Node refused an inbound payment, until LDK's `HTLCHandlingFailed` for it.
 	receive_failures: Mutex<HashMap<PaymentHash, PaymentReceiveFailureReason>>,
+	fail_stop: Arc<FailStopCell>,
 }
 
 impl<L: Deref + Clone + Sync + Send + 'static> EventHandler<L>
@@ -1206,6 +1208,7 @@ where
 		onion_messenger: Arc<OnionMessenger>, om_mailbox: Option<Arc<OnionMessageMailbox>>,
 		prober: Option<Arc<Prober>>, runtime: Arc<Runtime>, logger: L, config: Arc<Config>,
 		pending_funding_fee_rates: Arc<Mutex<HashMap<u128, FeeRate>>>,
+		fail_stop: Arc<FailStopCell>,
 	) -> Self {
 		Self {
 			event_queue,
@@ -1232,7 +1235,16 @@ where
 			config,
 			pending_funding_fee_rates,
 			receive_failures: Mutex::new(HashMap::new()),
+			fail_stop,
 		}
+	}
+
+	/// J11: once the node is fail-stopped, nothing more is handed to LDK in this session.
+	fn refuse_if_fail_stopped(&self) -> Result<(), ReplayEvent> {
+		if self.fail_stop.is_set() {
+			return Err(ReplayEvent());
+		}
+		Ok(())
 	}
 
 	fn remove_peer_after_reconnect(&self, peer_info: PeerInfo, closed_channel_id: ChannelId) {
@@ -1313,6 +1325,7 @@ where
 	async fn fail_claimable_payment(
 		&self, payment_id: PaymentId, payment_hash: &PaymentHash,
 	) -> Result<(), ReplayEvent> {
+		self.refuse_if_fail_stopped()?;
 		self.channel_manager.fail_htlc_backwards(payment_hash);
 
 		let update = PaymentDetailsUpdate {
@@ -1456,8 +1469,10 @@ where
 				);
 				return Err(ReplayEvent());
 			}
+			self.refuse_if_fail_stopped()?;
 			self.channel_manager.claim_funds(preimage);
 		} else {
+			self.refuse_if_fail_stopped()?;
 			self.channel_manager.claim_funds(preimage);
 		}
 		Ok(())
@@ -1557,6 +1572,7 @@ where
 	}
 
 	pub async fn handle_event(&self, event: LdkEvent) -> Result<(), ReplayEvent> {
+		self.refuse_if_fail_stopped()?;
 		match event {
 			LdkEvent::FundingGenerationReady {
 				temporary_channel_id,
@@ -1809,6 +1825,7 @@ where
 						PaymentReceiveFailureReason::UnknownRequiredTlv { tlv_type: *tlv_type },
 					);
 					let error_code = FailureCode::InvalidOnionPayload(Some((*tlv_type, 0)));
+					self.refuse_if_fail_stopped()?;
 					self.channel_manager.fail_htlc_backwards_with_reason(&payment_hash, error_code);
 					return Ok(());
 				}
@@ -1824,6 +1841,7 @@ where
 							payment_hash,
 							PaymentReceiveFailureReason::CircularPayment,
 						);
+						self.refuse_if_fail_stopped()?;
 						self.channel_manager.fail_htlc_backwards(&payment_hash);
 						return Ok(());
 					}
@@ -1863,6 +1881,7 @@ where
 							payment_hash,
 							PaymentReceiveFailureReason::DuplicatePayment,
 						);
+						self.refuse_if_fail_stopped()?;
 						self.channel_manager.fail_htlc_backwards(&payment_hash);
 						return Ok(());
 					}
@@ -1967,6 +1986,7 @@ where
 								payment_hash,
 								PaymentReceiveFailureReason::UnknownPaymentHash,
 							);
+							self.refuse_if_fail_stopped()?;
 							self.channel_manager.fail_htlc_backwards(&payment_hash);
 							return Ok(());
 						}
@@ -2215,6 +2235,7 @@ where
 						payment_hash,
 						PaymentReceiveFailureReason::UnknownPreimage,
 					);
+					self.refuse_if_fail_stopped()?;
 					self.channel_manager.fail_htlc_backwards(&payment_hash);
 
 					let update = PaymentDetailsUpdate {
@@ -2472,20 +2493,26 @@ where
 				let mut binding = SuccessBinding::Absent;
 				let mut amount_msat = None;
 				self.payment_store
-					.mutate_stored(&record_id, |current| {
-						binding = bind_success(current, payment_id);
-						let current = current.filter(|_| binding == SuccessBinding::Completes)?;
-						amount_msat = current.details.amount_msat;
-						let mut updated = current.clone();
-						let update = PaymentDetailsUpdate {
-							hash: Some(Some(payment_hash)),
-							preimage: Some(Some(payment_preimage)),
-							fee_paid_msat: Some(fee_paid_msat),
-							status: Some(PaymentStatus::Succeeded),
-							..PaymentDetailsUpdate::new(record_id)
-						};
-						updated.details.update(update).then_some(updated)
-					})
+					.mutate_stored_guarded(
+						&record_id,
+						&self.fail_stop,
+						FailStopOperation::PaymentSentWrite,
+						|current| {
+							binding = bind_success(current, payment_id);
+							let current =
+								current.filter(|_| binding == SuccessBinding::Completes)?;
+							amount_msat = current.details.amount_msat;
+							let mut updated = current.clone();
+							let update = PaymentDetailsUpdate {
+								hash: Some(Some(payment_hash)),
+								preimage: Some(Some(payment_preimage)),
+								fee_paid_msat: Some(fee_paid_msat),
+								status: Some(PaymentStatus::Succeeded),
+								..PaymentDetailsUpdate::new(record_id)
+							};
+							updated.details.update(update).then_some(updated)
+						},
+					)
 					.await
 					.map_err(|e| {
 						log_error!(self.logger, "Failed to access payment store: {}", e);
@@ -2562,17 +2589,23 @@ where
 
 				let mut binding = FailureBinding::Absent;
 				self.payment_store
-					.mutate_stored(&record_id, |current| {
-						binding = bind_failure(current, payment_id);
-						let current = current.filter(|_| binding == FailureBinding::Releases)?;
-						let mut updated = current.clone();
-						let update = PaymentDetailsUpdate {
-							hash: Some(payment_hash),
-							status: Some(PaymentStatus::Failed),
-							..PaymentDetailsUpdate::new(record_id)
-						};
-						updated.details.update(update).then_some(updated)
-					})
+					.mutate_stored_guarded(
+						&record_id,
+						&self.fail_stop,
+						FailStopOperation::PaymentFailedWrite,
+						|current| {
+							binding = bind_failure(current, payment_id);
+							let current =
+								current.filter(|_| binding == FailureBinding::Releases)?;
+							let mut updated = current.clone();
+							let update = PaymentDetailsUpdate {
+								hash: Some(payment_hash),
+								status: Some(PaymentStatus::Failed),
+								..PaymentDetailsUpdate::new(record_id)
+							};
+							updated.details.update(update).then_some(updated)
+						},
+					)
 					.await
 					.map_err(|e| {
 						log_error!(self.logger, "Failed to access payment store: {}", e);
@@ -4243,6 +4276,7 @@ mod tests {
 			Arc::clone(&node.logger),
 			Arc::clone(&node.config),
 			Arc::clone(&node.pending_funding_fee_rates),
+			Arc::clone(&node.fail_stop),
 		);
 		(node, event_handler)
 	}
@@ -5376,6 +5410,11 @@ mod tests {
 		fail_payment_writes_after_commit: Arc<std::sync::atomic::AtomicBool>,
 		event_write_barrier:
 			Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
+		index_write_barrier:
+			Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
+		payment_write_barrier:
+			Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
+		payment_write_error: Arc<Mutex<lightning::io::ErrorKind>>,
 	}
 
 	impl SharedBarrierTestStore {
@@ -5391,6 +5430,9 @@ mod tests {
 					false,
 				)),
 				event_write_barrier: Arc::new(Mutex::new(None)),
+				index_write_barrier: Arc::new(Mutex::new(None)),
+				payment_write_barrier: Arc::new(Mutex::new(None)),
+				payment_write_error: Arc::new(Mutex::new(lightning::io::ErrorKind::Other)),
 			}
 		}
 
@@ -5431,8 +5473,17 @@ mod tests {
 				|| (is_payments && self.fail_payment_writes_after_commit.load(Ordering::SeqCst));
 			let barrier = if is_events {
 				self.event_write_barrier.lock().expect("lock").take()
+			} else if is_index {
+				self.index_write_barrier.lock().expect("lock").take()
+			} else if is_payments {
+				self.payment_write_barrier.lock().expect("lock").take()
 			} else {
 				None
+			};
+			let error_kind = if is_payments {
+				*self.payment_write_error.lock().expect("lock")
+			} else {
+				lightning::io::ErrorKind::Other
 			};
 			let inner = Arc::clone(&self.inner);
 			let primary = primary_namespace.to_string();
@@ -5444,15 +5495,12 @@ mod tests {
 					release.notified().await;
 				}
 				if fail_before {
-					return Err(lightning::io::Error::new(
-						lightning::io::ErrorKind::Other,
-						"injected write failure",
-					));
+					return Err(lightning::io::Error::new(error_kind, "injected write failure"));
 				}
 				inner.write(&primary, &secondary, &key, buf).await?;
 				if fail_after {
 					return Err(lightning::io::Error::new(
-						lightning::io::ErrorKind::Other,
+						error_kind,
 						"injected ambiguous post-commit write failure",
 					));
 				}
@@ -5488,10 +5536,28 @@ mod tests {
 	fn node_and_event_handler_with_store(
 		store: SharedBarrierTestStore,
 	) -> (crate::Node, EventHandler<Arc<Logger>>) {
+		node_and_event_handler_with_hooks(store, None, None)
+	}
+
+	fn node_and_event_handler_with_hooks(
+		store: SharedBarrierTestStore,
+		fail_stop_handler: Option<Box<dyn Fn(&crate::FailStop) + Send + Sync>>,
+		log_writer: Option<Arc<dyn crate::logger::LogWriter>>,
+	) -> (crate::Node, EventHandler<Arc<Logger>>) {
 		let mut config = Config::default();
 		config.network = bitcoin::Network::Regtest;
 		let mut builder = crate::Builder::from_config(config);
-		builder.set_log_facade_logger();
+		match log_writer {
+			Some(log_writer) => {
+				builder.set_custom_logger(log_writer);
+			},
+			None => {
+				builder.set_log_facade_logger();
+			},
+		}
+		if let Some(handler) = fail_stop_handler {
+			builder.set_fail_stop_handler(handler);
+		}
 		#[cfg(not(feature = "uniffi"))]
 		let entropy = NodeEntropy::from_seed_bytes([42; 64]);
 		#[cfg(feature = "uniffi")]
@@ -5528,6 +5594,7 @@ mod tests {
 			Arc::clone(&node.logger),
 			Arc::clone(&node.config),
 			Arc::clone(&node.pending_funding_fee_rates),
+			Arc::clone(&node.fail_stop),
 		);
 		(node, event_handler)
 	}
@@ -7323,6 +7390,271 @@ mod tests {
 		assert_eq!(restarted.next_event(), Some(expected));
 		restarted.event_handled().unwrap();
 		assert_eq!(restarted.next_event(), None);
+	}
+
+	#[cfg(not(feature = "uniffi"))]
+	mod fail_stop_events {
+		use std::sync::atomic::AtomicBool;
+
+		use bitcoin::hashes::sha256::Hash as Sha256;
+		use bitcoin::hashes::Hash;
+
+		use super::*;
+		use crate::fail_stop::FailStopCause;
+		use crate::logger::{LogRecord, LogWriter};
+		use crate::FailStop;
+
+		const PREIMAGE: PaymentPreimage = PaymentPreimage([0x41; 32]);
+		const LOGGED_FAILURE: &str = "Failed to access payment store";
+
+		fn hash() -> PaymentHash {
+			PaymentHash(Sha256::hash(&PREIMAGE.0).to_byte_array())
+		}
+
+		fn record_id() -> PaymentId {
+			PaymentId(hash().0)
+		}
+
+		/// Sets its flag once a payment store failure is logged.
+		struct FailureLogged(Arc<AtomicBool>);
+
+		impl LogWriter for FailureLogged {
+			fn log<'a>(&self, record: LogRecord<'a>) {
+				if record.args.to_string().contains(LOGGED_FAILURE) {
+					self.0.store(true, Ordering::SeqCst);
+				}
+			}
+		}
+
+		/// What the handler saw: each cause, and whether the failure had been logged by then.
+		#[derive(Default)]
+		struct Seen {
+			causes: Mutex<Vec<(FailStop, bool)>>,
+		}
+
+		fn node_with_recording_handler(
+			store: SharedBarrierTestStore,
+		) -> (crate::Node, EventHandler<Arc<Logger>>, Arc<Seen>) {
+			let seen = Arc::new(Seen::default());
+			let logged = Arc::new(AtomicBool::new(false));
+			let handler_seen = Arc::clone(&seen);
+			let handler_logged = Arc::clone(&logged);
+			let handler = Box::new(move |stop: &FailStop| {
+				let logged = handler_logged.load(Ordering::SeqCst);
+				handler_seen.causes.lock().unwrap().push((stop.clone(), logged));
+			});
+			let (node, event_handler) = node_and_event_handler_with_hooks(
+				store,
+				Some(handler),
+				Some(Arc::new(FailureLogged(logged))),
+			);
+			(node, event_handler, seen)
+		}
+
+		fn seed_pending(node: &crate::Node) {
+			let kind = PaymentKind::Bolt11 {
+				hash: hash(),
+				preimage: None,
+				secret: None,
+				counterparty_skimmed_fee_msat: None,
+			};
+			let details = PaymentDetails::new(
+				record_id(),
+				kind,
+				Some(5_000),
+				None,
+				PaymentDirection::Outbound,
+				PaymentStatus::Pending,
+			);
+			let stored = StoredPaymentDetails {
+				attempt: Some(0),
+				..StoredPaymentDetails::new_unemitted(details)
+			};
+			node.runtime.block_on(node.payment_store.insert_stored(stored)).unwrap();
+		}
+
+		fn sent() -> LdkEvent {
+			LdkEvent::PaymentSent {
+				payment_id: Some(record_id()),
+				payment_preimage: PREIMAGE,
+				payment_hash: hash(),
+				amount_msat: None,
+				fee_paid_msat: Some(7),
+				bolt12_invoice: None,
+			}
+		}
+
+		fn failed() -> LdkEvent {
+			LdkEvent::PaymentFailed {
+				payment_id: record_id(),
+				payment_hash: Some(hash()),
+				reason: Some(PaymentFailureReason::RecipientRejected),
+			}
+		}
+
+		fn status(node: &crate::Node) -> PaymentStatus {
+			node.payment(&record_id()).unwrap().unwrap().status
+		}
+
+		/// Fails the event's payment write as `fault` says, and checks the node fail-stops on it
+		/// once, before the failure is logged, and refuses the event's replay.
+		fn fail_stops_on(
+			event: LdkEvent, operation: FailStopOperation, after_commit: bool,
+			kind: lightning::io::ErrorKind,
+		) {
+			let store = SharedBarrierTestStore::new();
+			let (node, event_handler, seen) = node_with_recording_handler(store.clone());
+			seed_pending(&node);
+			*store.payment_write_error.lock().unwrap() = kind;
+			let flag = if after_commit {
+				&store.fail_payment_writes_after_commit
+			} else {
+				&store.fail_payment_writes
+			};
+			flag.store(true, Ordering::SeqCst);
+
+			assert!(node.runtime.block_on(event_handler.handle_event(event.clone())).is_err());
+			let stop = node.fail_stop().expect("the write's failure must fail-stop the node");
+			assert_eq!(stop.operation, operation);
+			assert_eq!(stop.payment_id, record_id());
+			assert!(matches!(stop.cause, FailStopCause::Io { kind: k, .. } if k == kind));
+			assert_eq!(*seen.causes.lock().unwrap(), vec![(stop, false)]);
+			assert_eq!(status(&node), PaymentStatus::Pending);
+
+			store.reset_faults();
+			assert!(node.runtime.block_on(event_handler.handle_event(event)).is_err());
+			assert_eq!(seen.causes.lock().unwrap().len(), 1);
+			assert_eq!(status(&node), PaymentStatus::Pending);
+		}
+
+		#[test]
+		fn a_failed_success_write_fail_stops_the_node_before_it_logs() {
+			for after_commit in [false, true] {
+				for kind in [lightning::io::ErrorKind::Other, lightning::io::ErrorKind::TimedOut] {
+					fail_stops_on(sent(), FailStopOperation::PaymentSentWrite, after_commit, kind);
+				}
+			}
+		}
+
+		#[test]
+		fn a_failed_failure_write_fail_stops_the_node_before_it_logs() {
+			for after_commit in [false, true] {
+				for kind in [lightning::io::ErrorKind::Other, lightning::io::ErrorKind::TimedOut] {
+					fail_stops_on(
+						failed(),
+						FailStopOperation::PaymentFailedWrite,
+						after_commit,
+						kind,
+					);
+				}
+			}
+		}
+
+		#[test]
+		fn a_dropped_success_write_fail_stops_the_node_as_cancelled() {
+			let store = SharedBarrierTestStore::new();
+			let (node, event_handler, seen) = node_with_recording_handler(store.clone());
+			seed_pending(&node);
+			let entered = Arc::new(tokio::sync::Notify::new());
+			let release = Arc::new(tokio::sync::Notify::new());
+			*store.payment_write_barrier.lock().unwrap() =
+				Some((Arc::clone(&entered), Arc::clone(&release)));
+
+			node.runtime.block_on(async {
+				tokio::select! {
+					_ = event_handler.handle_event(sent()) => panic!("the write was held"),
+					_ = entered.notified() => {},
+				}
+			});
+			let stop = node.fail_stop().expect("a dropped write must fail-stop the node");
+			assert_eq!(stop.operation, FailStopOperation::PaymentSentWrite);
+			assert_eq!(stop.cause, FailStopCause::Cancelled);
+			assert_eq!(*seen.causes.lock().unwrap(), vec![(stop, false)]);
+		}
+
+		#[test]
+		fn a_panicking_handler_on_the_event_path_still_stops_the_node() {
+			let store = SharedBarrierTestStore::new();
+			let handler = Box::new(|_: &FailStop| panic!("host handler panicked"));
+			let (node, event_handler) =
+				node_and_event_handler_with_hooks(store.clone(), Some(handler), None);
+			seed_pending(&node);
+			let (stopped, watch) = std::sync::mpsc::channel();
+			*node.fail_stop.hooks.stopped.lock().unwrap() = Some(stopped);
+			store.fail_payment_writes.store(true, Ordering::SeqCst);
+
+			assert!(node.runtime.block_on(event_handler.handle_event(sent())).is_err());
+			assert!(node.fail_stop().is_some());
+			watch.recv_timeout(std::time::Duration::from_secs(120)).unwrap();
+			assert!(!node.is_running.is_poisoned());
+			assert!(!node.status().is_running);
+		}
+
+		#[test]
+		fn a_fail_stopped_node_refuses_an_inbound_claim() {
+			let store = SharedBarrierTestStore::new();
+			let (node, event_handler, _) = node_with_recording_handler(store.clone());
+			seed_pending(&node);
+			store.fail_payment_writes.store(true, Ordering::SeqCst);
+			assert!(node.runtime.block_on(event_handler.handle_event(failed())).is_err());
+			store.reset_faults();
+
+			let preimage = PaymentPreimage([0x42; 32]);
+			let inbound_hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
+			let event = bolt11_claimable_event(
+				PaymentId([0x43; 32]),
+				inbound_hash,
+				Some(preimage),
+				PaymentSecret([0x44; 32]),
+				90_000,
+				None,
+				0,
+			);
+			let _ = node.channel_manager.get_and_clear_needs_persistence();
+			assert!(node.runtime.block_on(event_handler.handle_event(event)).is_err());
+			assert!(!node.channel_manager.get_and_clear_needs_persistence());
+			assert_eq!(node.payment(&PaymentId([0x43; 32])).unwrap(), None);
+		}
+
+		#[test]
+		fn a_claim_paused_past_the_entry_check_never_reaches_ldk_once_stopped() {
+			let store = SharedBarrierTestStore::new();
+			let (node, event_handler, _) = node_with_recording_handler(store.clone());
+			let preimage = PaymentPreimage([0x45; 32]);
+			let inbound_hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
+			let event = bolt11_claimable_event(
+				PaymentId([0x46; 32]),
+				inbound_hash,
+				Some(preimage),
+				PaymentSecret([0x47; 32]),
+				90_000,
+				None,
+				0,
+			);
+			let entered = Arc::new(tokio::sync::Notify::new());
+			let release = Arc::new(tokio::sync::Notify::new());
+			*store.index_write_barrier.lock().unwrap() =
+				Some((Arc::clone(&entered), Arc::clone(&release)));
+			let _ = node.channel_manager.get_and_clear_needs_persistence();
+
+			let handled = node.runtime.block_on(async {
+				let handling = event_handler.handle_event(event);
+				tokio::pin!(handling);
+				tokio::select! {
+					_ = &mut handling => panic!("the index write was held"),
+					_ = entered.notified() => {},
+				}
+				let error = lightning::io::Error::new(lightning::io::ErrorKind::Other, "injected");
+				let _ = node
+					.fail_stop
+					.arm(FailStopOperation::PaymentFailedWrite, record_id())
+					.observe::<()>(Err(error));
+				release.notify_one();
+				handling.await
+			});
+			assert!(handled.is_err());
+			assert!(!node.channel_manager.get_and_clear_needs_persistence());
+		}
 	}
 
 	mod attempts {

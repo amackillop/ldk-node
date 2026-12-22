@@ -14,6 +14,7 @@ use lightning::ln::channelmanager::PaymentId;
 
 use crate::config::Config;
 use crate::error::Error;
+use crate::fail_stop::FailStopCell;
 use crate::ffi::{maybe_map_fee_rate_opt, FfiFeeRate};
 use crate::logger::{log_info, LdkLogger, Logger};
 use crate::payment::ConfirmationStatus;
@@ -75,6 +76,7 @@ pub struct OnchainPayment {
 	channel_manager: Arc<ChannelManager>,
 	config: Arc<Config>,
 	is_running: Arc<RwLock<bool>>,
+	fail_stop: Arc<FailStopCell>,
 	runtime: Arc<Runtime>,
 	logger: Arc<Logger>,
 }
@@ -82,9 +84,10 @@ pub struct OnchainPayment {
 impl OnchainPayment {
 	pub(crate) fn new(
 		wallet: Arc<Wallet>, channel_manager: Arc<ChannelManager>, config: Arc<Config>,
-		is_running: Arc<RwLock<bool>>, runtime: Arc<Runtime>, logger: Arc<Logger>,
+		is_running: Arc<RwLock<bool>>, fail_stop: Arc<FailStopCell>, runtime: Arc<Runtime>,
+		logger: Arc<Logger>,
 	) -> Self {
-		Self { wallet, channel_manager, config, is_running, runtime, logger }
+		Self { wallet, channel_manager, config, is_running, fail_stop, runtime, logger }
 	}
 
 	pub(crate) async fn send_to_address_inner(
@@ -142,6 +145,7 @@ impl OnchainPayment {
 		&self, address: &bitcoin::Address, amount_sats: u64, fee_rate: Option<FfiFeeRate>,
 		min_confirmations: Option<u32>,
 	) -> Result<Txid, Error> {
+		self.fail_stop.admit()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -178,6 +182,7 @@ impl OnchainPayment {
 		&self, address: &bitcoin::Address, retain_reserves: bool, fee_rate: Option<FfiFeeRate>,
 		min_confirmations: Option<u32>,
 	) -> Result<Txid, Error> {
+		self.fail_stop.admit()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -250,6 +255,7 @@ impl OnchainPayment {
 	pub fn bump_fee_rbf(
 		&self, payment_id: PaymentId, fee_rate: Option<FfiFeeRate>,
 	) -> Result<Txid, Error> {
+		self.fail_stop.admit()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}

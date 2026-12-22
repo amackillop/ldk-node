@@ -27,6 +27,7 @@ use crate::data_store::{
 	DataStore, DataStorePage, DataStoreUpdateResult, KeepLeastRecentlyUsed, StorableObject,
 	StorableObjectId, StorableObjectUpdate, UpdatableObject,
 };
+use crate::fail_stop::{FailStopCell, FailStopOperation};
 use crate::logger::{LdkLogger, Logger};
 use crate::types::DynStore;
 use crate::{hex_utils, Error};
@@ -412,14 +413,15 @@ where
 			.map(|opt| opt.map(|stored| stored.details))
 	}
 
-	/// Like [`Self::mutate`], over the whole stored record, including its attempt.
-	pub(crate) async fn mutate_stored<F>(
-		&self, id: &PaymentId, f: F,
+	/// Like [`Self::mutate`], over the whole stored record, including its attempt, for a
+	/// payment-path write (J11).
+	pub(crate) async fn mutate_stored_guarded<F>(
+		&self, id: &PaymentId, fail_stop: &FailStopCell, operation: FailStopOperation, f: F,
 	) -> Result<Option<StoredPaymentDetails>, Error>
 	where
 		F: FnOnce(Option<&StoredPaymentDetails>) -> Option<StoredPaymentDetails>,
 	{
-		self.0.mutate(id, f).await
+		self.0.mutate_guarded(id, fail_stop, operation, *id, f).await
 	}
 
 	pub(crate) async fn remove(&self, id: &PaymentId) -> Result<(), Error> {
