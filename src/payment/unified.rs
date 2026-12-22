@@ -362,17 +362,21 @@ impl UnifiedPayment {
 				},
 				PaymentMethod::LightningBolt11(invoice) => {
 					self.fail_stop.admit()?;
-					let invoice_amount_msat = invoice.amount_milli_satoshis();
+					let resolved_msat =
+						resolved.ln_payment_amount().map(|amount| amount.milli_sats());
+					let dispatch = bolt11_dispatch(invoice.amount_milli_satoshis(), resolved_msat);
 					let invoice = maybe_wrap(invoice.clone());
-					// `send` refuses an amountless invoice before its duplicate check, and this
-					// arm would then fall back on chain after Lightning paid it.
-					let payment_result = match (invoice_amount_msat, resolved.ln_payment_amount()) {
-						(None, Some(amount)) => self.bolt11_invoice.send_using_amount(
-							&invoice,
-							amount.milli_sats(),
-							route_parameters,
-						),
-						_ => self.bolt11_invoice.send(&invoice, route_parameters),
+					let payment_result = match dispatch {
+						Bolt11Dispatch::AmountMissing => {
+							log_error!(self.logger, "Failed to send BOLT11 invoice: it carries no amount and none was given. Aborting the unified payment.");
+							return Err(Error::InvalidInvoice);
+						},
+						Bolt11Dispatch::InvoiceAmount => {
+							self.bolt11_invoice.send(&invoice, route_parameters)
+						},
+						Bolt11Dispatch::ResolvedAmount { amount_msat } => self
+							.bolt11_invoice
+							.send_using_amount(&invoice, amount_msat, route_parameters),
 					};
 
 					#[cfg(test)]
@@ -488,6 +492,27 @@ pub enum UnifiedPaymentResult {
 	},
 }
 
+/// How a unified payment sends its BOLT11 invoice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bolt11Dispatch {
+	/// Neither the invoice nor the instructions give an amount: refused without a fallback,
+	/// since `send` would refuse it before its duplicate check and the fallback could then pay
+	/// on chain what Lightning already paid.
+	AmountMissing,
+	/// The invoice's own amount, through `send`.
+	InvoiceAmount,
+	/// An amountless invoice, through `send_using_amount` with the instructions' amount.
+	ResolvedAmount { amount_msat: u64 },
+}
+
+fn bolt11_dispatch(invoice_msat: Option<u64>, resolved_msat: Option<u64>) -> Bolt11Dispatch {
+	match (invoice_msat, resolved_msat) {
+		(None, None) => Bolt11Dispatch::AmountMissing,
+		(None, Some(amount_msat)) => Bolt11Dispatch::ResolvedAmount { amount_msat },
+		(Some(_), _) => Bolt11Dispatch::InvoiceAmount,
+	}
+}
+
 fn format_uri(uri: bip21::Uri<NetworkChecked, Extras>) -> String {
 	let mut uri = format!("{:#}", uri);
 
@@ -585,7 +610,20 @@ mod tests {
 	use bitcoin::address::NetworkUnchecked;
 	use bitcoin::{Address, Network};
 
-	use super::{maybe_wrap, Amount, Bolt11Invoice, Extras, LdkOffer};
+	use super::{
+		bolt11_dispatch, maybe_wrap, Amount, Bolt11Dispatch, Bolt11Invoice, Extras, LdkOffer,
+	};
+
+	#[test]
+	fn an_amountless_invoice_with_no_amount_given_is_refused_without_a_fallback() {
+		assert_eq!(bolt11_dispatch(None, None), Bolt11Dispatch::AmountMissing);
+		assert_eq!(
+			bolt11_dispatch(None, Some(7_000)),
+			Bolt11Dispatch::ResolvedAmount { amount_msat: 7_000 }
+		);
+		assert_eq!(bolt11_dispatch(Some(5_000), None), Bolt11Dispatch::InvoiceAmount);
+		assert_eq!(bolt11_dispatch(Some(5_000), Some(7_000)), Bolt11Dispatch::InvoiceAmount);
+	}
 
 	#[test]
 	fn parse_uri() {
