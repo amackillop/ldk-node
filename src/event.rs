@@ -5638,6 +5638,19 @@ pub(crate) mod tests {
 			}
 		}
 
+		/// What the inner store holds under the key, past every fault. Only `NotFound` is absence.
+		pub(crate) async fn read_present(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+		) -> Option<Vec<u8>> {
+			match self.inner.read(primary_namespace, secondary_namespace, key).await {
+				Ok(bytes) => Some(bytes),
+				Err(e) if e.kind() == lightning::io::ErrorKind::NotFound => None,
+				Err(e) => {
+					panic!("reading {}/{}/{}: {}", primary_namespace, secondary_namespace, key, e)
+				},
+			}
+		}
+
 		/// Fails every `call` in `namespace` at `fault` until reset.
 		pub(crate) fn fail(&self, namespace: &str, call: KvCall, fault: Fault) {
 			self.faults.lock().unwrap().insert((namespace.to_string(), call), fault);
@@ -7741,19 +7754,18 @@ pub(crate) mod tests {
 			let key = hex_utils::to_string(&record_id().0);
 			let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
 			let record = runtime
-				.block_on(store.inner.read(
+				.block_on(store.read_present(
 					crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
 					crate::io::PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
 					&key,
 				))
-				.is_ok();
+				.is_some();
 			let tombstone = runtime
-				.block_on(store.inner.read(
+				.block_on(store.read_present(
 					OUTBOUND_TOMBSTONES_PRIMARY_NAMESPACE,
 					OUTBOUND_TOMBSTONES_SECONDARY_NAMESPACE,
 					&key,
 				))
-				.ok()
 				.map(|bytes| OutboundTombstone::read(&mut &bytes[..]).unwrap());
 			(record, tombstone)
 		}
@@ -8210,8 +8222,7 @@ pub(crate) mod tests {
 		) -> (Option<StoredPaymentDetails>, Option<u32>) {
 			let key = record_id().encode_to_hex_str();
 			let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-			let read =
-				|namespace: &str| runtime.block_on(store.inner.read(namespace, "", &key)).ok();
+			let read = |namespace: &str| runtime.block_on(store.read_present(namespace, "", &key));
 			let record =
 				read(PAYMENTS).map(|bytes| StoredPaymentDetails::read(&mut &bytes[..]).unwrap());
 			let entry = read(RESERVATIONS)

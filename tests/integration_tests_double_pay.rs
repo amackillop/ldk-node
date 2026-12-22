@@ -355,8 +355,13 @@ impl FaultyStore {
 		self.writes.lock().unwrap().get(&id).copied().unwrap_or(0)
 	}
 
+	/// Only `NotFound` is absence; any other error fails the test.
 	async fn read_raw(&self, primary_namespace: &str, key: &str) -> Option<Vec<u8>> {
-		KVStore::read(&*self.inner, primary_namespace, "", key).await.ok()
+		match KVStore::read(&*self.inner, primary_namespace, "", key).await {
+			Ok(bytes) => Some(bytes),
+			Err(e) if e.kind() == lightning::io::ErrorKind::NotFound => None,
+			Err(e) => panic!("reading {}/{}: {}", primary_namespace, key, e),
+		}
 	}
 
 	async fn write_raw(&self, primary_namespace: &str, key: &str, bytes: Vec<u8>) {
