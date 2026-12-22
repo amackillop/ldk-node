@@ -883,6 +883,7 @@ impl Node {
 			Arc::clone(&self.config),
 			Arc::clone(&self.pending_funding_fee_rates),
 			Arc::clone(&self.fail_stop),
+			self.background_processor_stop_sender.subscribe(),
 		));
 
 		if let Some(prober) = self.prober.clone() {
@@ -4201,6 +4202,46 @@ mod fail_stop_tests {
 			done.send(()).unwrap();
 		});
 		finished.recv_timeout(DEADLINE).expect("the self-stop deadlocked");
+	}
+
+	#[test]
+	fn an_event_queued_after_the_cause_never_holds_the_only_worker_from_the_self_stop() {
+		let (done, finished) = channel();
+		std::thread::spawn(move || {
+			let runtime = tokio::runtime::Builder::new_multi_thread()
+				.worker_threads(1)
+				.enable_all()
+				.build()
+				.unwrap();
+			let mut setup = Setup::new(140);
+			setup.handler = Some(Box::new(|_: &FailStop| {}));
+			setup.runtime = Some(runtime.handle().clone());
+			let (node, _) = setup.build();
+			let mut peer = Setup::new(142);
+			peer.listen = true;
+			let (peer, peer_address) = peer.build();
+			node.start().unwrap();
+			peer.start().unwrap();
+			node.connect(peer.node_id(), peer_address, false).unwrap();
+			node.bolt12_payment().initiate_refund(1_000, 3600, None, None, None).unwrap();
+			let payments = node.list_payments(None).unwrap().payments;
+			let [refund] = payments.as_slice() else { panic!("{:?}", payments) };
+			let release = gate_claim(&node);
+			let stopped = watch_stopped(&node);
+
+			// LDK queues PaymentFailed for the abandoned refund, which the handler now replays.
+			fail_a_write(&node.fail_stop);
+			node.channel_manager.abandon_payment(lightning::ln::channelmanager::PaymentId(
+				refund.id.0,
+			));
+			release.send(()).unwrap();
+			stopped.recv_timeout(DEADLINE).unwrap();
+			assert_eq!(node.next_event(), None);
+			assert_eq!(node.payment(&refund.id).unwrap().unwrap().status, crate::payment::PaymentStatus::Pending);
+			peer.stop().unwrap();
+			done.send(()).unwrap();
+		});
+		finished.recv_timeout(DEADLINE).expect("the self-stop never completed");
 	}
 
 	#[test]

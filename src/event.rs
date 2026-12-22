@@ -1129,6 +1129,8 @@ where
 	/// Why LDK Node refused an inbound payment, until LDK's `HTLCHandlingFailed` for it.
 	receive_failures: Mutex<HashMap<PaymentHash, PaymentReceiveFailureReason>>,
 	fail_stop: Arc<FailStopCell>,
+	/// Changes once the stop sequence tells the background processor to stop.
+	processor_stop: tokio::sync::watch::Receiver<()>,
 }
 
 impl<L: Deref + Clone + Sync + Send + 'static> EventHandler<L>
@@ -1212,7 +1214,7 @@ where
 		onion_messenger: Arc<OnionMessenger>, om_mailbox: Option<Arc<OnionMessageMailbox>>,
 		prober: Option<Arc<Prober>>, runtime: Arc<Runtime>, logger: L, config: Arc<Config>,
 		pending_funding_fee_rates: Arc<Mutex<HashMap<u128, FeeRate>>>,
-		fail_stop: Arc<FailStopCell>,
+		fail_stop: Arc<FailStopCell>, processor_stop: tokio::sync::watch::Receiver<()>,
 	) -> Self {
 		Self {
 			event_queue,
@@ -1242,6 +1244,7 @@ where
 			pending_funding_fee_rates,
 			receive_failures: Mutex::new(HashMap::new()),
 			fail_stop,
+			processor_stop,
 		}
 	}
 
@@ -1251,6 +1254,18 @@ where
 			return Err(ReplayEvent());
 		}
 		Ok(())
+	}
+
+	/// J11 for an event LDK hands over: once the node is fail-stopped, the event is replayed after
+	/// the background processor is told to stop.
+	async fn replay_once_processor_stops(&self) -> Result<(), ReplayEvent> {
+		if !self.fail_stop.is_set() {
+			return Ok(());
+		}
+		// LDK hands a replayed event straight back, so replaying at once spins the processor on
+		// its worker and starves the stop sequence, which signals only after its other waits.
+		let _ = self.processor_stop.clone().changed().await;
+		Err(ReplayEvent())
 	}
 
 	fn remove_peer_after_reconnect(&self, peer_info: PeerInfo, closed_channel_id: ChannelId) {
@@ -1613,7 +1628,7 @@ where
 	}
 
 	pub async fn handle_event(&self, event: LdkEvent) -> Result<(), ReplayEvent> {
-		self.refuse_if_fail_stopped()?;
+		self.replay_once_processor_stops().await?;
 		match event {
 			LdkEvent::FundingGenerationReady {
 				temporary_channel_id,
@@ -4352,6 +4367,7 @@ pub(crate) mod tests {
 			Arc::clone(&node.config),
 			Arc::clone(&node.pending_funding_fee_rates),
 			Arc::clone(&node.fail_stop),
+			node.background_processor_stop_sender.subscribe(),
 		);
 		(node, event_handler)
 	}
@@ -5805,6 +5821,7 @@ pub(crate) mod tests {
 			Arc::clone(&node.config),
 			Arc::clone(&node.pending_funding_fee_rates),
 			Arc::clone(&node.fail_stop),
+			node.background_processor_stop_sender.subscribe(),
 		);
 		(node, event_handler)
 	}

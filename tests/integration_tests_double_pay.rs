@@ -27,7 +27,7 @@ use common::{
 	setup_node, setup_node_with_store, InMemoryStore, TestConfig, TestNode, TestStoreType,
 };
 use electrsd::{corepc_node::Node as BitcoinD, ElectrsD};
-use ldk_node::payment::PaymentStatus;
+use ldk_node::payment::{FailureProvenance, PaymentStatus};
 use ldk_node::{Event, NodeError};
 use lightning::events::{ClosureReason, PaymentFailureReason};
 use lightning::io;
@@ -287,6 +287,8 @@ async fn a_held_send_survives_a_rebuild_and_settles_once() {
 /// What a [`FaultyStore`] does to a write it targets.
 #[derive(Clone)]
 enum Fault {
+	/// The write fails without reaching the store.
+	Fail,
 	/// The write signals its arrival, then waits while the pause is held.
 	Pause { arrived: Arc<Notify>, released: watch::Receiver<bool> },
 }
@@ -308,7 +310,7 @@ impl Paused {
 	}
 }
 
-/// A store around [`InMemoryStore`] that pauses the writes a test targets, and can be
+/// A store around [`InMemoryStore`] that fails or pauses the writes a test targets, and can be
 /// copied whole, as a crash would leave it.
 #[derive(Clone)]
 struct FaultyStore {
@@ -327,6 +329,12 @@ impl FaultyStore {
 		}
 	}
 
+	/// Fails every write to `targets` until [`Self::clear`].
+	fn fail(&self, targets: &[Target]) {
+		let mut faults = self.faults.lock().unwrap();
+		faults.extend(targets.iter().map(|target| (*target, Fault::Fail)));
+	}
+
 	/// Pauses every write to `targets` while the returned pause is held.
 	fn pause(&self, targets: &[Target]) -> Paused {
 		let arrived = Arc::new(Notify::new());
@@ -335,6 +343,11 @@ impl FaultyStore {
 		let mut faults = self.faults.lock().unwrap();
 		faults.extend(targets.iter().map(|target| (*target, fault.clone())));
 		Paused { arrived, _held: held }
+	}
+
+	/// Removes every fault; a write already paused stays paused.
+	fn clear(&self) {
+		self.faults.lock().unwrap().clear();
 	}
 
 	fn writes(&self, primary_namespace: &str, key: &str) -> usize {
@@ -396,6 +409,9 @@ impl KVStore for FaultyStore {
 		async move {
 			match (eager, fault) {
 				(Some(write), _) => write.await?,
+				(None, Some(Fault::Fail)) => {
+					return Err(io::Error::new(io::ErrorKind::Other, "injected write failure"))
+				},
 				(None, Some(Fault::Pause { arrived, mut released })) => {
 					arrived.notify_one();
 					if released.wait_for(|released| *released).await.is_err() {
@@ -524,6 +540,12 @@ async fn no_event_for(node: &TestNode, wait: Duration) {
 	}
 }
 
+/// Waits until the payer has stopped itself after a fail-stop.
+async fn fail_stopped(payer: &TestNode, logs: &CollectingLogWriter) {
+	assert!(logs.wait_for("Shutdown after a fail-stop complete.").await, "never fail-stopped");
+	assert!(payer.fail_stop().is_some());
+}
+
 async fn failure(payer: &TestNode, record_id: PaymentId) -> Option<PaymentFailureReason> {
 	match event_until(payer, |event| matches!(event, Event::PaymentFailed { .. })).await {
 		Event::PaymentFailed { payment_id, reason, .. } => {
@@ -640,6 +662,109 @@ async fn a_held_send_survives_a_stale_channel_manager() {
 		payer.bolt11_payment().send_using_amount(&invoice, AMOUNT_MSAT, None),
 		Err(NodeError::DuplicatePayment)
 	);
+	payer.stop().unwrap();
+	holder.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_send_fulfilled_before_its_event_was_handled_survives_a_stale_channel_manager() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let (payer, holder, store, config, logs) = faulty_payer_and_holder(&bitcoind, &electrsd).await;
+	let preimage = PaymentPreimage([0xb2; 32]);
+	let (hash, invoice) = held_invoice(&holder, preimage);
+	let record_id = PaymentId(hash.0);
+	let stale = store.read_raw(MANAGER.0, MANAGER.1.unwrap()).await.unwrap();
+
+	payer.bolt11_payment().send_using_amount(&invoice, AMOUNT_MSAT, None).unwrap();
+	let (inbound_id, _) = expect_payment_claimable_event!(holder, hash, AMOUNT_MSAT);
+	// PaymentSent's record write fails, so the payer stops before the event is handled.
+	store.fail(&[(PAYMENTS, None)]);
+	holder.bolt11_payment().claim_for_id(inbound_id, preimage).unwrap();
+	expect_payment_received_event!(holder, AMOUNT_MSAT);
+	fail_stopped(&payer, &logs).await;
+	assert_eq!(persisted(&store, &record_id).await, (Some(0), true));
+	drop(payer);
+	store.clear();
+	store.write_raw(MANAGER.0, MANAGER.1.unwrap(), stale).await;
+
+	// LDK queues PaymentSent on the fulfill without a monitor update holding the preimage, and the
+	// fail-stop cut the commitment dance short, so only the chain can settle the send now.
+	let payer = rebuild(&bitcoind, &electrsd, &config, &store);
+	match next_event(&payer).await {
+		Event::ChannelClosed { reason, .. } => {
+			assert_eq!(reason, Some(ClosureReason::OutdatedChannelManager))
+		},
+		other => panic!("unexpected event {:?}", other),
+	}
+	assert_eq!(payer.payment(&record_id).unwrap().unwrap().status, PaymentStatus::Pending);
+	assert_eq!(persisted(&store, &record_id).await, (Some(0), true));
+	assert_eq!(
+		payer.bolt11_payment().send_using_amount(&invoice, AMOUNT_MSAT, None),
+		Err(NodeError::DuplicatePayment)
+	);
+
+	// The holder claims the HTLC on chain with the preimage, which the payer's monitor then reads.
+	let settled = async {
+		loop {
+			generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+			holder.sync_wallets().unwrap();
+			payer.sync_wallets().unwrap();
+			if let Ok(event) =
+				tokio::time::timeout(Duration::from_secs(1), payer.next_event_async()).await
+			{
+				payer.event_handled().unwrap();
+				return event;
+			}
+		}
+	};
+	match tokio::time::timeout(Duration::from_secs(120), settled).await.expect("never settled") {
+		Event::PaymentSuccessful { payment_id, .. } => assert_eq!(payment_id, record_id),
+		other => panic!("unexpected event {:?}", other),
+	}
+	assert_eq!(payer.payment(&record_id).unwrap().unwrap().status, PaymentStatus::Succeeded);
+	assert_eq!(persisted(&store, &record_id).await, (Some(0), false));
+	assert_eq!(
+		payer.bolt11_payment().send_using_amount(&invoice, AMOUNT_MSAT, None),
+		Err(NodeError::DuplicatePayment)
+	);
+
+	payer.stop().unwrap();
+	holder.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_failure_ldk_queued_before_a_rebuild_is_emitted_after_r3_releases_the_attempt() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let (payer, holder, store, config, logs) = faulty_payer_and_holder(&bitcoind, &electrsd).await;
+	let preimage = PaymentPreimage([0xc1; 32]);
+	let (hash, invoice) = held_invoice(&holder, preimage);
+	let record_id = PaymentId(hash.0);
+	payer.bolt11_payment().send_using_amount(&invoice, AMOUNT_MSAT, None).unwrap();
+	let (inbound_id, _) = expect_payment_claimable_event!(holder, hash, AMOUNT_MSAT);
+
+	// LDK drops the attempt as it queues PaymentFailed, and r2's write never commits.
+	store.fail(&[(PAYMENTS, None)]);
+	holder.bolt11_payment().fail_for_id(inbound_id).unwrap();
+	fail_stopped(&payer, &logs).await;
+	assert_eq!(persisted(&store, &record_id).await, (Some(0), true));
+	drop(payer);
+	store.clear();
+
+	// r3 releases the attempt the restored manager does not list, then r2 replays LDK's event.
+	let payer = rebuild(&bitcoind, &electrsd, &config, &store);
+	assert_eq!(failure(&payer, record_id).await, None);
+	assert_eq!(failure(&payer, record_id).await, Some(PaymentFailureReason::RecipientRejected));
+	no_event_for(&payer, Duration::from_secs(5)).await;
+	let record = payer.payment_record(&record_id).unwrap().unwrap();
+	assert_eq!(record.details.status, PaymentStatus::Failed);
+	assert_eq!(
+		record.failure,
+		Some(FailureProvenance::Recorded(Some(PaymentFailureReason::RecipientRejected)))
+	);
+	assert_eq!(persisted(&store, &record_id).await, (Some(0), false));
+	payer.bolt11_payment().send_using_amount(&invoice, AMOUNT_MSAT, None).unwrap();
+	assert_eq!(persisted(&store, &record_id).await, (Some(1), true));
+
 	payer.stop().unwrap();
 	holder.stop().unwrap();
 }
