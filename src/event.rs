@@ -1421,8 +1421,8 @@ where
 	}
 
 	/// Finds the key of the outbound Lightning record an outbound payment event is about: the
-	/// event's own ID, else `PaymentId(hash)`, since attempts after the first hand off IDs of
-	/// their own.
+	/// event's own ID, else `PaymentId(hash)`, since a BOLT11 or spontaneous attempt from 1 on
+	/// hands off an ID of its own.
 	async fn locate_outbound(
 		&self, event_id: PaymentId, hash: Option<PaymentHash>,
 	) -> Result<Located, Error> {
