@@ -38,10 +38,11 @@ use crate::ffi::{maybe_deref, maybe_wrap};
 use crate::liquidity::client::lsps2::state::LeaseCacheTargetId;
 use crate::liquidity::LiquiditySource;
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
+use crate::payment::reservation::Reservations;
 use crate::payment::store::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
 use crate::payment::validate::check_offer;
 use crate::runtime::Runtime;
-use crate::types::{ChannelManager, KeysManager, PaymentStore};
+use crate::types::{ChannelManager, KeysManager};
 
 #[cfg(not(feature = "uniffi"))]
 type Bolt12Invoice = lightning::offers::invoice::Bolt12Invoice;
@@ -106,7 +107,7 @@ pub struct Bolt12Payment {
 	liquidity_source: Arc<LiquiditySource<Arc<Logger>>>,
 	connection_manager: Arc<ConnectionManager<Arc<Logger>>>,
 	keys_manager: Arc<KeysManager>,
-	payment_store: Arc<PaymentStore>,
+	reservations: Arc<Reservations>,
 	config: Arc<Config>,
 	is_running: Arc<RwLock<bool>>,
 	fail_stop: Arc<FailStopCell>,
@@ -119,7 +120,7 @@ impl Bolt12Payment {
 		runtime: Arc<Runtime>, channel_manager: Arc<ChannelManager>,
 		liquidity_source: Arc<LiquiditySource<Arc<Logger>>>,
 		connection_manager: Arc<ConnectionManager<Arc<Logger>>>, keys_manager: Arc<KeysManager>,
-		payment_store: Arc<PaymentStore>, config: Arc<Config>, is_running: Arc<RwLock<bool>>,
+		reservations: Arc<Reservations>, config: Arc<Config>, is_running: Arc<RwLock<bool>>,
 		fail_stop: Arc<FailStopCell>, logger: Arc<Logger>,
 		async_payments_role: Option<AsyncPaymentsRole>,
 	) -> Self {
@@ -129,7 +130,7 @@ impl Bolt12Payment {
 			liquidity_source,
 			connection_manager,
 			keys_manager,
-			payment_store,
+			reservations,
 			config,
 			is_running,
 			fail_stop,
@@ -177,6 +178,28 @@ impl Bolt12Payment {
 		}
 		self.check_offer(&offer, Some(amount_msat), quantity)?;
 
+		let kind = PaymentKind::Bolt12Offer {
+			hash: None,
+			preimage: None,
+			secret: None,
+			counterparty_skimmed_fee_msat: None,
+			offer_id: offer.id(),
+			payer_note: payer_note.clone().map(UntrustedString),
+			quantity,
+		};
+		let record = PaymentDetails::new(
+			payment_id,
+			kind,
+			Some(amount_msat),
+			None,
+			PaymentDirection::Outbound,
+			PaymentStatus::Pending,
+		);
+		let attempt = self.runtime.block_on(self.reservations.reserve(record, None, None))?;
+		self.runtime.block_on(self.reservations.admit_hand_off())?;
+
+		self.check_offer(&offer, Some(amount_msat), quantity)?;
+
 		let params = OptionalOfferPaymentParams {
 			payer_note: payer_note.clone(),
 			retry_strategy,
@@ -207,57 +230,25 @@ impl Bolt12Payment {
 					amount_msat,
 					payee_pubkey
 				);
-
-				let kind = PaymentKind::Bolt12Offer {
-					hash: None,
-					preimage: None,
-					secret: None,
-					counterparty_skimmed_fee_msat: None,
-					offer_id: offer.id(),
-					payer_note: payer_note.map(UntrustedString),
-					quantity,
-				};
-				let payment = PaymentDetails::new(
-					payment_id,
-					kind,
-					Some(amount_msat),
-					None,
-					PaymentDirection::Outbound,
-					PaymentStatus::Pending,
-				);
-				self.runtime.block_on(self.payment_store.insert_attempt(payment, 0))?;
-
 				Ok(payment_id)
+			},
+			Err(Bolt12SemanticError::DuplicatePaymentId) => {
+				log_error!(self.logger, "Failed to send payment: LDK already knows its ID");
+				Err(self
+					.runtime
+					.block_on(self.reservations.end_duplicate_hand_off(payment_id, attempt)))
 			},
 			Err(e) => {
 				log_error!(self.logger, "Failed to send payment: {:?}", e);
-				match e {
-					Bolt12SemanticError::DuplicatePaymentId => Err(Error::DuplicatePayment),
+				let error = match e {
 					Bolt12SemanticError::InvalidQuantity
 					| Bolt12SemanticError::MissingQuantity
-					| Bolt12SemanticError::UnexpectedQuantity => Err(Error::InvalidQuantity),
-					_ => {
-						let kind = PaymentKind::Bolt12Offer {
-							hash: None,
-							preimage: None,
-							secret: None,
-							counterparty_skimmed_fee_msat: None,
-							offer_id: offer.id(),
-							payer_note: payer_note.map(UntrustedString),
-							quantity,
-						};
-						let payment = PaymentDetails::new(
-							payment_id,
-							kind,
-							Some(amount_msat),
-							None,
-							PaymentDirection::Outbound,
-							PaymentStatus::Failed,
-						);
-						self.runtime.block_on(self.payment_store.insert_attempt(payment, 0))?;
-						Err(Error::PaymentSendingFailed)
-					},
-				}
+					| Bolt12SemanticError::UnexpectedQuantity => Error::InvalidQuantity,
+					_ => Error::PaymentSendingFailed,
+				};
+				Err(self
+					.runtime
+					.block_on(self.reservations.roll_back(payment_id, attempt, None, None, error)))
 			},
 		}
 	}
@@ -400,6 +391,28 @@ impl Bolt12Payment {
 		};
 		self.check_offer(&offer, None, quantity)?;
 
+		let kind = PaymentKind::Bolt12Offer {
+			hash: None,
+			preimage: None,
+			secret: None,
+			counterparty_skimmed_fee_msat: None,
+			offer_id: offer.id(),
+			payer_note: payer_note.clone().map(UntrustedString),
+			quantity,
+		};
+		let record = PaymentDetails::new(
+			payment_id,
+			kind,
+			Some(payment_amount_msat),
+			None,
+			PaymentDirection::Outbound,
+			PaymentStatus::Pending,
+		);
+		let attempt = self.runtime.block_on(self.reservations.reserve(record, None, None))?;
+		self.runtime.block_on(self.reservations.admit_hand_off())?;
+
+		self.check_offer(&offer, None, quantity)?;
+
 		let params = OptionalOfferPaymentParams {
 			payer_note: payer_note.clone(),
 			retry_strategy,
@@ -421,57 +434,25 @@ impl Bolt12Payment {
 					payment_amount_msat,
 					payee_pubkey
 				);
-
-				let kind = PaymentKind::Bolt12Offer {
-					hash: None,
-					preimage: None,
-					secret: None,
-					counterparty_skimmed_fee_msat: None,
-					offer_id: offer.id(),
-					payer_note: payer_note.map(UntrustedString),
-					quantity,
-				};
-				let payment = PaymentDetails::new(
-					payment_id,
-					kind,
-					Some(payment_amount_msat),
-					None,
-					PaymentDirection::Outbound,
-					PaymentStatus::Pending,
-				);
-				self.runtime.block_on(self.payment_store.insert_attempt(payment, 0))?;
-
 				Ok(payment_id)
 			},
+			Err(Bolt12SemanticError::DuplicatePaymentId) => {
+				log_error!(self.logger, "Failed to send payment: LDK already knows its ID");
+				Err(self
+					.runtime
+					.block_on(self.reservations.end_duplicate_hand_off(payment_id, attempt)))
+			},
 			Err(e) => {
-				log_error!(self.logger, "Failed to send invoice request: {:?}", e);
-				match e {
-					Bolt12SemanticError::DuplicatePaymentId => Err(Error::DuplicatePayment),
+				log_error!(self.logger, "Failed to send payment: {:?}", e);
+				let error = match e {
 					Bolt12SemanticError::InvalidQuantity
 					| Bolt12SemanticError::MissingQuantity
-					| Bolt12SemanticError::UnexpectedQuantity => Err(Error::InvalidQuantity),
-					_ => {
-						let kind = PaymentKind::Bolt12Offer {
-							hash: None,
-							preimage: None,
-							secret: None,
-							counterparty_skimmed_fee_msat: None,
-							offer_id: offer.id(),
-							payer_note: payer_note.map(UntrustedString),
-							quantity,
-						};
-						let payment = PaymentDetails::new(
-							payment_id,
-							kind,
-							Some(payment_amount_msat),
-							None,
-							PaymentDirection::Outbound,
-							PaymentStatus::Failed,
-						);
-						self.runtime.block_on(self.payment_store.insert_attempt(payment, 0))?;
-						Err(Error::InvoiceRequestCreationFailed)
-					},
-				}
+					| Bolt12SemanticError::UnexpectedQuantity => Error::InvalidQuantity,
+					_ => Error::InvoiceRequestCreationFailed,
+				};
+				Err(self
+					.runtime
+					.block_on(self.reservations.roll_back(payment_id, attempt, None, None, error)))
 			},
 		}
 	}
@@ -687,19 +668,53 @@ impl Bolt12Payment {
 		let route_parameters =
 			route_parameters.or(self.config.route_parameters).unwrap_or_default();
 
-		let mut refund_builder = self
-			.channel_manager
-			.create_refund_builder(
-				amount_msat,
-				absolute_expiry,
-				payment_id,
-				retry_strategy,
-				route_parameters,
-			)
-			.map_err(|e| {
+		let kind = PaymentKind::Bolt12Refund {
+			hash: None,
+			preimage: None,
+			secret: None,
+			payer_note: payer_note.clone().map(UntrustedString),
+			quantity,
+		};
+		let record = PaymentDetails::new(
+			payment_id,
+			kind,
+			Some(amount_msat),
+			None,
+			PaymentDirection::Outbound,
+			PaymentStatus::Pending,
+		);
+		let attempt = self.runtime.block_on(self.reservations.reserve(record, None, None))?;
+		self.runtime.block_on(self.reservations.admit_hand_off())?;
+
+		let refund_builder = self.channel_manager.create_refund_builder(
+			amount_msat,
+			absolute_expiry,
+			payment_id,
+			retry_strategy,
+			route_parameters,
+		);
+		let mut refund_builder = match refund_builder {
+			Ok(refund_builder) => refund_builder,
+			Err(Bolt12SemanticError::DuplicatePaymentId) => {
+				log_error!(
+					self.logger,
+					"Failed to create refund builder: LDK already knows its ID"
+				);
+				return Err(self
+					.runtime
+					.block_on(self.reservations.end_duplicate_hand_off(payment_id, attempt)));
+			},
+			Err(e) => {
 				log_error!(self.logger, "Failed to create refund builder: {:?}", e);
-				Error::RefundCreationFailed
-			})?;
+				return Err(self.runtime.block_on(self.reservations.roll_back(
+					payment_id,
+					attempt,
+					None,
+					None,
+					Error::RefundCreationFailed,
+				)));
+			},
+		};
 
 		if let Some(qty) = quantity {
 			refund_builder = refund_builder.quantity(qty);
@@ -715,24 +730,6 @@ impl Bolt12Payment {
 		})?;
 
 		log_info!(self.logger, "Offering refund of {}msat", amount_msat);
-
-		let kind = PaymentKind::Bolt12Refund {
-			hash: None,
-			preimage: None,
-			secret: None,
-			payer_note: payer_note.map(|note| UntrustedString(note)),
-			quantity,
-		};
-		let payment = PaymentDetails::new(
-			payment_id,
-			kind,
-			Some(amount_msat),
-			None,
-			PaymentDirection::Outbound,
-			PaymentStatus::Pending,
-		);
-
-		self.runtime.block_on(self.payment_store.insert_attempt(payment, 0))?;
 
 		Ok(maybe_wrap(refund))
 	}

@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::{BlockHash, Txid};
-use lightning::ln::channelmanager::PaymentId;
+use lightning::ln::channelmanager::{PaymentId, RecentPaymentDetails};
 use lightning::ln::msgs::DecodeError;
 use lightning::ln::types::ChannelId;
 use lightning::offers::offer::OfferId;
@@ -30,6 +30,10 @@ use crate::data_store::{
 use crate::fail_stop::{FailStopCell, FailStopOperation};
 use crate::logger::{LdkLogger, Logger};
 use crate::payment::attempt::{plan_removal, RemovalPlan};
+use crate::payment::reservation::{
+	decide_reserve, listed_for, may_end, Ended, RepairTemplate, ReservationIndex, ReserveDecision,
+	ReserveOutcome,
+};
 use crate::payment::tombstone::TombstoneStore;
 use crate::types::DynStore;
 use crate::{hex_utils, Error};
@@ -372,14 +376,6 @@ where
 		Ok(())
 	}
 
-	/// Stores the outbound Lightning `details` as attempt `attempt`, overwriting any record under
-	/// its ID.
-	pub(crate) async fn insert_attempt(
-		&self, details: PaymentDetails, attempt: u32,
-	) -> Result<(), Error> {
-		self.0.insert(StoredPaymentDetails::new_attempt(details, attempt)).await
-	}
-
 	pub(crate) async fn insert_stored(&self, stored: StoredPaymentDetails) -> Result<(), Error> {
 		self.0.insert(stored).await
 	}
@@ -428,6 +424,97 @@ where
 
 	pub(crate) async fn remove(&self, id: &PaymentId) -> Result<(), Error> {
 		self.0.remove(id).await
+	}
+
+	#[cfg(test)]
+	pub(crate) fn lock_requests(&self) -> usize {
+		self.0.lock_requests()
+	}
+
+	/// Reserves the template record's key for a new attempt, deciding and writing under the
+	/// mutation lock (J2): the index entry, then the Pending record (J1). `recent` is LDK's
+	/// `list_recent_payments`, read under the lock for J9 when `hash` is given.
+	pub(crate) async fn reserve<R: FnOnce() -> Vec<RecentPaymentDetails>>(
+		&self, template: &RepairTemplate, hash: Option<PaymentHash>,
+		tombstones: &TombstoneStore<L>, index: &ReservationIndex<L>, fail_stop: &FailStopCell,
+		recent: R,
+	) -> Result<ReserveOutcome, Error> {
+		let id = template.record.id;
+		let mut outcome = None;
+		let outcome_ref = &mut outcome;
+		self.0
+			.mutate_with_guarded(&id, fail_stop, id, |current| async move {
+				let removed = tombstones.get(&id).await?;
+				let listed = hash.map(|hash| listed_for(&recent(), &hash)).unwrap_or_default();
+				let decision = decide_reserve(
+					current.as_ref(),
+					removed.as_ref(),
+					&listed,
+					hash.as_ref(),
+					template,
+				);
+				match decision {
+					ReserveDecision::Refuse(refusal) => {
+						*outcome_ref = Some(ReserveOutcome::Refused(refusal));
+						Ok(None)
+					},
+					ReserveDecision::Repair { record } => {
+						let attempt = record.attempt.unwrap_or(0);
+						*outcome_ref = Some(ReserveOutcome::Repaired { attempt });
+						Ok(Some((record, FailStopOperation::RepairWrite)))
+					},
+					ReserveDecision::Reserve { attempt } => {
+						index.open(id, attempt, fail_stop).await?;
+						*outcome_ref = Some(ReserveOutcome::Reserved { attempt });
+						let record =
+							StoredPaymentDetails::new_attempt(template.record.clone(), attempt);
+						Ok(Some((record, FailStopOperation::ReserveWrite)))
+					},
+				}
+			})
+			.await?;
+		Ok(outcome.expect("the reserve closure ran"))
+	}
+
+	/// Writes Failed over the record only while it is Pending at `attempt` (r1), and returns
+	/// whether it did. A payment-path write (J11).
+	pub(crate) async fn roll_back(
+		&self, id: &PaymentId, attempt: u32, fail_stop: &FailStopCell,
+	) -> Result<bool, Error> {
+		let written = self
+			.0
+			.mutate_guarded(id, fail_stop, FailStopOperation::RollbackWrite, *id, |current| {
+				let current = current?;
+				let pending_at_attempt = current.details.status == PaymentStatus::Pending
+					&& current.attempt == Some(attempt);
+				pending_at_attempt.then(|| {
+					let mut failed = current.clone();
+					failed.details.status = PaymentStatus::Failed;
+					failed
+				})
+			})
+			.await?;
+		Ok(written.is_some())
+	}
+
+	/// Removes the index entry for `attempt` while the record under `id`, read under the mutation
+	/// lock, is in the state `ended` names (J10). Writes nothing to the record, and returns
+	/// whether it removed the entry.
+	pub(crate) async fn end_reservation(
+		&self, id: &PaymentId, attempt: u32, ended: Ended, index: &ReservationIndex<L>,
+		fail_stop: &FailStopCell,
+	) -> Result<bool, Error> {
+		let mut removed = false;
+		let removed_ref = &mut removed;
+		self.0
+			.mutate_with(id, |current| async move {
+				if may_end(current.as_ref(), attempt, ended) {
+					*removed_ref = index.close(*id, attempt, fail_stop).await?;
+				}
+				Ok(None)
+			})
+			.await?;
+		Ok(removed)
 	}
 
 	/// Removes the record under `id`. A finished outbound Lightning send leaves its tombstone,

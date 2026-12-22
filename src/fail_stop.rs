@@ -24,12 +24,23 @@ use crate::Error;
 /// The payment-path store call that failed or was abandoned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailStopOperation {
+	/// The delete of a reservation's index entry when its send ends.
+	IndexRemoval,
+	/// The write of a reservation's index entry, before its record.
+	IndexWrite,
 	/// The write that records a send's attempt as failed after LDK reported it.
 	PaymentFailedWrite,
 	/// The write that records a send as succeeded after LDK reported it.
 	PaymentSentWrite,
 	/// A removal's delete of a send's record, after its tombstone was written.
 	RecordDelete,
+	/// The write that records as succeeded a send LDK lists as fulfilled but the record does
+	/// not show.
+	RepairWrite,
+	/// The write of a reservation's Pending record, before its hand-off.
+	ReserveWrite,
+	/// The write that records as failed an attempt LDK refused at its hand-off.
+	RollbackWrite,
 	/// A removal's write of a send's tombstone.
 	TombstoneWrite,
 }
@@ -62,9 +73,14 @@ pub struct FailStop {
 impl fmt::Display for FailStopOperation {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		let name = match self {
+			Self::IndexRemoval => "reservation index removal",
+			Self::IndexWrite => "reservation index write",
 			Self::PaymentFailedWrite => "payment failure write",
 			Self::PaymentSentWrite => "payment success write",
 			Self::RecordDelete => "payment record delete",
+			Self::RepairWrite => "payment repair write",
+			Self::ReserveWrite => "reservation write",
+			Self::RollbackWrite => "rollback write",
 			Self::TombstoneWrite => "tombstone write",
 		};
 		f.write_str(name)
@@ -136,6 +152,27 @@ pub(crate) struct TestHooks {
 	pub(crate) stopped: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
 	/// Sets the cause after a unified send's method returns, as a failure inside it would.
 	pub(crate) fail_after_unified_method: std::sync::atomic::AtomicBool,
+	/// Passed by a send after its reserve, before its last admission check.
+	pub(crate) after_reserve: std::sync::Mutex<Option<Gate>>,
+	/// Passed by a send, a release or `PaymentSent` before it ends its reservation.
+	pub(crate) before_end_reservation: std::sync::Mutex<Option<Gate>>,
+	/// Counts the sends handed to LDK.
+	pub(crate) hand_offs: std::sync::atomic::AtomicUsize,
+}
+
+/// A pause: notified on arrival, then waits to be released.
+#[cfg(test)]
+pub(crate) type Gate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
+#[cfg(test)]
+impl TestHooks {
+	pub(crate) async fn pass(gate: &std::sync::Mutex<Option<Gate>>) {
+		let gate = gate.lock().expect("lock").take();
+		if let Some((arrived, release)) = gate {
+			arrived.notify_one();
+			release.notified().await;
+		}
+	}
 }
 
 impl FailStopCell {

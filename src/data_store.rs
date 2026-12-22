@@ -324,6 +324,9 @@ where
 	kv_store: Arc<DynStore>,
 	logger: L,
 	cache_policy: PhantomData<P>,
+	/// Counts the reads and guarded mutations that asked for the mutation lock.
+	#[cfg(test)]
+	lock_requests: std::sync::atomic::AtomicUsize,
 }
 
 impl<SO: StorableObject, L: Deref, P: CachePolicy> DataStore<SO, L, P>
@@ -352,7 +355,14 @@ where
 			kv_store,
 			logger,
 			cache_policy: PhantomData,
+			#[cfg(test)]
+			lock_requests: std::sync::atomic::AtomicUsize::new(0),
 		}
+	}
+
+	#[cfg(test)]
+	pub(crate) fn lock_requests(&self) -> usize {
+		self.lock_requests.load(std::sync::atomic::Ordering::SeqCst)
 	}
 
 	/// Stores `object`, overwriting any object previously stored under the same id.
@@ -441,6 +451,8 @@ where
 
 	/// Returns the object stored under `id`, if any.
 	pub(crate) async fn get(&self, id: &SO::Id) -> Result<Option<SO>, Error> {
+		#[cfg(test)]
+		self.lock_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 		let _guard = self.mutation_lock.read().await;
 		self.lookup(id).await
 	}
@@ -496,6 +508,8 @@ where
 		F: FnOnce(SO) -> Fut,
 		Fut: Future<Output = Result<Removal, Error>>,
 	{
+		#[cfg(test)]
+		self.lock_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 		let _guard = self.mutation_lock.write().await;
 		let Some(current) = self.lookup(id).await? else {
 			return Ok(false);
@@ -550,14 +564,32 @@ where
 		&self, id: &SO::Id, fail_stop: &FailStopCell, operation: FailStopOperation,
 		payment_id: PaymentId, f: F,
 	) -> Result<Option<SO>, Error> {
+		self.mutate_with_guarded(id, fail_stop, payment_id, |current| async move {
+			Ok(f(current.as_ref()).map(|object| (object, operation)))
+		})
+		.await
+	}
+
+	/// Like [`Self::mutate_with`], for a payment-path write (J11): refused with
+	/// [`Error::FailStopped`] once `fail_stop` is set, checked under the mutation lock, and its
+	/// write is guarded for the operation `f` names, on `payment_id`.
+	pub(crate) async fn mutate_with_guarded<F, Fut>(
+		&self, id: &SO::Id, fail_stop: &FailStopCell, payment_id: PaymentId, f: F,
+	) -> Result<Option<SO>, Error>
+	where
+		F: FnOnce(Option<SO>) -> Fut,
+		Fut: Future<Output = Result<Option<(SO, FailStopOperation)>, Error>>,
+	{
+		#[cfg(test)]
+		self.lock_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 		let _guard = self.mutation_lock.write().await;
 		if fail_stop.is_set() {
 			return Err(Error::FailStopped);
 		}
 
 		let current = self.lookup(id).await?;
-		let new_object = match f(current.as_ref()) {
-			Some(new_object) => new_object,
+		let (new_object, operation) = match f(current).await? {
+			Some(written) => written,
 			None => return Ok(None),
 		};
 		debug_assert!(new_object.id() == *id, "mutate closure must not change the object's id");
@@ -569,6 +601,48 @@ where
 		self.persist_encoded_guarded(store_key, data, Some(armed)).await?;
 		self.cache.lock().expect("lock").insert(new_object.id(), new_object.clone());
 		Ok(Some(new_object))
+	}
+
+	/// Like [`Self::remove_if`], for a payment-path delete (J11): refused with
+	/// [`Error::FailStopped`] once `fail_stop` is set, checked under the mutation lock, and its
+	/// delete is guarded for `operation` on `payment_id`.
+	pub(crate) async fn remove_if_guarded<F: FnOnce(&SO) -> bool>(
+		&self, id: &SO::Id, fail_stop: &FailStopCell, operation: FailStopOperation,
+		payment_id: PaymentId, predicate: F,
+	) -> Result<bool, Error> {
+		let _guard = self.mutation_lock.write().await;
+		if fail_stop.is_set() {
+			return Err(Error::FailStopped);
+		}
+
+		match self.lookup(id).await? {
+			Some(object) if predicate(&object) => {},
+			_ => return Ok(false),
+		}
+
+		let store_key = id.encode_to_hex_str();
+		let armed = fail_stop.arm(operation, payment_id);
+		let removed = KVStore::remove(
+			&*self.kv_store,
+			&self.primary_namespace,
+			&self.secondary_namespace,
+			&store_key,
+			false,
+		)
+		.await;
+		armed.observe(removed).map_err(|e| {
+			log_error!(
+				self.logger,
+				"Removing object data for key {}/{}/{} failed due to: {}",
+				&self.primary_namespace,
+				&self.secondary_namespace,
+				store_key,
+				e
+			);
+			Error::PersistenceFailed
+		})?;
+		self.cache.lock().expect("lock").remove(id);
+		Ok(true)
 	}
 
 	/// Returns whether an object is stored under `id`.

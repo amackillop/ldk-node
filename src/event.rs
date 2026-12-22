@@ -65,6 +65,7 @@ use crate::payment::attempt::{
 };
 use crate::payment::forwarding_store::{ForwardRecord, ForwardingStore};
 use crate::payment::inbound_hash_index::InboundPaymentHashIndex;
+use crate::payment::reservation::Reservations;
 use crate::payment::store::{
 	Channel, PaymentDetails, PaymentDetailsUpdate, PaymentDirection, PaymentKind, PaymentStatus,
 	StoredPaymentDetails, TransactionType,
@@ -1112,6 +1113,7 @@ where
 	liquidity_source: Arc<LiquiditySource<Arc<Logger>>>,
 	payment_store: Arc<PaymentStore>,
 	tombstones: Arc<TombstoneStore>,
+	reservations: Arc<Reservations>,
 	inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
 	forwarding_store: Arc<ForwardingStore>,
 	peer_store: Arc<PeerStore<L>>,
@@ -1203,7 +1205,8 @@ where
 		connection_manager: Arc<ConnectionManager<L>>, output_sweeper: Arc<Sweeper>,
 		splice_watch: Arc<SpliceWatch>, network_graph: Arc<Graph>,
 		liquidity_source: Arc<LiquiditySource<Arc<Logger>>>, payment_store: Arc<PaymentStore>,
-		tombstones: Arc<TombstoneStore>, inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
+		tombstones: Arc<TombstoneStore>, reservations: Arc<Reservations>,
+		inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
 		forwarding_store: Arc<ForwardingStore>, peer_store: Arc<PeerStore<L>>,
 		keys_manager: Arc<KeysManager>, static_invoice_store: Option<StaticInvoiceStore>,
 		onion_messenger: Arc<OnionMessenger>, om_mailbox: Option<Arc<OnionMessageMailbox>>,
@@ -1224,6 +1227,7 @@ where
 			liquidity_source,
 			payment_store,
 			tombstones,
+			reservations,
 			inbound_payment_hash_index,
 			forwarding_store,
 			peer_store,
@@ -1418,6 +1422,21 @@ where
 		match locate(by_id.as_ref(), by_hash.as_ref()) {
 			Located::Absent => self.locate_removed(event_id, hash).await,
 			found => Ok(found),
+		}
+	}
+
+	/// Ends the reservation of a send whose event left its record at `attempt`, after the event
+	/// was published: a failure is logged and the event stays handled, as the node fail-stops
+	/// (J11) with the entry left open.
+	async fn end_released(&self, record_id: PaymentId, attempt: u32) {
+		if let Err(e) = self.reservations.end_released(record_id, attempt).await {
+			log_error!(
+				self.logger,
+				"Failed to end the reservation of payment {} at attempt {}: {}",
+				record_id,
+				attempt,
+				e
+			);
 		}
 	}
 
@@ -2522,6 +2541,7 @@ where
 
 				let mut binding = SuccessBinding::Absent;
 				let mut amount_msat = None;
+				let mut ended_attempt = None;
 				self.payment_store
 					.mutate_stored_guarded(
 						&record_id,
@@ -2532,6 +2552,7 @@ where
 							let current =
 								current.filter(|_| binding == SuccessBinding::Completes)?;
 							amount_msat = current.details.amount_msat;
+							ended_attempt = current.attempt;
 							let mut updated = current.clone();
 							let update = PaymentDetailsUpdate {
 								hash: Some(Some(payment_hash)),
@@ -2589,6 +2610,9 @@ where
 
 				match self.event_queue.add_event(event).await {
 					Ok(_) => {
+						if let Some(attempt) = ended_attempt {
+							self.end_released(record_id, attempt).await;
+						}
 						// Settling an outbound HTLC may free room for a deferred LSPS2 buy.
 						self.liquidity_source.lsps2_service().request_all_pending_buys_served();
 						return Ok(());
@@ -2626,6 +2650,7 @@ where
 				};
 
 				let mut binding = FailureBinding::Absent;
+				let mut ended_attempt = None;
 				self.payment_store
 					.mutate_stored_guarded(
 						&record_id,
@@ -2635,6 +2660,7 @@ where
 							binding = bind_failure(current, payment_id);
 							let current =
 								current.filter(|_| binding == FailureBinding::Releases)?;
+							ended_attempt = current.attempt;
 							let mut updated = current.clone();
 							let update = PaymentDetailsUpdate {
 								hash: Some(payment_hash),
@@ -2693,6 +2719,9 @@ where
 				let event = Event::PaymentFailed { payment_id: record_id, payment_hash, reason };
 				match self.event_queue.add_event(event).await {
 					Ok(_) => {
+						if let Some(attempt) = ended_attempt {
+							self.end_released(record_id, attempt).await;
+						}
 						// Failing an outbound HTLC may free room for a deferred LSPS2 buy.
 						self.liquidity_source.lsps2_service().request_all_pending_buys_served();
 						return Ok(());
@@ -4028,8 +4057,8 @@ fn direct_outpoints(outputs: &[SpendableOutputDescriptor]) -> Vec<(Txid, u32)> {
 }
 
 #[cfg(test)]
-mod tests {
-	use std::collections::VecDeque;
+pub(crate) mod tests {
+	use std::collections::{HashMap, VecDeque};
 	use std::pin::Pin;
 	use std::str::FromStr;
 	use std::sync::atomic::{AtomicU16, Ordering};
@@ -4303,6 +4332,7 @@ mod tests {
 			Arc::clone(&node.liquidity_source),
 			Arc::clone(&node.payment_store),
 			Arc::clone(&node.tombstones),
+			Arc::clone(&node.reservations),
 			Arc::clone(&node.inbound_payment_hash_index),
 			Arc::clone(&node.forwarding_store),
 			Arc::clone(&node.peer_store),
@@ -5438,16 +5468,34 @@ mod tests {
 		assert_eq!(read_queue.0, queue);
 	}
 
+	/// A KV call a test fails or pauses, by primary namespace.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+	pub(crate) enum KvCall {
+		Remove,
+		Write,
+	}
+
+	/// Where an injected failure lands relative to the call's commit.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	pub(crate) enum Fault {
+		AfterCommit,
+		BeforeCommit,
+	}
+
+	type Gates = Arc<Mutex<HashMap<(String, KvCall), crate::fail_stop::Gate>>>;
+
 	#[derive(Clone)]
-	struct SharedBarrierTestStore {
-		inner: Arc<InMemoryStore>,
+	pub(crate) struct SharedBarrierTestStore {
+		pub(crate) inner: Arc<InMemoryStore>,
+		faults: Arc<Mutex<HashMap<(String, KvCall), Fault>>>,
+		gates: Gates,
 		fail_index_writes: Arc<std::sync::atomic::AtomicBool>,
 		fail_index_writes_after_commit: Arc<std::sync::atomic::AtomicBool>,
-		fail_event_writes: Arc<std::sync::atomic::AtomicBool>,
-		fail_event_writes_after_commit: Arc<std::sync::atomic::AtomicBool>,
+		pub(crate) fail_event_writes: Arc<std::sync::atomic::AtomicBool>,
+		pub(crate) fail_event_writes_after_commit: Arc<std::sync::atomic::AtomicBool>,
 		fail_payment_writes: Arc<std::sync::atomic::AtomicBool>,
 		fail_payment_writes_after_commit: Arc<std::sync::atomic::AtomicBool>,
-		event_write_barrier:
+		pub(crate) event_write_barrier:
 			Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
 		index_write_barrier:
 			Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
@@ -5466,9 +5514,11 @@ mod tests {
 	}
 
 	impl SharedBarrierTestStore {
-		fn new() -> Self {
+		pub(crate) fn new() -> Self {
 			Self {
 				inner: Arc::new(InMemoryStore::new()),
+				faults: Arc::new(Mutex::new(HashMap::new())),
+				gates: Arc::new(Mutex::new(HashMap::new())),
 				fail_index_writes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
 				fail_index_writes_after_commit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
 				fail_event_writes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -5495,7 +5545,30 @@ mod tests {
 			}
 		}
 
-		fn reset_faults(&self) {
+		/// Fails every `call` in `namespace` at `fault` until reset.
+		pub(crate) fn fail(&self, namespace: &str, call: KvCall, fault: Fault) {
+			self.faults.lock().unwrap().insert((namespace.to_string(), call), fault);
+		}
+
+		/// Pauses the next `call` in `namespace` until the returned release is notified; the
+		/// first is notified on arrival.
+		pub(crate) fn gate(&self, namespace: &str, call: KvCall) -> crate::fail_stop::Gate {
+			let gate = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+			self.gates.lock().unwrap().insert((namespace.to_string(), call), gate.clone());
+			gate
+		}
+
+		fn injected(
+			&self, namespace: &str, call: KvCall,
+		) -> (Option<Fault>, Option<crate::fail_stop::Gate>) {
+			let key = (namespace.to_string(), call);
+			let fault = self.faults.lock().unwrap().get(&key).copied();
+			let gate = self.gates.lock().unwrap().remove(&key);
+			(fault, gate)
+		}
+
+		pub(crate) fn reset_faults(&self) {
+			self.faults.lock().unwrap().clear();
 			self.fail_index_writes.store(false, Ordering::SeqCst);
 			self.fail_index_writes_after_commit.store(false, Ordering::SeqCst);
 			self.fail_event_writes.store(false, Ordering::SeqCst);
@@ -5552,7 +5625,12 @@ mod tests {
 				|| (is_payments && self.fail_payment_writes_after_commit.load(Ordering::SeqCst))
 				|| (is_tombstones
 					&& self.fail_tombstone_writes_after_commit.load(Ordering::SeqCst));
-			let barrier = if is_tombstones {
+			let (fault, gate) = self.injected(primary_namespace, KvCall::Write);
+			let fail_before = fail_before || fault == Some(Fault::BeforeCommit);
+			let fail_after = fail_after || fault == Some(Fault::AfterCommit);
+			let barrier = if gate.is_some() {
+				gate
+			} else if is_tombstones {
 				self.tombstone_write_barrier.lock().expect("lock").take()
 			} else if is_events {
 				self.event_write_barrier.lock().expect("lock").take()
@@ -5599,7 +5677,12 @@ mod tests {
 			let fail_before = is_payments && self.fail_payment_removes.load(Ordering::SeqCst);
 			let fail_after =
 				is_payments && self.fail_payment_removes_after_commit.load(Ordering::SeqCst);
-			let barrier = if is_payments {
+			let (fault, gate) = self.injected(primary_namespace, KvCall::Remove);
+			let fail_before = fail_before || fault == Some(Fault::BeforeCommit);
+			let fail_after = fail_after || fault == Some(Fault::AfterCommit);
+			let barrier = if gate.is_some() {
+				gate
+			} else if is_payments {
 				self.payment_remove_barrier.lock().expect("lock").take()
 			} else {
 				None
@@ -5699,6 +5782,7 @@ mod tests {
 			Arc::clone(&node.liquidity_source),
 			Arc::clone(&node.payment_store),
 			Arc::clone(&node.tombstones),
+			Arc::clone(&node.reservations),
 			Arc::clone(&node.inbound_payment_hash_index),
 			Arc::clone(&node.forwarding_store),
 			Arc::clone(&node.peer_store),
@@ -7809,6 +7893,350 @@ mod tests {
 			let _ = node.channel_manager.get_and_clear_needs_persistence();
 			node.runtime.block_on(handler.handle_event(event)).unwrap();
 			assert!(node.channel_manager.get_and_clear_needs_persistence());
+		}
+	}
+
+	/// The reserve against what LDK lists (J9), and the end of a reservation from an event (J10).
+	mod reservations {
+		use bitcoin::hashes::sha256::Hash as Sha256;
+		use bitcoin::hashes::Hash;
+		use lightning::ln::channelmanager::RecentPaymentDetails;
+
+		use super::*;
+		use crate::data_store::StorableObjectId;
+		use crate::event::tests::{Fault, KvCall};
+		use crate::fail_stop::FailStopOperation;
+		use crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE as PAYMENTS;
+		use crate::payment::attempt::attempt_id;
+		use crate::payment::reservation::{
+			Ended, RepairTemplate, ReservationEntry, ReserveOutcome, ReserveRefusal,
+			OUTBOUND_RESERVATIONS_PRIMARY_NAMESPACE as RESERVATIONS,
+		};
+
+		const PREIMAGE: PaymentPreimage = PaymentPreimage([0x52; 32]);
+		const INVOICE_MSAT: u64 = 5_000;
+
+		fn hash() -> PaymentHash {
+			PaymentHash(Sha256::hash(&PREIMAGE.0).to_byte_array())
+		}
+
+		fn record_id() -> PaymentId {
+			PaymentId(hash().0)
+		}
+
+		fn kind() -> PaymentKind {
+			PaymentKind::Bolt11 {
+				hash: hash(),
+				preimage: None,
+				secret: None,
+				counterparty_skimmed_fee_msat: None,
+			}
+		}
+
+		fn details(status: PaymentStatus) -> PaymentDetails {
+			PaymentDetails::new(
+				record_id(),
+				kind(),
+				Some(INVOICE_MSAT),
+				None,
+				PaymentDirection::Outbound,
+				status,
+			)
+		}
+
+		fn seed(node: &crate::Node, status: PaymentStatus, attempt: Option<u32>) {
+			let stored = StoredPaymentDetails {
+				attempt,
+				..StoredPaymentDetails::new_unemitted(details(status))
+			};
+			node.runtime.block_on(node.payment_store.insert_stored(stored)).unwrap();
+		}
+
+		fn fulfilled(payment_id: PaymentId) -> RecentPaymentDetails {
+			RecentPaymentDetails::Fulfilled {
+				payment_id,
+				payment_hash: Some(hash()),
+				fee_paid_msat: Some(7),
+			}
+		}
+
+		fn reserve_with(
+			node: &crate::Node, invoice_amount_msat: Option<u64>, listed: Vec<RecentPaymentDetails>,
+		) -> Result<ReserveOutcome, Error> {
+			let template =
+				RepairTemplate { record: details(PaymentStatus::Pending), invoice_amount_msat };
+			node.runtime.block_on(node.payment_store.reserve(
+				&template,
+				Some(hash()),
+				&node.tombstones,
+				node.reservations.index(),
+				&node.fail_stop,
+				|| listed,
+			))
+		}
+
+		fn preimage(record: &StoredPaymentDetails) -> Option<PaymentPreimage> {
+			match record.details.kind {
+				PaymentKind::Bolt11 { preimage, .. } => preimage,
+				ref other => panic!("not BOLT11: {:?}", other),
+			}
+		}
+
+		fn reserve(
+			node: &crate::Node, listed: Vec<RecentPaymentDetails>,
+		) -> Result<ReserveOutcome, Error> {
+			reserve_with(node, Some(INVOICE_MSAT), listed)
+		}
+
+		/// The persisted record and entry, past every cache and lock.
+		fn persisted(
+			store: &SharedBarrierTestStore,
+		) -> (Option<StoredPaymentDetails>, Option<u32>) {
+			let key = record_id().encode_to_hex_str();
+			let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+			let read =
+				|namespace: &str| runtime.block_on(store.inner.read(namespace, "", &key)).ok();
+			let record =
+				read(PAYMENTS).map(|bytes| StoredPaymentDetails::read(&mut &bytes[..]).unwrap());
+			let entry = read(RESERVATIONS)
+				.map(|bytes| ReservationEntry::read(&mut &bytes[..]).unwrap().attempt);
+			(record, entry)
+		}
+
+		fn summary(
+			store: &SharedBarrierTestStore,
+		) -> (Option<(Option<u32>, PaymentStatus, Option<u64>)>, Option<u32>) {
+			let (record, entry) = persisted(store);
+			let record = record.map(|r| (r.attempt, r.details.status, r.details.fee_paid_msat));
+			(record, entry)
+		}
+
+		fn sent(payment_id: PaymentId) -> LdkEvent {
+			LdkEvent::PaymentSent {
+				payment_id: Some(payment_id),
+				payment_preimage: PREIMAGE,
+				payment_hash: hash(),
+				amount_msat: None,
+				fee_paid_msat: Some(7),
+				bolt12_invoice: None,
+			}
+		}
+
+		fn failed(payment_id: PaymentId) -> LdkEvent {
+			LdkEvent::PaymentFailed {
+				payment_id,
+				payment_hash: Some(hash()),
+				reason: Some(PaymentFailureReason::RecipientRejected),
+			}
+		}
+
+		fn events(node: &crate::Node) -> Vec<Event> {
+			std::iter::from_fn(|| {
+				let event = node.event_queue.next_event()?;
+				node.runtime.block_on(node.event_queue.event_handled()).unwrap();
+				Some(event)
+			})
+			.collect()
+		}
+
+		fn operation(node: &crate::Node) -> Option<FailStopOperation> {
+			node.fail_stop().map(|stop| stop.operation)
+		}
+
+		#[test]
+		fn a_success_ldk_still_lists_repairs_an_older_failed_record() {
+			let store = SharedBarrierTestStore::new();
+			let (node, _) = node_and_event_handler_with_store(store.clone());
+			seed(&node, PaymentStatus::Failed, None);
+			assert_eq!(
+				reserve(&node, vec![fulfilled(record_id())]),
+				Ok(ReserveOutcome::Repaired { attempt: 0 })
+			);
+			assert_eq!(summary(&store), (Some((Some(0), PaymentStatus::Succeeded, Some(7))), None));
+
+			// A record already Succeeded is left as it is.
+			assert_eq!(
+				reserve(&node, vec![fulfilled(record_id())]),
+				Ok(ReserveOutcome::Refused(ReserveRefusal::Attempt(
+					crate::payment::attempt::SendRefusal::InFlightOrSucceeded {
+						attempt: 0,
+						status: PaymentStatus::Succeeded,
+					}
+				)))
+			);
+			assert_eq!(summary(&store), (Some((Some(0), PaymentStatus::Succeeded, Some(7))), None));
+		}
+
+		#[test]
+		fn a_success_at_attempt_one_is_repaired_there_and_its_event_binds() {
+			let store = SharedBarrierTestStore::new();
+			let (node, handler) = node_and_event_handler_with_store(store.clone());
+			seed(&node, PaymentStatus::Failed, Some(1));
+			let one = attempt_id(&hash(), 1);
+			assert_eq!(
+				reserve(&node, vec![fulfilled(one)]),
+				Ok(ReserveOutcome::Repaired { attempt: 1 })
+			);
+			assert_eq!(summary(&store), (Some((Some(1), PaymentStatus::Succeeded, Some(7))), None));
+
+			node.runtime.block_on(handler.handle_event(sent(one))).unwrap();
+			let (record, _) = persisted(&store);
+			assert_eq!(preimage(&record.unwrap()), Some(PREIMAGE));
+		}
+
+		#[test]
+		fn a_lost_record_is_rebuilt_with_the_invoices_amount() {
+			for (amount, written) in [(Some(INVOICE_MSAT), Some(INVOICE_MSAT)), (None, None)] {
+				let store = SharedBarrierTestStore::new();
+				let (node, handler) = node_and_event_handler_with_store(store.clone());
+				assert_eq!(
+					reserve_with(&node, amount, vec![fulfilled(record_id())]),
+					Ok(ReserveOutcome::Repaired { attempt: 0 })
+				);
+				let (record, entry) = persisted(&store);
+				let record = record.unwrap();
+				assert_eq!(
+					(record.attempt, record.details.status, record.details.amount_msat, entry),
+					(Some(0), PaymentStatus::Succeeded, written, None)
+				);
+				assert_eq!(preimage(&record), None);
+
+				// Its replayed success is handled, and the payer is told.
+				node.runtime.block_on(handler.handle_event(sent(record_id()))).unwrap();
+				assert!(matches!(
+					events(&node).as_slice(),
+					[Event::PaymentSuccessful { payment_id, .. }] if *payment_id == record_id()
+				));
+			}
+		}
+
+		#[test]
+		fn a_hash_ldk_still_sends_refuses_and_writes_nothing() {
+			let store = SharedBarrierTestStore::new();
+			let (node, _) = node_and_event_handler_with_store(store.clone());
+			let pending = RecentPaymentDetails::Pending {
+				payment_id: record_id(),
+				payment_hash: hash(),
+				total_msat: INVOICE_MSAT,
+				pending_fee_msat: None,
+				is_probe: false,
+			};
+			assert_eq!(
+				reserve(&node, vec![pending]),
+				Ok(ReserveOutcome::Refused(ReserveRefusal::Unresolved { payment_id: record_id() }))
+			);
+			assert_eq!(summary(&store), (None, None));
+		}
+
+		#[test]
+		fn a_repair_whose_write_errors_fail_stops_the_node() {
+			for (fault, left) in [
+				(Fault::BeforeCommit, (None, PaymentStatus::Failed, None)),
+				(Fault::AfterCommit, (Some(0), PaymentStatus::Succeeded, Some(7))),
+			] {
+				let store = SharedBarrierTestStore::new();
+				let (node, handler) = node_and_event_handler_with_store(store.clone());
+				seed(&node, PaymentStatus::Failed, None);
+				store.fail(PAYMENTS, KvCall::Write, fault);
+				assert_eq!(
+					reserve(&node, vec![fulfilled(record_id())]),
+					Err(Error::PersistenceFailed)
+				);
+				assert_eq!(operation(&node), Some(FailStopOperation::RepairWrite));
+				store.reset_faults();
+				assert_eq!(summary(&store), (Some(left), None));
+
+				// The retry is refused before LDK is asked, with or without the listing.
+				assert_eq!(reserve(&node, vec![]), Err(Error::FailStopped));
+				assert_eq!(summary(&store), (Some(left), None));
+
+				// A late failure for attempt 0 is replayed, and changes nothing.
+				let late = node.runtime.block_on(handler.handle_event(failed(record_id())));
+				assert!(late.is_err());
+				assert_eq!(summary(&store), (Some(left), None));
+				assert!(events(&node).is_empty());
+			}
+		}
+
+		#[test]
+		fn a_payment_sent_ends_its_attempts_reservation() {
+			let store = SharedBarrierTestStore::new();
+			let (node, handler) = node_and_event_handler_with_store(store.clone());
+			assert_eq!(reserve(&node, vec![]), Ok(ReserveOutcome::Reserved { attempt: 0 }));
+			assert_eq!(summary(&store), (Some((Some(0), PaymentStatus::Pending, None)), Some(0)));
+			node.runtime.block_on(handler.handle_event(sent(record_id()))).unwrap();
+			assert_eq!(summary(&store), (Some((Some(0), PaymentStatus::Succeeded, Some(7))), None));
+		}
+
+		#[test]
+		fn a_payment_sent_whose_entry_removal_fails_completes_and_fail_stops() {
+			let store = SharedBarrierTestStore::new();
+			let (node, handler) = node_and_event_handler_with_store(store.clone());
+			assert_eq!(reserve(&node, vec![]), Ok(ReserveOutcome::Reserved { attempt: 0 }));
+			store.fail(RESERVATIONS, KvCall::Remove, Fault::BeforeCommit);
+			node.runtime.block_on(handler.handle_event(sent(record_id()))).unwrap();
+			assert_eq!(operation(&node), Some(FailStopOperation::IndexRemoval));
+			store.reset_faults();
+			assert_eq!(
+				summary(&store),
+				(Some((Some(0), PaymentStatus::Succeeded, Some(7))), Some(0))
+			);
+			assert_eq!(events(&node).len(), 1);
+		}
+
+		#[test]
+		fn a_failure_ends_only_its_own_attempts_reservation() {
+			let id = record_id();
+			let store = SharedBarrierTestStore::new();
+			let (node, handler) = node_and_event_handler_with_store(store.clone());
+			assert_eq!(reserve(&node, vec![]), Ok(ReserveOutcome::Reserved { attempt: 0 }));
+			node.runtime.block_on(handler.handle_event(failed(record_id()))).unwrap();
+			assert_eq!(summary(&store), (Some((Some(0), PaymentStatus::Failed, None)), None));
+			assert_eq!(events(&node).len(), 1);
+
+			// The next attempt's entry outlives a late failure and a stale end for attempt 0.
+			assert_eq!(reserve(&node, vec![]), Ok(ReserveOutcome::Reserved { attempt: 1 }));
+			node.runtime.block_on(handler.handle_event(failed(record_id()))).unwrap();
+			let stale = node.payment_store.end_reservation(
+				&id,
+				0,
+				Ended::Released,
+				node.reservations.index(),
+				&node.fail_stop,
+			);
+			assert_eq!(node.runtime.block_on(stale), Ok(false));
+			assert_eq!(summary(&store), (Some((Some(1), PaymentStatus::Pending, None)), Some(1)));
+			assert!(events(&node).is_empty());
+
+			// The hand-off's duplicate leaves the record Pending, and ends only that attempt.
+			let still = node.payment_store.end_reservation(
+				&id,
+				1,
+				Ended::StillPending,
+				node.reservations.index(),
+				&node.fail_stop,
+			);
+			assert_eq!(node.runtime.block_on(still), Ok(true));
+			assert_eq!(summary(&store), (Some((Some(1), PaymentStatus::Pending, None)), None));
+		}
+
+		#[test]
+		fn a_failure_whose_publish_fails_is_emitted_on_its_replay() {
+			let store = SharedBarrierTestStore::new();
+			let (node, handler) = node_and_event_handler_with_store(store.clone());
+			assert_eq!(reserve(&node, vec![]), Ok(ReserveOutcome::Reserved { attempt: 0 }));
+			store.fail_event_writes.store(true, Ordering::SeqCst);
+			let first = node.runtime.block_on(handler.handle_event(failed(record_id())));
+			assert!(first.is_err());
+			store.reset_faults();
+			assert_eq!(summary(&store), (Some((Some(0), PaymentStatus::Failed, None)), Some(0)));
+
+			node.runtime.block_on(handler.handle_event(failed(record_id()))).unwrap();
+			assert_eq!(summary(&store), (Some((Some(0), PaymentStatus::Failed, None)), None));
+			assert!(matches!(
+				events(&node).as_slice(),
+				[Event::PaymentFailed { payment_id, .. }] if *payment_id == record_id()
+			));
 		}
 	}
 

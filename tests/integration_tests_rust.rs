@@ -4097,6 +4097,7 @@ async fn splice_channel() {
 		node_b.spontaneous_payment().send(amount_msat, node_a.node_id(), None),
 		Err(NodeError::RouteNotFound)
 	);
+	expect_event!(node_b, PaymentFailed);
 
 	// Splice-in funds for Node B so that it has outbound liquidity to make a payment
 	node_b

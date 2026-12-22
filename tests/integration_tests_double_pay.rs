@@ -75,6 +75,18 @@ fn held_invoice(holder: &TestNode, preimage: PaymentPreimage) -> (PaymentHash, B
 	(hash, invoice)
 }
 
+/// Takes the `PaymentFailed` a synchronous failure publishes for the record.
+async fn expect_rollback(payer: &TestNode, record_id: PaymentId) {
+	let event = tokio::time::timeout(Duration::from_secs(60), payer.next_event_async())
+		.await
+		.expect("no PaymentFailed");
+	match event {
+		Event::PaymentFailed { payment_id, .. } => assert_eq!(payment_id, record_id),
+		other => panic!("expected PaymentFailed, got {:?}", other),
+	}
+	payer.event_handled().unwrap();
+}
+
 const AMOUNT_MSAT: u64 = 10_000_000;
 // More than the channel holds, so routing fails before anything is handed to a peer.
 const UNROUTABLE_MSAT: u64 = 5_000_000_000;
@@ -92,6 +104,7 @@ async fn an_attempt_after_the_first_binds_its_events_to_the_record() {
 		payer.bolt11_payment().send_using_amount(&invoice, UNROUTABLE_MSAT, None),
 		Err(NodeError::RouteNotFound)
 	);
+	expect_rollback(&payer, record_id).await;
 	assert_eq!(payer.payment(&record_id).unwrap().unwrap().status, PaymentStatus::Failed);
 
 	let sent = payer.bolt11_payment().send_using_amount(&invoice, AMOUNT_MSAT, None).unwrap();
@@ -124,6 +137,7 @@ async fn an_attempt_after_the_first_binds_its_events_to_the_record() {
 		payer.bolt11_payment().send_using_amount(&invoice, UNROUTABLE_MSAT, None),
 		Err(NodeError::RouteNotFound)
 	);
+	expect_rollback(&payer, record_id).await;
 	payer.bolt11_payment().send_using_amount(&invoice, AMOUNT_MSAT, None).unwrap();
 	let (inbound_id, _) = expect_payment_claimable_event!(holder, hash, AMOUNT_MSAT);
 	holder.bolt11_payment().fail_for_id(inbound_id).unwrap();
@@ -136,6 +150,62 @@ async fn an_attempt_after_the_first_binds_its_events_to_the_record() {
 	}
 	payer.event_handled().unwrap();
 	assert_eq!(payer.payment(&record_id).unwrap().unwrap().status, PaymentStatus::Failed);
+
+	payer.stop().unwrap();
+	holder.stop().unwrap();
+}
+
+/// Pays `invoice` on its `attempt`-th send, the earlier ones failing to route.
+async fn pay_on_attempt(
+	payer: &TestNode, holder: &TestNode, hash: PaymentHash, invoice: &Bolt11Invoice,
+	preimage: PaymentPreimage, attempt: u32,
+) {
+	for _ in 0..attempt {
+		assert_eq!(
+			payer.bolt11_payment().send_using_amount(invoice, UNROUTABLE_MSAT, None),
+			Err(NodeError::RouteNotFound)
+		);
+		expect_rollback(payer, PaymentId(hash.0)).await;
+	}
+	payer.bolt11_payment().send_using_amount(invoice, AMOUNT_MSAT, None).unwrap();
+	let (inbound_id, _) = expect_payment_claimable_event!(holder, hash, AMOUNT_MSAT);
+	holder.bolt11_payment().claim_for_id(inbound_id, preimage).unwrap();
+	expect_payment_received_event!(holder, AMOUNT_MSAT);
+	expect_payment_successful_event!(payer, PaymentId(hash.0), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_removed_success_ldk_still_lists_refuses_the_next_send() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let (payer, holder) = payer_and_holder(&bitcoind, &electrsd).await;
+
+	let mut removed = Vec::new();
+	for (attempt, byte) in [(0, 0x71), (1, 0x72)] {
+		let preimage = PaymentPreimage([byte; 32]);
+		let (hash, invoice) = held_invoice(&holder, preimage);
+		let record_id = PaymentId(hash.0);
+		pay_on_attempt(&payer, &holder, hash, &invoice, preimage, attempt).await;
+		assert_eq!(payer.payment(&record_id).unwrap().unwrap().status, PaymentStatus::Succeeded);
+
+		payer.remove_payment(&record_id).unwrap();
+		assert_eq!(
+			payer.bolt11_payment().send_using_amount(&invoice, AMOUNT_MSAT, None),
+			Err(NodeError::DuplicatePayment)
+		);
+		assert_eq!(payer.payment(&record_id).unwrap(), None);
+		removed.push((record_id, invoice));
+	}
+
+	// LDK persists what it lists, so a restart changes nothing.
+	payer.stop().unwrap();
+	payer.start().unwrap();
+	for (record_id, invoice) in removed {
+		assert_eq!(
+			payer.bolt11_payment().send_using_amount(&invoice, AMOUNT_MSAT, None),
+			Err(NodeError::DuplicatePayment)
+		);
+		assert_eq!(payer.payment(&record_id).unwrap(), None);
+	}
 
 	payer.stop().unwrap();
 	holder.stop().unwrap();

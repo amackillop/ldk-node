@@ -22,10 +22,11 @@ use crate::config::{apply_route_parameters_config, Config};
 use crate::error::Error;
 use crate::fail_stop::FailStopCell;
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
-use crate::payment::attempt::{attempt_id, next_attempt};
+use crate::payment::attempt::attempt_id;
+use crate::payment::reservation::{refused_hand_off, Reservations};
 use crate::payment::store::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
 use crate::runtime::Runtime;
-use crate::types::{ChannelManager, CustomTlvRecord, KeysManager, PaymentStore, TombstoneStore};
+use crate::types::{ChannelManager, CustomTlvRecord, KeysManager};
 
 // The default `final_cltv_expiry_delta` we apply when not set.
 const LDK_DEFAULT_FINAL_CLTV_EXPIRY_DELTA: u32 = 144;
@@ -40,8 +41,7 @@ pub struct SpontaneousPayment {
 	runtime: Arc<Runtime>,
 	channel_manager: Arc<ChannelManager>,
 	keys_manager: Arc<KeysManager>,
-	payment_store: Arc<PaymentStore>,
-	tombstones: Arc<TombstoneStore>,
+	reservations: Arc<Reservations>,
 	config: Arc<Config>,
 	is_running: Arc<RwLock<bool>>,
 	fail_stop: Arc<FailStopCell>,
@@ -51,16 +51,14 @@ pub struct SpontaneousPayment {
 impl SpontaneousPayment {
 	pub(crate) fn new(
 		runtime: Arc<Runtime>, channel_manager: Arc<ChannelManager>,
-		keys_manager: Arc<KeysManager>, payment_store: Arc<PaymentStore>,
-		tombstones: Arc<TombstoneStore>, config: Arc<Config>, is_running: Arc<RwLock<bool>>,
-		fail_stop: Arc<FailStopCell>, logger: Arc<Logger>,
+		keys_manager: Arc<KeysManager>, reservations: Arc<Reservations>, config: Arc<Config>,
+		is_running: Arc<RwLock<bool>>, fail_stop: Arc<FailStopCell>, logger: Arc<Logger>,
 	) -> Self {
 		Self {
 			runtime,
 			channel_manager,
 			keys_manager,
-			payment_store,
-			tombstones,
+			reservations,
 			config,
 			is_running,
 			fail_stop,
@@ -93,16 +91,19 @@ impl SpontaneousPayment {
 			);
 		}
 
-		let existing = self.runtime.block_on(self.payment_store.get_stored(&payment_id))?;
-		let removed = self.runtime.block_on(self.tombstones.get(&payment_id))?;
-		let attempt = next_attempt(existing.as_ref(), removed.as_ref()).map_err(|refusal| {
-			log_error!(
-				self.logger,
-				"Payment error: must not send duplicate payments: {:?}",
-				refusal
-			);
-			Error::from(refusal)
-		})?;
+		let kind =
+			PaymentKind::Spontaneous { hash: payment_hash, preimage: Some(payment_preimage) };
+		let record = PaymentDetails::new(
+			payment_id,
+			kind,
+			Some(amount_msat),
+			None,
+			PaymentDirection::Outbound,
+			PaymentStatus::Pending,
+		);
+		let attempt =
+			self.runtime.block_on(self.reservations.reserve(record, Some(payment_hash), None))?;
+		self.runtime.block_on(self.reservations.admit_hand_off())?;
 
 		let mut route_params = RouteParameters::from_payment_params_and_value(
 			PaymentParameters::from_node_id(node_id, LDK_DEFAULT_FINAL_CLTV_EXPIRY_DELTA),
@@ -122,50 +123,24 @@ impl SpontaneousPayment {
 		) {
 			Ok(_hash) => {
 				log_info!(self.logger, "Initiated sending {}msat to {}.", amount_msat, node_id);
-
-				let kind = PaymentKind::Spontaneous {
-					hash: payment_hash,
-					preimage: Some(payment_preimage),
-				};
-				let payment = PaymentDetails::new(
-					payment_id,
-					kind,
-					Some(amount_msat),
-					None,
-					PaymentDirection::Outbound,
-					PaymentStatus::Pending,
-				);
-				self.runtime.block_on(self.payment_store.insert_attempt(payment, attempt))?;
-
 				Ok(payment_id)
 			},
-			Err(e) => {
-				log_error!(self.logger, "Failed to send payment: {:?}", e);
-
-				match e {
-					RetryableSendFailure::DuplicatePayment => Err(Error::DuplicatePayment),
-					_ => {
-						let kind = PaymentKind::Spontaneous {
-							hash: payment_hash,
-							preimage: Some(payment_preimage),
-						};
-						let payment = PaymentDetails::new(
-							payment_id,
-							kind,
-							Some(amount_msat),
-							None,
-							PaymentDirection::Outbound,
-							PaymentStatus::Failed,
-						);
-
-						self.runtime
-							.block_on(self.payment_store.insert_attempt(payment, attempt))?;
-						Err(match e {
-							RetryableSendFailure::RouteNotFound => Error::RouteNotFound,
-							_ => Error::PaymentSendingFailed,
-						})
-					},
-				}
+			Err(RetryableSendFailure::DuplicatePayment) => {
+				log_error!(self.logger, "Failed to send payment: LDK already knows its ID");
+				Err(self
+					.runtime
+					.block_on(self.reservations.end_duplicate_hand_off(payment_id, attempt)))
+			},
+			Err(failure) => {
+				log_error!(self.logger, "Failed to send payment: {:?}", failure);
+				let (error, reason) = refused_hand_off(failure);
+				Err(self.runtime.block_on(self.reservations.roll_back(
+					payment_id,
+					attempt,
+					Some(payment_hash),
+					reason,
+					error,
+				)))
 			},
 		}
 	}

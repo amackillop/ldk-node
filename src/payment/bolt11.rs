@@ -31,15 +31,16 @@ use crate::fail_stop::FailStopCell;
 use crate::ffi::{maybe_deref, maybe_try_convert_enum, maybe_wrap};
 use crate::liquidity::{LSPS2Offer, LiquiditySource};
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
-use crate::payment::attempt::{attempt_id, next_attempt};
+use crate::payment::attempt::attempt_id;
 use crate::payment::inbound_hash_index::InboundPaymentHashIndex;
+use crate::payment::reservation::{refused_hand_off, Reservations};
 use crate::payment::store::{
 	PaymentDetails, PaymentDetailsUpdate, PaymentDirection, PaymentKind, PaymentStatus,
 };
 use crate::payment::validate::{check_invoice, InvoiceRefusal};
 use crate::peer_store::{PeerInfo, PeerStore};
 use crate::runtime::Runtime;
-use crate::types::{ChannelManager, PaymentStore, TombstoneStore};
+use crate::types::{ChannelManager, PaymentStore};
 
 #[cfg(not(feature = "uniffi"))]
 type Bolt11Invoice = LdkBolt11Invoice;
@@ -64,7 +65,7 @@ pub struct Bolt11Payment {
 	connection_manager: Arc<ConnectionManager<Arc<Logger>>>,
 	liquidity_source: Arc<LiquiditySource<Arc<Logger>>>,
 	payment_store: Arc<PaymentStore>,
-	tombstones: Arc<TombstoneStore>,
+	reservations: Arc<Reservations>,
 	inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
 	peer_store: Arc<PeerStore<Arc<Logger>>>,
 	config: Arc<Config>,
@@ -85,7 +86,7 @@ impl Bolt11Payment {
 		runtime: Arc<Runtime>, channel_manager: Arc<ChannelManager>,
 		connection_manager: Arc<ConnectionManager<Arc<Logger>>>,
 		liquidity_source: Arc<LiquiditySource<Arc<Logger>>>, payment_store: Arc<PaymentStore>,
-		tombstones: Arc<TombstoneStore>, inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
+		reservations: Arc<Reservations>, inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
 		peer_store: Arc<PeerStore<Arc<Logger>>>, config: Arc<Config>,
 		is_running: Arc<RwLock<bool>>, fail_stop: Arc<FailStopCell>, logger: Arc<Logger>,
 	) -> Self {
@@ -95,7 +96,7 @@ impl Bolt11Payment {
 			connection_manager,
 			liquidity_source,
 			payment_store,
-			tombstones,
+			reservations,
 			inbound_payment_hash_index,
 			peer_store,
 			config,
@@ -195,22 +196,30 @@ impl Bolt11Payment {
 		})?;
 
 		let payment_hash = invoice.payment_hash();
-		let payment_id = PaymentId(invoice.payment_hash().0);
-		let existing = self.runtime.block_on(self.payment_store.get_stored(&payment_id))?;
-		let removed = self.runtime.block_on(self.tombstones.get(&payment_id))?;
-		let attempt = next_attempt(existing.as_ref(), removed.as_ref()).map_err(|refusal| {
-			log_error!(
-				self.logger,
-				"Payment error: an invoice must not be paid twice: {:?}",
-				refusal
-			);
-			Error::from(refusal)
-		})?;
-
+		let payment_id = PaymentId(payment_hash.0);
 		let route_params_config =
 			route_parameters.or(self.config.route_parameters).unwrap_or_default();
 		let retry_strategy = self.config.payment_retry_strategy;
-		let payment_secret = Some(*invoice.payment_secret());
+		let kind = PaymentKind::Bolt11 {
+			hash: payment_hash,
+			preimage: None,
+			secret: Some(*invoice.payment_secret()),
+			counterparty_skimmed_fee_msat: None,
+		};
+		let record = PaymentDetails::new(
+			payment_id,
+			kind,
+			Some(payment_amount_msat),
+			None,
+			PaymentDirection::Outbound,
+			PaymentStatus::Pending,
+		);
+		let attempt = self.runtime.block_on(self.reservations.reserve(
+			record,
+			Some(payment_hash),
+			invoice.amount_milli_satoshis(),
+		))?;
+		self.runtime.block_on(self.reservations.admit_hand_off())?;
 
 		let optional_params = OptionalBolt11PaymentParams {
 			retry_strategy,
@@ -232,65 +241,28 @@ impl Bolt11Payment {
 					payment_amount_msat,
 					payee_pubkey
 				);
-
-				let kind = PaymentKind::Bolt11 {
-					hash: payment_hash,
-					preimage: None,
-					secret: payment_secret,
-					counterparty_skimmed_fee_msat: None,
-				};
-				let payment = PaymentDetails::new(
-					payment_id,
-					kind,
-					Some(payment_amount_msat),
-					None,
-					PaymentDirection::Outbound,
-					PaymentStatus::Pending,
-				);
-
-				self.runtime.block_on(self.payment_store.insert_attempt(payment, attempt))?;
-
 				Ok(payment_id)
 			},
-			Err(Bolt11PaymentError::InvalidAmount) => {
-				log_error!(self.logger, "{}", invalid_amount_log);
-				return Err(Error::InvalidInvoice);
+			Err(Bolt11PaymentError::SendingFailed(RetryableSendFailure::DuplicatePayment)) => {
+				log_error!(self.logger, "Failed to send payment: LDK already knows its ID");
+				Err(self
+					.runtime
+					.block_on(self.reservations.end_duplicate_hand_off(payment_id, attempt)))
 			},
-			Err(Bolt11PaymentError::UnsupportedChain) => {
-				log_error!(
-					self.logger,
-					"Failed to send payment: invoice is for a different network"
-				);
-				return Err(Error::InvalidNetwork);
-			},
-			Err(Bolt11PaymentError::SendingFailed(e)) => {
+			Err(e) => {
 				log_error!(self.logger, "Failed to send payment: {:?}", e);
-				match e {
-					RetryableSendFailure::DuplicatePayment => Err(Error::DuplicatePayment),
-					_ => {
-						let kind = PaymentKind::Bolt11 {
-							hash: payment_hash,
-							preimage: None,
-							secret: payment_secret,
-							counterparty_skimmed_fee_msat: None,
-						};
-						let payment = PaymentDetails::new(
-							payment_id,
-							kind,
-							Some(payment_amount_msat),
-							None,
-							PaymentDirection::Outbound,
-							PaymentStatus::Failed,
-						);
-
-						self.runtime
-							.block_on(self.payment_store.insert_attempt(payment, attempt))?;
-						Err(match e {
-							RetryableSendFailure::RouteNotFound => Error::RouteNotFound,
-							_ => Error::PaymentSendingFailed,
-						})
-					},
-				}
+				let (error, reason) = match e {
+					Bolt11PaymentError::InvalidAmount => (Error::InvalidInvoice, None),
+					Bolt11PaymentError::UnsupportedChain => (Error::InvalidNetwork, None),
+					Bolt11PaymentError::SendingFailed(failure) => refused_hand_off(failure),
+				};
+				Err(self.runtime.block_on(self.reservations.roll_back(
+					payment_id,
+					attempt,
+					Some(payment_hash),
+					reason,
+					error,
+				)))
 			},
 		}
 	}

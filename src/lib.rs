@@ -190,6 +190,7 @@ use payment::asynchronous::static_invoice_store::StaticInvoiceStore;
 pub use payment::forwarding_store::aggregate_channel_pair_stats;
 use payment::forwarding_store::{run_forwarded_payment_aggregation, ForwardingStore};
 use payment::inbound_hash_index::InboundPaymentHashIndex;
+use payment::reservation::Reservations;
 use payment::{
 	Bolt11Payment, Bolt12Payment, ForwardingAnalytics, InboundPaymentLookup,
 	NodeOffersMessageHandler, OnchainPayment, PaymentDetails, PaymentDetailsPage, PaymentDirection,
@@ -296,6 +297,7 @@ pub struct Node {
 	peer_store: Arc<PeerStore<Arc<Logger>>>,
 	payment_store: Arc<PaymentStore>,
 	tombstones: Arc<TombstoneStore>,
+	reservations: Arc<Reservations>,
 	inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
 	forwarding_store: Arc<ForwardingStore>,
 	forwarded_payment_aggregation_retention_secs: u64,
@@ -867,6 +869,7 @@ impl Node {
 			Arc::clone(&self.liquidity_source),
 			Arc::clone(&self.payment_store),
 			Arc::clone(&self.tombstones),
+			Arc::clone(&self.reservations),
 			Arc::clone(&self.inbound_payment_hash_index),
 			Arc::clone(&self.forwarding_store),
 			Arc::clone(&self.peer_store),
@@ -1249,7 +1252,7 @@ impl Node {
 			Arc::clone(&self.connection_manager),
 			Arc::clone(&self.liquidity_source),
 			Arc::clone(&self.payment_store),
-			Arc::clone(&self.tombstones),
+			Arc::clone(&self.reservations),
 			Arc::clone(&self.inbound_payment_hash_index),
 			Arc::clone(&self.peer_store),
 			Arc::clone(&self.config),
@@ -1270,7 +1273,7 @@ impl Node {
 			Arc::clone(&self.connection_manager),
 			Arc::clone(&self.liquidity_source),
 			Arc::clone(&self.payment_store),
-			Arc::clone(&self.tombstones),
+			Arc::clone(&self.reservations),
 			Arc::clone(&self.inbound_payment_hash_index),
 			Arc::clone(&self.peer_store),
 			Arc::clone(&self.config),
@@ -1291,7 +1294,7 @@ impl Node {
 			Arc::clone(&self.liquidity_source),
 			Arc::clone(&self.connection_manager),
 			Arc::clone(&self.keys_manager),
-			Arc::clone(&self.payment_store),
+			Arc::clone(&self.reservations),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
 			Arc::clone(&self.fail_stop),
@@ -1311,7 +1314,7 @@ impl Node {
 			Arc::clone(&self.liquidity_source),
 			Arc::clone(&self.connection_manager),
 			Arc::clone(&self.keys_manager),
-			Arc::clone(&self.payment_store),
+			Arc::clone(&self.reservations),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
 			Arc::clone(&self.fail_stop),
@@ -1327,8 +1330,7 @@ impl Node {
 			Arc::clone(&self.runtime),
 			Arc::clone(&self.channel_manager),
 			Arc::clone(&self.keys_manager),
-			Arc::clone(&self.payment_store),
-			Arc::clone(&self.tombstones),
+			Arc::clone(&self.reservations),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
 			Arc::clone(&self.fail_stop),
@@ -1343,8 +1345,7 @@ impl Node {
 			Arc::clone(&self.runtime),
 			Arc::clone(&self.channel_manager),
 			Arc::clone(&self.keys_manager),
-			Arc::clone(&self.payment_store),
-			Arc::clone(&self.tombstones),
+			Arc::clone(&self.reservations),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
 			Arc::clone(&self.fail_stop),
@@ -3212,7 +3213,8 @@ impl Node {
 	///
 	/// An outbound Lightning payment still in flight is refused with
 	/// [`Error::PaymentInFlight`]. Removing a send forgets it: a later send to the same invoice is
-	/// a new payment, and may pay again.
+	/// a new payment, and may pay again. While LDK still remembers the payment, for about eight
+	/// minutes of running time after it resolved, such a send is refused as a duplicate.
 	pub fn remove_payment(&self, payment_id: &PaymentId) -> Result<(), Error> {
 		self.fail_stop.admit()?;
 		self.runtime.block_on(async {
@@ -4043,12 +4045,13 @@ mod fail_stop_tests {
 		handler: Option<Box<dyn Fn(&FailStop) + Send + Sync>>,
 		runtime: Option<tokio::runtime::Handle>,
 		on_line: Option<Box<dyn Fn(&str) + Send + Sync>>,
+		store: Option<crate::event::tests::SharedBarrierTestStore>,
 		listen: bool,
 	}
 
 	impl Setup {
 		fn new(seed: u8) -> Self {
-			Self { seed, handler: None, runtime: None, on_line: None, listen: false }
+			Self { seed, handler: None, runtime: None, on_line: None, store: None, listen: false }
 		}
 
 		/// A Testnet node on a fake Esplora, listening on a free local port if `listen` is set.
@@ -4075,7 +4078,11 @@ mod fail_stop_tests {
 				builder.set_runtime(runtime).unwrap();
 			}
 			let entropy = NodeEntropy::from_seed_bytes([self.seed; 64]);
-			(builder.build_with_store(entropy, InMemoryStore::new()).unwrap(), address)
+			let node = match self.store {
+				Some(store) => builder.build_with_store(entropy, store),
+				None => builder.build_with_store(entropy, InMemoryStore::new()),
+			};
+			(node.unwrap(), address)
 		}
 	}
 
@@ -4527,5 +4534,662 @@ mod fail_stop_tests {
 		assert_eq!(sent.poisoned, Err(Error::InvoiceRequestCreationFailed));
 		assert!(!sent.bolt11_ran_poisoned);
 		payee.stop().unwrap();
+	}
+
+	/// A send's reservation, end to end on a started node whose sends fail routing at once.
+	mod reservations {
+		use std::panic::AssertUnwindSafe;
+
+		use lightning::events::PaymentFailureReason;
+
+		use lightning::util::persist::KVStore;
+		use lightning::util::ser::Readable;
+
+		use super::*;
+		use crate::data_store::StorableObjectId;
+		use crate::event::tests::{Fault, KvCall, SharedBarrierTestStore};
+		use crate::fail_stop::FailStopCause;
+		use crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE as PAYMENTS;
+		use crate::payment::reservation::{
+			ReservationEntry, OUTBOUND_RESERVATIONS_PRIMARY_NAMESPACE as RESERVATIONS,
+		};
+		use crate::payment::store::{
+			PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus, StoredPaymentDetails,
+		};
+
+		struct Pair {
+			payee: Node,
+			node: Arc<Node>,
+			store: SharedBarrierTestStore,
+		}
+
+		fn pair_with(seed: u8, handler: Option<Box<dyn Fn(&FailStop) + Send + Sync>>) -> Pair {
+			let (payee, _) = Setup::new(seed).build();
+			payee.start().unwrap();
+			let store = SharedBarrierTestStore::new();
+			let mut setup = Setup::new(seed.wrapping_add(1));
+			setup.store = Some(store.clone());
+			setup.handler = handler;
+			let (node, _) = setup.build();
+			node.start().unwrap();
+			Pair { payee, node: Arc::new(node), store }
+		}
+
+		fn pair(seed: u8) -> Pair {
+			pair_with(seed, None)
+		}
+
+		fn record_id(invoice: &Bolt11Invoice) -> PaymentId {
+			PaymentId(invoice.payment_hash().0)
+		}
+
+		/// The record's attempt and status, and the open entry's attempt.
+		/// What the next build would load: the persisted record's attempt and status, and the
+		/// persisted entry's attempt. Takes no lock, so it reads past a paused mutation.
+		fn state(
+			node: &Node, store: &SharedBarrierTestStore, id: PaymentId,
+		) -> (Option<(Option<u32>, PaymentStatus)>, Option<u32>) {
+			let read = |namespace: &str| {
+				let key = id.encode_to_hex_str();
+				match node.runtime.block_on(store.inner.read(namespace, "", &key)) {
+					Ok(bytes) => Some(bytes),
+					Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+					Err(e) => panic!("reading {}/{}: {}", namespace, key, e),
+				}
+			};
+			let record = read(PAYMENTS).map(|bytes| {
+				let record = StoredPaymentDetails::read(&mut &bytes[..]).unwrap();
+				(record.attempt, record.details.status)
+			});
+			let entry = read(RESERVATIONS)
+				.map(|bytes| ReservationEntry::read(&mut &bytes[..]).unwrap().attempt);
+			(record, entry)
+		}
+
+		fn hand_offs(node: &Node) -> usize {
+			node.fail_stop.hooks.hand_offs.load(Ordering::SeqCst)
+		}
+
+		/// Drains the queue and returns the `PaymentFailed` events in it.
+		fn failures(node: &Node) -> Vec<(PaymentId, Option<PaymentFailureReason>)> {
+			let mut failures = Vec::new();
+			while let Some(event) = node.next_event() {
+				if let Event::PaymentFailed { payment_id, reason, .. } = event {
+					failures.push((payment_id, reason));
+				}
+				node.event_handled().unwrap();
+			}
+			failures
+		}
+
+		fn gate(slot: &std::sync::Mutex<Option<crate::fail_stop::Gate>>) -> crate::fail_stop::Gate {
+			let gate = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+			*slot.lock().unwrap() = Some(gate.clone());
+			gate
+		}
+
+		fn arrive(node: &Node, gate: &crate::fail_stop::Gate) {
+			node.runtime.block_on(async {
+				tokio::time::timeout(DEADLINE, gate.0.notified()).await.expect("never arrived")
+			});
+		}
+
+		fn send_in_thread(
+			node: &Arc<Node>, invoice: &Bolt11Invoice,
+		) -> std::thread::JoinHandle<Result<PaymentId, Error>> {
+			let node = Arc::clone(node);
+			let invoice = invoice.clone();
+			std::thread::spawn(move || node.bolt11_payment().send(&invoice, None))
+		}
+
+		fn operation(node: &Node) -> Option<FailStopOperation> {
+			node.fail_stop().map(|stop| stop.operation)
+		}
+
+		#[test]
+		fn a_refused_hand_off_writes_failed_publishes_and_ends_its_entry() {
+			let Pair { payee, node, store } = pair(20);
+			let invoice = invoice_from(&payee);
+			let id = record_id(&invoice);
+
+			assert_eq!(node.bolt11_payment().send(&invoice, None), Err(Error::RouteNotFound));
+			assert_eq!(state(&node, &store, id), (Some((Some(0), PaymentStatus::Failed)), None));
+			assert_eq!(failures(&node), vec![(id, Some(PaymentFailureReason::RouteNotFound))]);
+
+			// The retry takes the next attempt, and LDK never saw it either.
+			assert_eq!(node.bolt11_payment().send(&invoice, None), Err(Error::RouteNotFound));
+			assert_eq!(state(&node, &store, id), (Some((Some(1), PaymentStatus::Failed)), None));
+			assert_eq!(failures(&node), vec![(id, Some(PaymentFailureReason::RouteNotFound))]);
+			assert_eq!(hand_offs(&node), 2);
+			assert!(node.channel_manager.list_recent_payments().is_empty());
+			assert!(node.fail_stop().is_none());
+		}
+
+		#[test]
+		fn a_reservation_whose_write_fails_hands_nothing_to_ldk() {
+			let cases = [
+				(RESERVATIONS, Fault::BeforeCommit, FailStopOperation::IndexWrite, (None, None)),
+				(RESERVATIONS, Fault::AfterCommit, FailStopOperation::IndexWrite, (None, Some(0))),
+				(PAYMENTS, Fault::BeforeCommit, FailStopOperation::ReserveWrite, (None, Some(0))),
+				(
+					PAYMENTS,
+					Fault::AfterCommit,
+					FailStopOperation::ReserveWrite,
+					(Some((Some(0), PaymentStatus::Pending)), Some(0)),
+				),
+			];
+			for (seed, (namespace, fault, failed, left)) in (30..).step_by(2).zip(cases) {
+				let Pair { payee, node, store } = pair(seed);
+				let invoice = invoice_from(&payee);
+				store.fail(namespace, KvCall::Write, fault);
+				assert_eq!(
+					node.bolt11_payment().send(&invoice, None),
+					Err(Error::PersistenceFailed)
+				);
+				assert_eq!(operation(&node), Some(failed));
+				assert_eq!(hand_offs(&node), 0);
+				store.reset_faults();
+				assert_eq!(state(&node, &store, record_id(&invoice)), left);
+				assert!(node.channel_manager.list_recent_payments().is_empty());
+				assert!(failures(&node).is_empty());
+			}
+		}
+
+		#[test]
+		fn a_hand_off_ldk_refuses_as_a_duplicate_keeps_pending_and_ends_its_entry() {
+			let Pair { node, store, .. } = pair(102);
+			let mut peer = Setup::new(104);
+			peer.listen = true;
+			let (peer, peer_address) = peer.build();
+			peer.start().unwrap();
+			node.connect(peer.node_id(), peer_address, false).unwrap();
+			let reserved = gate(&node.fail_stop.hooks.after_reserve);
+			let refunding = {
+				let node = Arc::clone(&node);
+				std::thread::spawn(move || {
+					node.bolt12_payment().initiate_refund(1_000, 3600, None, None, None).map(|_| ())
+				})
+			};
+			arrive(&node, &reserved);
+			let pending = node.list_payments(None).unwrap().payments;
+			let [reserved_record] = pending.as_slice() else { panic!("{:?}", pending) };
+			assert_eq!(reserved_record.status, PaymentStatus::Pending);
+			let id = reserved_record.id;
+			let expiry = std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.unwrap() + Duration::from_secs(3600);
+			node.channel_manager
+				.create_refund_builder(
+					1_000,
+					expiry,
+					id,
+					lightning::ln::outbound_payment::Retry::Attempts(0),
+					lightning::routing::router::RouteParametersConfig::default(),
+				)
+				.unwrap();
+			reserved.1.notify_one();
+			assert_eq!(refunding.join().unwrap(), Err(Error::DuplicatePayment));
+			assert_eq!(state(&node, &store, id), (Some((Some(0), PaymentStatus::Pending)), None));
+			assert!(node.fail_stop().is_none());
+			assert!(failures(&node).is_empty());
+		}
+
+		#[test]
+		fn every_send_entry_point_reserves_before_its_hand_off() {
+			type SendFn = Box<dyn Fn(&Node, &Node) -> Result<(), Error>>;
+			let offer = |payee: &Node| {
+				lightning::offers::offer::OfferBuilder::new(payee.node_id())
+					.chain(bitcoin::Network::Testnet)
+					.amount_msats(1_000)
+					.build()
+					.unwrap()
+			};
+			let tlvs = || vec![CustomTlvRecord { type_num: 65_537, value: vec![1] }];
+			let sends: Vec<SendFn> = vec![
+				Box::new(|node, payee| {
+					node.bolt11_payment().send(&invoice_from(payee), None).map(|_| ())
+				}),
+				Box::new(|node, payee| {
+					node.bolt11_payment()
+						.send_using_amount(&invoice_from(payee), 20_000, None)
+						.map(|_| ())
+				}),
+				Box::new(|node, payee| {
+					node.bolt11_payment()
+						.send_using_amount_underpaying(&invoice_from(payee), 5_000, None)
+						.map(|_| ())
+				}),
+				Box::new(|node, payee| {
+					node.spontaneous_payment().send(1_000, payee.node_id(), None).map(|_| ())
+				}),
+				Box::new(move |node, payee| {
+					node.spontaneous_payment()
+						.send_with_custom_tlvs(1_000, payee.node_id(), None, tlvs())
+						.map(|_| ())
+				}),
+				Box::new(|node, payee| {
+					node.spontaneous_payment()
+						.send_with_preimage(1_000, payee.node_id(), PaymentPreimage([3; 32]), None)
+						.map(|_| ())
+				}),
+				Box::new(move |node, payee| {
+					node.spontaneous_payment()
+						.send_with_preimage_and_custom_tlvs(
+							1_000,
+							payee.node_id(),
+							tlvs(),
+							PaymentPreimage([4; 32]),
+							None,
+						)
+						.map(|_| ())
+				}),
+				Box::new(move |node, payee| {
+					node.bolt12_payment().send(&offer(payee), None, None, None).map(|_| ())
+				}),
+				Box::new(move |node, payee| {
+					node.bolt12_payment()
+						.send_using_amount(&offer(payee), 2_000, None, None, None)
+						.map(|_| ())
+				}),
+				Box::new(|node, _| {
+					node.bolt12_payment().initiate_refund(1_000, 3600, None, None, None).map(|_| ())
+				}),
+			];
+			for (seed, send) in (40..).step_by(2).zip(sends) {
+				let Pair { payee, node, store } = pair(seed);
+				store.fail(RESERVATIONS, KvCall::Write, Fault::BeforeCommit);
+				assert_eq!(send(&node, &payee), Err(Error::PersistenceFailed), "seed {}", seed);
+				assert_eq!(hand_offs(&node), 0);
+				assert!(node.channel_manager.list_recent_payments().is_empty());
+				assert!(node.list_payments(None).unwrap().payments.is_empty());
+			}
+		}
+
+		#[test]
+		fn a_rollback_writes_failed_before_publishing() {
+			let Pair { payee, node, store } = pair(60);
+			let invoice = invoice_from(&payee);
+			let id = record_id(&invoice);
+			let reserved = gate(&node.fail_stop.hooks.after_reserve);
+			let sending = send_in_thread(&node, &invoice);
+			arrive(&node, &reserved);
+			let rollback = store.gate(PAYMENTS, KvCall::Write);
+			reserved.1.notify_one();
+			arrive(&node, &rollback);
+
+			// While the Failed write is paused, no failure is observable.
+			assert!(node.next_event().is_none());
+			assert_eq!(
+				state(&node, &store, id),
+				(Some((Some(0), PaymentStatus::Pending)), Some(0))
+			);
+
+			rollback.1.notify_one();
+			assert_eq!(sending.join().unwrap(), Err(Error::RouteNotFound));
+			match node.next_event() {
+				Some(Event::PaymentFailed { payment_id, .. }) => {
+					assert_eq!(payment_id, id);
+					assert_eq!(node.payment(&id).unwrap().unwrap().status, PaymentStatus::Failed);
+				},
+				other => panic!("expected PaymentFailed, got {:?}", other),
+			}
+		}
+
+		/// Runs a send that pauses after its reserve, applies `fault` while it is paused, and
+		/// releases it.
+		fn send_with_fault_after_reserve(
+			seed: u8, fault: impl FnOnce(&SharedBarrierTestStore),
+		) -> (Pair, Bolt11Invoice, Result<PaymentId, Error>) {
+			let pair = pair(seed);
+			let invoice = invoice_from(&pair.payee);
+			let reserved = gate(&pair.node.fail_stop.hooks.after_reserve);
+			let sending = send_in_thread(&pair.node, &invoice);
+			arrive(&pair.node, &reserved);
+			fault(&pair.store);
+			reserved.1.notify_one();
+			let sent = sending.join().unwrap();
+			pair.store.reset_faults();
+			(pair, invoice, sent)
+		}
+
+		#[test]
+		fn a_rollback_whose_write_fails_fail_stops_and_keeps_its_reservation() {
+			for (seed, fault, left) in [
+				(62, Fault::BeforeCommit, PaymentStatus::Pending),
+				(64, Fault::AfterCommit, PaymentStatus::Failed),
+			] {
+				let (pair, invoice, sent) = send_with_fault_after_reserve(seed, |store| {
+					store.fail(PAYMENTS, KvCall::Write, fault)
+				});
+				let id = record_id(&invoice);
+				assert_eq!(sent, Err(Error::PersistenceFailed));
+				assert_eq!(operation(&pair.node), Some(FailStopOperation::RollbackWrite));
+				assert_eq!(state(&pair.node, &pair.store, id), (Some((Some(0), left)), Some(0)));
+				assert!(failures(&pair.node).is_empty());
+			}
+		}
+
+		#[test]
+		fn a_rollback_whose_publish_fails_keeps_its_entry_for_the_next_build() {
+			let (pair, invoice, sent) = send_with_fault_after_reserve(66, |store| {
+				store.fail_event_writes.store(true, Ordering::SeqCst)
+			});
+			let id = record_id(&invoice);
+			assert_eq!(sent, Err(Error::PersistenceFailed));
+			assert!(pair.node.fail_stop().is_none());
+			assert_eq!(
+				state(&pair.node, &pair.store, id),
+				(Some((Some(0), PaymentStatus::Failed)), Some(0))
+			);
+
+			// Nothing is in flight, so a retry reserves the next attempt over the stale entry.
+			let retried = pair.node.bolt11_payment().send(&invoice, None);
+			assert_eq!(retried, Err(Error::RouteNotFound));
+			assert_eq!(
+				state(&pair.node, &pair.store, id),
+				(Some((Some(1), PaymentStatus::Failed)), None)
+			);
+		}
+
+		#[test]
+		fn a_rollback_whose_entry_removal_fails_returns_the_sends_own_error() {
+			for (seed, fault, entry) in
+				[(68, Fault::BeforeCommit, Some(0)), (70, Fault::AfterCommit, None)]
+			{
+				let (pair, invoice, sent) = send_with_fault_after_reserve(seed, |store| {
+					store.fail(RESERVATIONS, KvCall::Remove, fault)
+				});
+				let id = record_id(&invoice);
+				assert_eq!(sent, Err(Error::RouteNotFound));
+				assert_eq!(operation(&pair.node), Some(FailStopOperation::IndexRemoval));
+				assert_eq!(
+					state(&pair.node, &pair.store, id),
+					(Some((Some(0), PaymentStatus::Failed)), entry)
+				);
+				assert_eq!(failures(&pair.node).len(), 1);
+			}
+		}
+
+		#[test]
+		fn the_last_admission_point_holds() {
+			let Pair { payee, node, store } = pair(74);
+			let invoice = invoice_from(&payee);
+			let id = record_id(&invoice);
+			let reserved = gate(&node.fail_stop.hooks.after_reserve);
+			let sending = send_in_thread(&node, &invoice);
+			arrive(&node, &reserved);
+			fail_a_write(&node.fail_stop);
+			reserved.1.notify_one();
+			assert_eq!(sending.join().unwrap(), Err(Error::FailStopped));
+			assert_eq!(hand_offs(&node), 0);
+			assert_eq!(
+				state(&node, &store, id),
+				(Some((Some(0), PaymentStatus::Pending)), Some(0))
+			);
+			assert!(failures(&node).is_empty());
+		}
+
+		#[test]
+		fn fail_for_id_refuses_a_send_paused_after_its_reserve() {
+			let Pair { payee, node, store } = pair(76);
+			let invoice = invoice_from(&payee);
+			let id = record_id(&invoice);
+			let reserved = gate(&node.fail_stop.hooks.after_reserve);
+			let sending = send_in_thread(&node, &invoice);
+			arrive(&node, &reserved);
+			assert_eq!(node.bolt11_payment().fail_for_id(id), Err(Error::InvalidPaymentId));
+			assert_eq!(
+				state(&node, &store, id),
+				(Some((Some(0), PaymentStatus::Pending)), Some(0))
+			);
+			reserved.1.notify_one();
+			assert_eq!(sending.join().unwrap(), Err(Error::RouteNotFound));
+		}
+
+		#[test]
+		fn a_retry_inside_a_rollback_keeps_its_own_entry() {
+			let Pair { payee, node, store } = pair(78);
+			let invoice = invoice_from(&payee);
+			let id = record_id(&invoice);
+			let ending = gate(&node.fail_stop.hooks.before_end_reservation);
+			let first = send_in_thread(&node, &invoice);
+			arrive(&node, &ending);
+			assert_eq!(state(&node, &store, id), (Some((Some(0), PaymentStatus::Failed)), Some(0)));
+
+			let reserved = gate(&node.fail_stop.hooks.after_reserve);
+			let retry = send_in_thread(&node, &invoice);
+			arrive(&node, &reserved);
+			assert_eq!(
+				state(&node, &store, id),
+				(Some((Some(1), PaymentStatus::Pending)), Some(1))
+			);
+
+			ending.1.notify_one();
+			assert_eq!(first.join().unwrap(), Err(Error::RouteNotFound));
+			assert_eq!(
+				state(&node, &store, id),
+				(Some((Some(1), PaymentStatus::Pending)), Some(1))
+			);
+
+			reserved.1.notify_one();
+			assert_eq!(retry.join().unwrap(), Err(Error::RouteNotFound));
+			assert_eq!(state(&node, &store, id), (Some((Some(1), PaymentStatus::Failed)), None));
+		}
+
+		#[test]
+		fn two_sends_at_once_hand_off_once() {
+			let Pair { payee, node, store } = pair(80);
+			let invoice = invoice_from(&payee);
+			let paused = store.gate(PAYMENTS, KvCall::Write);
+			let first = send_in_thread(&node, &invoice);
+			arrive(&node, &paused);
+			let requested = node.payment_store.lock_requests();
+			let second = send_in_thread(&node, &invoice);
+			wait_until("the second send waits on the payment lock", || {
+				node.payment_store.lock_requests() > requested
+			});
+			paused.1.notify_one();
+			assert_eq!(second.join().unwrap(), Err(Error::DuplicatePayment));
+			assert_eq!(first.join().unwrap(), Err(Error::RouteNotFound));
+			assert_eq!(hand_offs(&node), 1);
+		}
+
+		#[test]
+		fn a_removal_waiting_on_a_reserve_is_refused_as_in_flight() {
+			let Pair { payee, node, store } = pair(82);
+			let invoice = invoice_from(&payee);
+			let id = record_id(&invoice);
+			assert_eq!(node.bolt11_payment().send(&invoice, None), Err(Error::RouteNotFound));
+
+			let paused = store.gate(PAYMENTS, KvCall::Write);
+			let sending = send_in_thread(&node, &invoice);
+			arrive(&node, &paused);
+			let requested = node.payment_store.lock_requests();
+			let removing = {
+				let node = Arc::clone(&node);
+				std::thread::spawn(move || node.remove_payment(&id))
+			};
+			wait_until("the removal waits on the payment lock", || {
+				node.payment_store.lock_requests() > requested
+			});
+			let reserved = gate(&node.fail_stop.hooks.after_reserve);
+			paused.1.notify_one();
+			assert_eq!(removing.join().unwrap(), Err(Error::PaymentInFlight));
+			arrive(&node, &reserved);
+			assert_eq!(
+				state(&node, &store, id),
+				(Some((Some(1), PaymentStatus::Pending)), Some(1))
+			);
+			reserved.1.notify_one();
+			assert_eq!(sending.join().unwrap(), Err(Error::RouteNotFound));
+			assert_eq!(state(&node, &store, id), (Some((Some(1), PaymentStatus::Failed)), None));
+		}
+
+		#[test]
+		fn a_send_after_a_removal_reserves_above_its_tombstone() {
+			let Pair { payee, node, store } = pair(84);
+			let invoice = invoice_from(&payee);
+			let id = record_id(&invoice);
+			assert_eq!(node.bolt11_payment().send(&invoice, None), Err(Error::RouteNotFound));
+			node.remove_payment(&id).unwrap();
+			assert_eq!(state(&node, &store, id), (None, None));
+			assert_eq!(node.bolt11_payment().send(&invoice, None), Err(Error::RouteNotFound));
+			assert_eq!(state(&node, &store, id), (Some((Some(1), PaymentStatus::Failed)), None));
+		}
+
+		#[test]
+		fn the_fail_stop_handler_runs_once_from_a_send() {
+			let calls = Arc::new(AtomicUsize::new(0));
+			let counted = Arc::clone(&calls);
+			let handler: Box<dyn Fn(&FailStop) + Send + Sync> = Box::new(move |stop| {
+				assert_eq!(stop.operation, FailStopOperation::IndexWrite);
+				counted.fetch_add(1, Ordering::SeqCst);
+			});
+			let Pair { payee, node, store } = pair_with(86, Some(handler));
+			store.fail(RESERVATIONS, KvCall::Write, Fault::BeforeCommit);
+			let invoice = invoice_from(&payee);
+			assert_eq!(node.bolt11_payment().send(&invoice, None), Err(Error::PersistenceFailed));
+			assert_eq!(node.bolt11_payment().send(&invoice, None), Err(Error::FailStopped));
+			assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+			let panicking: Box<dyn Fn(&FailStop) + Send + Sync> =
+				Box::new(|_| panic!("the host's handler panics"));
+			let Pair { payee, node, store } = pair_with(88, Some(panicking));
+			let stopped = watch_stopped(&node);
+			store.fail(RESERVATIONS, KvCall::Write, Fault::BeforeCommit);
+			let invoice = invoice_from(&payee);
+			let sent = std::panic::catch_unwind(AssertUnwindSafe(|| {
+				node.bolt11_payment().send(&invoice, None)
+			}));
+			assert_eq!(sent.unwrap(), Err(Error::PersistenceFailed));
+			stopped.recv_timeout(DEADLINE).unwrap();
+			assert_eq!(node.stop(), Err(Error::NotRunning));
+		}
+
+		#[test]
+		fn a_dropped_reservation_write_fail_stops_the_node_as_cancelled() {
+			let cases = [
+				(RESERVATIONS, KvCall::Write, FailStopOperation::IndexWrite, true),
+				(PAYMENTS, KvCall::Write, FailStopOperation::ReserveWrite, true),
+				(PAYMENTS, KvCall::Write, FailStopOperation::RollbackWrite, false),
+				(RESERVATIONS, KvCall::Remove, FailStopOperation::IndexRemoval, false),
+			];
+			for (seed, (namespace, call, cut, in_reserve)) in (90..).step_by(2).zip(cases) {
+				let Pair { payee, node, store } = pair(seed);
+				let invoice = invoice_from(&payee);
+				let hash = invoice.payment_hash();
+				let id = record_id(&invoice);
+				let details = PaymentDetails::new(
+					id,
+					PaymentKind::Bolt11 {
+						hash,
+						preimage: None,
+						secret: None,
+						counterparty_skimmed_fee_msat: None,
+					},
+					Some(10_000),
+					None,
+					PaymentDirection::Outbound,
+					PaymentStatus::Pending,
+				);
+				if !in_reserve {
+					let reserve = node.reservations.reserve(details.clone(), Some(hash), None);
+					assert_eq!(node.runtime.block_on(reserve), Ok(0));
+				}
+				let paused = store.gate(namespace, call);
+				node.runtime.block_on(async {
+					let reservations = &node.reservations;
+					let cut_short = async {
+						if in_reserve {
+							let _ = reservations.reserve(details, Some(hash), None).await;
+						} else {
+							let error = Error::RouteNotFound;
+							let _ = reservations.roll_back(id, 0, Some(hash), None, error).await;
+						}
+					};
+					tokio::select! {
+						_ = cut_short => panic!("the store call was held"),
+						_ = paused.0.notified() => {},
+					}
+				});
+				let stop = node.fail_stop().unwrap();
+				assert_eq!((stop.operation, stop.cause), (cut, FailStopCause::Cancelled));
+				assert_eq!(node.bolt11_payment().send(&invoice, None), Err(Error::FailStopped));
+				assert_eq!(hand_offs(&node), 0);
+			}
+		}
+
+		#[test]
+		fn a_rollback_dropped_during_its_publish_leaves_nothing_in_flight() {
+			let Pair { payee, node, store } = pair(98);
+			let invoice = invoice_from(&payee);
+			let hash = invoice.payment_hash();
+			let id = record_id(&invoice);
+			let details = PaymentDetails::new(
+				id,
+				PaymentKind::Bolt11 {
+					hash,
+					preimage: None,
+					secret: None,
+					counterparty_skimmed_fee_msat: None,
+				},
+				Some(10_000),
+				None,
+				PaymentDirection::Outbound,
+				PaymentStatus::Pending,
+			);
+			let reserve = node.reservations.reserve(details.clone(), Some(hash), None);
+			assert_eq!(node.runtime.block_on(reserve), Ok(0));
+			let paused =
+				(Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+			*store.event_write_barrier.lock().unwrap() = Some(paused.clone());
+			node.runtime.block_on(async {
+				let rollback =
+					node.reservations.roll_back(id, 0, Some(hash), None, Error::RouteNotFound);
+				tokio::select! {
+					_ = rollback => panic!("the publish was held"),
+					_ = paused.0.notified() => {},
+				}
+			});
+			assert!(node.fail_stop().is_none());
+			assert_eq!(state(&node, &store, id), (Some((Some(0), PaymentStatus::Failed)), Some(0)));
+			let reserve = node.reservations.reserve(details, Some(hash), None);
+			assert_eq!(node.runtime.block_on(reserve), Ok(1));
+		}
+
+		#[cfg(feature = "unified-payments")]
+		#[test]
+		fn a_unified_send_returns_its_arms_error_when_the_rollback_fail_stops() {
+			let offer = |payee: &Node| {
+				lightning::offers::offer::OfferBuilder::new(payee.node_id())
+					.chain(bitcoin::Network::Testnet)
+					.amount_msats(10_000)
+					.build()
+					.unwrap()
+			};
+			let cases: [(u8, bool, Option<u64>, Error); 3] = [
+				(110, false, None, Error::RouteNotFound),
+				(112, true, None, Error::InvoiceRequestCreationFailed),
+				(114, true, Some(20_000), Error::PaymentSendingFailed),
+			];
+			for (seed, bolt12, amount, arms_error) in cases {
+				let Pair { payee, node, store } = pair(seed);
+				let invoice = invoice_from(&payee);
+				let address = node.onchain_payment().new_address().unwrap();
+				let mut uri = format!("bitcoin:{}?amount=0.0000001&lightning={}", address, invoice);
+				if bolt12 {
+					uri = format!("{}&lno={}", uri, offer(&payee));
+				}
+				let _release = gate_claim(&node);
+				store.fail(RESERVATIONS, KvCall::Remove, Fault::BeforeCommit);
+				let sent = node.runtime.block_on(node.unified_payment().send(&uri, amount, None));
+				assert_eq!(sent.map(|_| ()), Err(arms_error), "seed {}", seed);
+				assert_eq!(operation(&node), Some(FailStopOperation::IndexRemoval));
+				assert_eq!(hand_offs(&node), 1);
+				if bolt12 {
+					assert_eq!(state(&node, &store, record_id(&invoice)), (None, None));
+				}
+			}
+		}
 	}
 }

@@ -18,6 +18,7 @@ mod hrn;
 pub(crate) mod inbound_hash_index;
 mod metadata;
 mod onchain;
+pub(crate) mod reservation;
 mod spontaneous;
 pub(crate) mod store;
 pub(crate) mod tombstone;

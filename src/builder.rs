@@ -101,6 +101,10 @@ use crate::message_handler::NodeCustomMessageHandler;
 use crate::payment::asynchronous::om_mailbox::OnionMessageMailbox;
 use crate::payment::forwarding_store::ForwardingStore;
 use crate::payment::inbound_hash_index::InboundPaymentHashIndex;
+use crate::payment::reservation::{
+	ReservationIndex, Reservations, OUTBOUND_RESERVATIONS_PRIMARY_NAMESPACE,
+	OUTBOUND_RESERVATIONS_SECONDARY_NAMESPACE,
+};
 use crate::payment::tombstone::{
 	OUTBOUND_TOMBSTONES_PRIMARY_NAMESPACE, OUTBOUND_TOMBSTONES_SECONDARY_NAMESPACE,
 };
@@ -1720,6 +1724,7 @@ fn build_with_store_internal(
 		payment_tracker_res,
 		channel_tx_facts_store_res,
 		address_pool_res,
+		reservations_res,
 	) = runtime.block_on(async move {
 		tokio::join!(
 			read_n_objects(
@@ -1750,6 +1755,12 @@ fn build_with_store_internal(
 				Arc::clone(&logger_ref),
 			),
 			read_address_pool(&*kv_store_ref, &*logger_ref),
+			read_all_objects(
+				&*kv_store_ref,
+				OUTBOUND_RESERVATIONS_PRIMARY_NAMESPACE,
+				OUTBOUND_RESERVATIONS_SECONDARY_NAMESPACE,
+				Arc::clone(&logger_ref),
+			),
 		)
 	});
 
@@ -1792,6 +1803,21 @@ fn build_with_store_internal(
 		Arc::clone(&kv_store),
 		Arc::clone(&logger),
 	)));
+
+	let reservation_index = match reservations_res {
+		Ok(entries) => Arc::new(ReservationIndex::new(DataStore::new(
+			entries,
+			KeepAllEntries,
+			OUTBOUND_RESERVATIONS_PRIMARY_NAMESPACE.to_string(),
+			OUTBOUND_RESERVATIONS_SECONDARY_NAMESPACE.to_string(),
+			Arc::clone(&kv_store),
+			Arc::clone(&logger),
+		))),
+		Err(e) => {
+			log_error!(logger, "Failed to read the reservation index from store: {}", e);
+			return Err(BuildError::ReadFailed);
+		},
+	};
 
 	let inbound_payment_hash_index = Arc::new(InboundPaymentHashIndex::new(
 		Arc::clone(&kv_store),
@@ -2832,6 +2858,16 @@ fn build_with_store_internal(
 		BuildError::RuntimeSetupFailed
 	})?;
 
+	let reservations = Arc::new(Reservations::new(
+		Arc::clone(&payment_store),
+		Arc::clone(&tombstones),
+		reservation_index,
+		Arc::clone(&event_queue),
+		Arc::clone(&channel_manager),
+		Arc::clone(&fail_stop),
+		Arc::clone(&logger),
+	));
+
 	Ok(Node {
 		runtime,
 		stop_sender,
@@ -2862,6 +2898,7 @@ fn build_with_store_internal(
 		peer_store,
 		payment_store,
 		tombstones,
+		reservations,
 		inbound_payment_hash_index,
 		forwarding_store,
 		forwarded_payment_aggregation_retention_secs,
