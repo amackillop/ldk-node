@@ -5250,7 +5250,9 @@ async fn a_send_cannot_spend_a_broadcast_rounds_change_before_a_sync_sees_the_ro
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let esplora = SplitEsplora::start(&electrsd);
 	let node_a = setup_node(&TestChainSource::Esplora(&electrsd), random_config());
-	let node_b = setup_node_on_esplora_url(&electrsd, esplora.url.clone(), random_config());
+	let config_b = random_config();
+	let store_b = TestSyncStore::new(config_b.node_config.storage_dir_path.clone().into());
+	let node_b = setup_node_on_esplora_url(&electrsd, esplora.url.clone(), config_b, store_b);
 	premine_and_distribute_funds(
 		&bitcoind.client,
 		&electrsd.client,
@@ -5323,6 +5325,102 @@ async fn a_send_cannot_spend_a_broadcast_rounds_change_before_a_sync_sees_the_ro
 	tokio::time::sleep(Duration::from_secs(1)).await;
 	node_b.sync_wallets().unwrap();
 	node_b.onchain_payment().send_to_address(&address, 1_200_000, None).unwrap();
+}
+
+/// On an inbound channel, LDK stops listing a splice once it locks, and a lagging sync can evict it:
+/// the round's record keeps its inputs locked across a restart until it is deep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_restart_keeps_the_inputs_of_a_locked_splice_a_lagging_sync_evicted_locked() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let esplora = SplitEsplora::start(&electrsd);
+	// Node A locks node B's splice at zero confirmations only if it trusts node B, so node B is
+	// built once for its id before node A.
+	let mut config_b = random_config();
+	let store_b = TestSyncStore::new(config_b.node_config.storage_dir_path.clone().into());
+	let node_b = setup_node_on_esplora_url(
+		&electrsd,
+		esplora.url.clone(),
+		config_b.clone(),
+		store_b.clone(),
+	);
+	let node_b_id = node_b.node_id();
+	node_b.stop().unwrap();
+	drop(node_b);
+	let mut config_a = random_config();
+	config_a.node_config.trusted_peers_0conf.push(node_b_id);
+	let node_a = setup_node(&TestChainSource::Esplora(&electrsd), config_a);
+	config_b.node_config.trusted_peers_0conf.push(node_a.node_id());
+	let node_b = setup_node_on_esplora_url(
+		&electrsd,
+		esplora.url.clone(),
+		config_b.clone(),
+		store_b.clone(),
+	);
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![node_a.onchain_payment().new_address().unwrap()],
+		Amount::from_sat(1_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	open_channel(&node_a, &node_b, 500_000, false, &electrsd).await;
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	let user_channel_id_b = expect_channel_ready_event!(node_b, node_a.node_id());
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	distribute_funds_unconfirmed(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![node_b.onchain_payment().new_address().unwrap()],
+		Amount::from_sat(1_000_000),
+	)
+	.await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_b.sync_wallets().unwrap();
+	assert_eq!(node_b.list_balances().spendable_onchain_balance_sats, 1_000_000);
+
+	node_b.splice_in(&user_channel_id_b, node_a.node_id(), 300_000, None).unwrap();
+	let round = expect_splice_negotiated_event!(node_b, node_a.node_id()).txid;
+	wait_for_tx(&electrsd.client, round).await;
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+	let change = wait_for_onchain_total(&node_b, |total| total > 0 && total < 700_000).await;
+
+	let (_lagging, lagging_electrsd) = lagging_backend(&bitcoind).await;
+	esplora.read_from(&lagging_electrsd);
+	node_b.sync_wallets().unwrap();
+	let balances = node_b.list_balances();
+	assert_eq!(balances.total_onchain_balance_sats, 1_000_000, "the deposit is back: {balances:?}");
+	assert_eq!(balances.spendable_onchain_balance_sats, 0, "and locked: {balances:?}");
+
+	node_b.stop().unwrap();
+	drop(node_b);
+	let node_b = setup_node_on_esplora_url(&electrsd, esplora.url.clone(), config_b, store_b);
+
+	let balances = node_b.list_balances();
+	assert_eq!(balances.total_onchain_balance_sats, 1_000_000, "{balances:?}");
+	assert_eq!(
+		balances.spendable_onchain_balance_sats, 0,
+		"the deposit is still locked: {balances:?}"
+	);
+	let address = node_a.onchain_payment().new_address().unwrap();
+	assert_eq!(
+		node_b.onchain_payment().send_to_address(&address, 100_000, None),
+		Err(NodeError::InsufficientFunds)
+	);
+
+	esplora.read_from(&electrsd);
+	tokio::time::sleep(Duration::from_secs(1)).await;
+	node_b.sync_wallets().unwrap();
+	let balances = node_b.list_balances();
+	assert_eq!(
+		balances.total_onchain_balance_sats, change,
+		"only the change is left: {balances:?}"
+	);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

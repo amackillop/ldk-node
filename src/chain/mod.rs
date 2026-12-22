@@ -35,6 +35,7 @@ use crate::logger::{log_debug, log_info, log_trace, LdkLogger, Logger};
 use crate::payment::NodeOffersMessageHandler;
 use crate::tx_broadcaster::BroadcastPackage;
 use crate::types::{Broadcaster, ChainMonitor, ChannelManager, DynStore, Sweeper, Wallet};
+use crate::wallet::HELD_BROADCAST_RETRY;
 use crate::{Error, PersistedNodeMetrics};
 
 /// We use this parent-child TRUC package to make sure the configured chain source supports
@@ -636,6 +637,20 @@ impl ChainSource {
 				}
 				package = self.tx_broadcaster.next_package() => package,
 			};
+			let package = match wallet.prepare_broadcast(package).await {
+				Ok(package) => package,
+				Err(held) => {
+					let tx_broadcaster = Arc::clone(&self.tx_broadcaster);
+					tokio::spawn(async move {
+						tokio::time::sleep(HELD_BROADCAST_RETRY).await;
+						tx_broadcaster.requeue(held);
+					});
+					continue;
+				},
+			};
+			if package.is_empty() {
+				continue;
+			}
 			let rounds = wallet.pick_broadcast_rounds(&package);
 			let accepted = self.broadcast(package).await;
 			wallet.queue_broadcast_rounds(rounds, &accepted);

@@ -5,7 +5,7 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Deref;
 use std::sync::Mutex as StdMutex;
 
@@ -21,22 +21,56 @@ use crate::logger::{log_trace, LdkLogger};
 /// `broadcast_transactions` call, or a single transaction the wallet broadcasts itself. Queued
 /// until the background task sends it. Built only from one such source, so unrelated transactions
 /// can't be grouped into one package by accident.
-pub(crate) struct BroadcastPackage(Vec<Transaction>);
+pub(crate) struct BroadcastPackage {
+	txs: Vec<Transaction>,
+	/// Whether LDK handed any of them over as a channel funding.
+	has_funding: bool,
+}
 
 impl BroadcastPackage {
 	/// The txids of the packaged transactions, identifying the package's effect on chain.
 	fn txids(&self) -> Vec<Txid> {
-		self.0.iter().map(Transaction::compute_txid).collect()
+		self.txs.iter().map(Transaction::compute_txid).collect()
+	}
+
+	fn new(txs: Vec<Transaction>) -> Self {
+		Self { txs, has_funding: false }
+	}
+
+	#[cfg(test)]
+	pub(crate) fn for_test(txs: Vec<(Transaction, Option<LdkTransactionType>)>) -> Self {
+		let has_funding = txs
+			.iter()
+			.any(|(_, tx_type)| matches!(tx_type, Some(LdkTransactionType::Funding { .. })));
+		Self { txs: txs.into_iter().map(|(tx, _)| tx).collect(), has_funding }
+	}
+
+	pub(crate) fn txid_set(&self) -> HashSet<Txid> {
+		self.txs.iter().map(Transaction::compute_txid).collect()
+	}
+
+	pub(crate) fn has_funding(&self) -> bool {
+		self.has_funding
+	}
+
+	/// The package without the transactions `txids` names.
+	pub(crate) fn without(self, txids: &HashSet<Txid>) -> Self {
+		let txs = self.txs.into_iter().filter(|tx| !txids.contains(&tx.compute_txid())).collect();
+		Self { txs, has_funding: self.has_funding }
+	}
+
+	pub(crate) fn is_empty(&self) -> bool {
+		self.txs.is_empty()
 	}
 
 	/// The packaged transactions, in the order they were handed over.
 	pub(crate) fn transactions(&self) -> impl Iterator<Item = &Transaction> {
-		self.0.iter()
+		self.txs.iter()
 	}
 
 	/// Consumes the package into its transactions, ready for the chain client.
 	pub(crate) fn into_sorted_transactions(self) -> SortedTransactions {
-		SortedTransactions::sort_parents_child_package_topologically(self.0)
+		SortedTransactions::sort_parents_child_package_topologically(self.txs)
 	}
 }
 
@@ -139,7 +173,12 @@ where
 
 	/// Queues a transaction the wallet broadcasts on its own behalf.
 	pub(crate) fn broadcast(&self, tx: Transaction) {
-		self.queue_package(BroadcastPackage(vec![tx]));
+		self.queue_package(BroadcastPackage::new(vec![tx]));
+	}
+
+	/// Queues `package` again, after the wallet held it back.
+	pub(crate) fn requeue(&self, package: BroadcastPackage) {
+		self.queue_package(package);
 	}
 
 	fn queue_package(&self, package: BroadcastPackage) {
@@ -153,7 +192,10 @@ where
 	L::Target: LdkLogger,
 {
 	fn broadcast_transactions(&self, txs: &[(&Transaction, LdkTransactionType)]) {
-		self.queue_package(BroadcastPackage(txs.iter().map(|(tx, _)| (*tx).clone()).collect()));
+		let has_funding =
+			txs.iter().any(|(_, tx_type)| matches!(tx_type, LdkTransactionType::Funding { .. }));
+		let txs = txs.iter().map(|(tx, _)| (*tx).clone()).collect();
+		self.queue_package(BroadcastPackage { txs, has_funding });
 	}
 }
 
@@ -322,9 +364,9 @@ mod tests {
 		let (tx_a, tx_b) = (parent_tx(1), parent_tx(2));
 		let queue = BroadcastQueue::new();
 
-		queue.push(BroadcastPackage(vec![tx_a.clone()]));
-		queue.push(BroadcastPackage(vec![tx_b.clone()]));
-		queue.push(BroadcastPackage(vec![tx_a.clone()]));
+		queue.push(BroadcastPackage::new(vec![tx_a.clone()]));
+		queue.push(BroadcastPackage::new(vec![tx_b.clone()]));
+		queue.push(BroadcastPackage::new(vec![tx_a.clone()]));
 
 		assert_eq!(
 			drain(&queue).await,
@@ -345,7 +387,7 @@ mod tests {
 		let (_, next) = tokio::join!(
 			async {
 				tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-				queue.push(BroadcastPackage(vec![tx.clone()]));
+				queue.push(BroadcastPackage::new(vec![tx.clone()]));
 			},
 			tokio::time::timeout(std::time::Duration::from_secs(5), queue.next()),
 		);
