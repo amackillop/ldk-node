@@ -572,7 +572,8 @@ pub enum Event {
 	/// [`Node::splice_tx_status`] reports it: it started being followed, confirmed, its
 	/// confirmation count changed (up to LDK's `ANTI_REORG_DELAY`, past which it is treated as
 	/// final), it was reorged out, or another transaction spending the same funding confirmed
-	/// instead or was reorged out. A restart may raise it again for a status already reported.
+	/// instead, was reorged out, or reached `ANTI_REORG_DELAY`, although the status then reads as
+	/// before. A restart may raise it again for a status already reported.
 	///
 	/// Only raised if [`Config::emit_splice_tx_status_changed_events`] is enabled.
 	///

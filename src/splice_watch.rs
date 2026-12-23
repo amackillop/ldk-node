@@ -9,6 +9,7 @@
 //! deep, or which other transaction spent the funding it replaces, across reorgs and later
 //! splices of the channel.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use bitcoin::block::Header;
@@ -123,18 +124,27 @@ impl_writeable_tlv_based!(Live, {
 	(4, tip_hash, option),
 });
 
+/// What a caller sees of one version.
+#[derive(Debug, PartialEq, Eq)]
+struct Seen {
+	/// With confirmations counted only up to [`ANTI_REORG_DELAY`].
+	status: SpliceTxStatus,
+	/// Whether the spend the status rests on is treated as final.
+	settled: bool,
+}
+
 impl Live {
 	/// Whether a spend is treated as final, at LDK's [`ANTI_REORG_DELAY`].
 	fn is_settled(&self, spend: &Spend) -> bool {
 		confirmations(spend.height, self.tip_height) >= ANTI_REORG_DELAY
 	}
 
-	/// Each version's status, with confirmations counted only up to [`ANTI_REORG_DELAY`], so that
-	/// comparing two of these shows what changed for a caller.
-	fn changes_seen(&self) -> Vec<(Txid, SpliceTxStatus)> {
+	/// What a caller sees of each version, so that comparing two of these shows what changed.
+	fn changes_seen(&self) -> Vec<(Txid, Seen)> {
 		self.watches
 			.iter()
 			.flat_map(|watch| {
+				let settled = watch.spend.as_ref().is_some_and(|spend| self.is_settled(spend));
 				watch.versions.iter().map(move |txid| {
 					let status = match watch.status(txid, self.tip_height) {
 						SpliceTxStatus::Confirmed { height, block_hash, confirmations } => {
@@ -146,7 +156,7 @@ impl Live {
 						},
 						status => status,
 					};
-					(*txid, status)
+					(*txid, Seen { status, settled })
 				})
 			})
 			.collect()
@@ -230,12 +240,12 @@ impl Live {
 	}
 }
 
-/// The txids whose status differs between `before` and `after`.
-fn changed(before: &[(Txid, SpliceTxStatus)], after: &[(Txid, SpliceTxStatus)]) -> Vec<Txid> {
+/// The txids whose status, or whether it is final, differs between `before` and `after`.
+fn changed(before: &[(Txid, Seen)], after: &[(Txid, Seen)]) -> Vec<Txid> {
 	after
 		.iter()
-		.filter(|(txid, status)| {
-			before.iter().find(|(known, _)| known == txid).map(|(_, old)| old) != Some(status)
+		.filter(|(txid, seen)| {
+			before.iter().find(|(known, _)| known == txid).map(|(_, old)| old) != Some(seen)
 		})
 		.map(|(txid, _)| *txid)
 		.collect()
@@ -312,6 +322,14 @@ struct Writer {
 	// Clear during an update, and after one that did not get to its end, so the next writes the live
 	// watches even if it changes nothing itself.
 	live_persisted: bool,
+	// The txids to raise an event for, each kept until it is queued.
+	unraised: VecDeque<Txid>,
+}
+
+impl Writer {
+	fn new(live_persisted: bool) -> Self {
+		Self { live_persisted, unraised: VecDeque::new() }
+	}
 }
 
 pub(crate) struct SpliceWatch {
@@ -378,7 +396,7 @@ impl SpliceWatch {
 		}
 		Ok(Self {
 			state: Mutex::new(State { live, settled }),
-			writer: tokio::sync::Mutex::new(Writer { live_persisted }),
+			writer: tokio::sync::Mutex::new(Writer::new(live_persisted)),
 			kv_store,
 			chain_source,
 			event_queue,
@@ -446,7 +464,7 @@ impl SpliceWatch {
 	/// changed if events are enabled, then persists the result: each watch that settled under its
 	/// own key, and the live watches whenever they or, while any is live, their tip changed. As
 	/// the events precede the writes, a crash in between raises them again after a restart, and a
-	/// failed event fails the update before anything is written.
+	/// failed event fails the update before anything is written. The next update raises it again.
 	///
 	/// The result is readable before the events are raised, so that whoever handles one finds it.
 	fn update(&self, update: impl FnOnce(&mut Live)) -> Result<(), io::Error> {
@@ -462,10 +480,14 @@ impl SpliceWatch {
 			update(&mut state.live);
 			(previous, state.live.clone())
 		};
-		let changed_txids = changed(&previous.changes_seen(), &live.changes_seen());
 
 		if let Some(event_queue) = &self.event_queue {
-			for txid in changed_txids {
+			for txid in changed(&previous.changes_seen(), &live.changes_seen()) {
+				if !writer.unraised.contains(&txid) {
+					writer.unraised.push_back(txid);
+				}
+			}
+			while let Some(txid) = writer.unraised.front().copied() {
 				let event = Event::SpliceTxStatusChanged { txid };
 				if let Err(e) = self.runtime.block_on(event_queue.add_event(event)) {
 					log_error!(
@@ -476,6 +498,7 @@ impl SpliceWatch {
 					);
 					return Err(io::Error::new(io::ErrorKind::Other, e));
 				}
+				writer.unraised.pop_front();
 			}
 		}
 
@@ -573,6 +596,7 @@ impl Listen for SpliceWatch {
 
 #[cfg(test)]
 mod tests {
+	use std::sync::atomic::Ordering;
 	use std::time::Duration;
 
 	use bitcoin::hashes::Hash;
@@ -833,6 +857,37 @@ mod tests {
 	}
 
 	#[test]
+	fn a_competing_spend_is_a_change_again_when_it_settles() {
+		let (splice, bump) = (spending(funding(), 1), spending(funding(), 2));
+		let mut live = watching(&[&splice, &bump]);
+		live.confirmed([&spending(funding(), 3)].into_iter(), 101, hash(1));
+		live.tip_height = 101;
+		let changes: Vec<Vec<Txid>> = (102..=101 + ANTI_REORG_DELAY)
+			.map(|height| {
+				let before = live.changes_seen();
+				live.tip_height = height;
+				changed(&before, &live.changes_seen())
+			})
+			.collect();
+		let both = vec![splice.compute_txid(), bump.compute_txid()];
+		assert_eq!(changes, vec![vec![], vec![], vec![], vec![], both, vec![]]);
+	}
+
+	#[test]
+	fn the_confirmation_that_settles_a_version_is_one_change() {
+		let (splice, bump) = (spending(funding(), 1), spending(funding(), 2));
+		let mut live = watching(&[&splice, &bump]);
+		live.confirmed([&splice].into_iter(), 101, hash(1));
+		live.tip_height = 101 + ANTI_REORG_DELAY - 2;
+		let before = live.changes_seen();
+		live.tip_height += 1;
+		assert_eq!(
+			changed(&before, &live.changes_seen()),
+			vec![splice.compute_txid(), bump.compute_txid()]
+		);
+	}
+
+	#[test]
 	fn a_version_starting_to_be_watched_is_a_change() {
 		let splice = spending(funding(), 1);
 		let mut live = Live::default();
@@ -942,6 +997,71 @@ mod tests {
 		let stored = stored_live(&store, &node).expect("the watch is stored");
 		assert_eq!(stored.watches[0].versions, vec![splice.compute_txid(), bump.compute_txid()]);
 		assert_eq!(stored.watches[0].spend.as_ref().map(|s| s.txid), Some(splice.compute_txid()));
+	}
+
+	/// The queued events, which must all be status changes, taken off the queue.
+	fn take_status_changes(node: &TestNode) -> Vec<Txid> {
+		std::iter::from_fn(|| match node.next_event()? {
+			Event::SpliceTxStatusChanged { txid } => {
+				node.event_handled().unwrap();
+				Some(txid)
+			},
+			event => panic!("unexpected event {event:?}"),
+		})
+		.collect()
+	}
+
+	fn header() -> Header {
+		bitcoin::constants::genesis_block(bitcoin::Network::Regtest).header
+	}
+
+	fn live_watches(node: &TestNode) -> usize {
+		node.splice_watch.state.lock().unwrap().live.watches.len()
+	}
+
+	/// A node with two versions that a third transaction, spending `funding()` with value 3, has
+	/// just beaten for good, whose events could not be queued, and the txids of the two.
+	fn node_with_due_events() -> (TestNode, Vec<Txid>) {
+		let store = SharedBarrierTestStore::new();
+		let node = node_over(store.clone());
+		let (splice, bump) = (spending(funding(), 1), spending(funding(), 2));
+		let both = vec![splice.compute_txid(), bump.compute_txid()];
+		follow(&node, &splice).unwrap();
+		follow(&node, &bump).unwrap();
+		let watch = &node.splice_watch;
+		watch.transactions_confirmed(&header(), &[(1, &spending(funding(), 3))], 1);
+		watch.best_block_updated(&header(), ANTI_REORG_DELAY - 1);
+		assert_eq!(take_status_changes(&node), [both.clone(), both.clone()].concat());
+
+		store.fail_event_writes.store(true, Ordering::SeqCst);
+		watch.best_block_updated(&header(), ANTI_REORG_DELAY);
+		store.fail_event_writes.store(false, Ordering::SeqCst);
+		assert_eq!(take_status_changes(&node), vec![]);
+		assert_eq!(live_watches(&node), 1, "the watch was retired before its events were raised");
+		(node, both)
+	}
+
+	#[test]
+	fn a_reorg_while_an_event_is_due_raises_it_once() {
+		let (node, both) = node_with_due_events();
+		let watch = &node.splice_watch;
+		watch.transaction_unconfirmed(&spending(funding(), 3).compute_txid());
+		assert_eq!(take_status_changes(&node), both);
+		assert_eq!(node.splice_tx_status(&both[0]), Some(SpliceTxStatus::Unconfirmed));
+		watch.best_block_updated(&header(), ANTI_REORG_DELAY + 1);
+		assert_eq!(take_status_changes(&node), vec![]);
+		assert_eq!(live_watches(&node), 1);
+	}
+
+	#[test]
+	fn an_event_that_could_not_be_queued_is_raised_by_the_next_update() {
+		let (node, both) = node_with_due_events();
+		let watch = &node.splice_watch;
+		watch.best_block_updated(&header(), ANTI_REORG_DELAY + 1);
+		assert_eq!(take_status_changes(&node), both);
+		assert_eq!(live_watches(&node), 0);
+		watch.best_block_updated(&header(), ANTI_REORG_DELAY + 2);
+		assert_eq!(take_status_changes(&node), vec![]);
 	}
 
 	/// While one task writes the event queue, a sync that has a change to report waits for it. A
