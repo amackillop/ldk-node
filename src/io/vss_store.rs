@@ -49,6 +49,7 @@ use crate::builder::optionally_install_rustls_cryptoprovider;
 use crate::entropy::NodeEntropy;
 use crate::io::utils::check_namespace_key_validity;
 use crate::lnurl_auth::LNURL_AUTH_HARDENED_CHILD_INDEX;
+use crate::logger::{log_error, LdkLogger, Logger};
 use crate::runtime::StoreRuntime;
 
 type CustomRetryPolicy = FilteredRetryPolicy<
@@ -97,12 +98,13 @@ pub struct VssStore {
 	next_version: Mutex<u64>,
 	// A VSS-internal runtime that drives VSS I/O independently from the node runtime.
 	internal_runtime: Option<Arc<StoreRuntime>>,
+	logger: Arc<Logger>,
 }
 
 impl VssStore {
 	pub(crate) fn new(
 		base_url: String, store_id: String, vss_seed: [u8; 32],
-		header_provider: Arc<dyn VssHeaderProvider>,
+		header_provider: Arc<dyn VssHeaderProvider>, logger: Arc<Logger>,
 	) -> io::Result<Self> {
 		#[cfg(target_has_atomic = "64")]
 		let next_version = AtomicU64::new(1);
@@ -128,8 +130,13 @@ impl VssStore {
 		);
 
 		let async_retry_policy = retry_policy();
-		let async_client =
-			VssClient::new_with_headers(base_url, async_retry_policy, header_provider);
+		let async_client = VssClient::new_with_headers(
+			base_url.clone(),
+			async_retry_policy,
+			Arc::clone(&header_provider),
+		);
+		let lazy_removal_client =
+			VssClient::new_with_headers(base_url, lazy_removal_retry_policy(), header_provider);
 
 		let setup_store_id = store_id.clone();
 		let runtime_handle = internal_runtime.handle().clone();
@@ -154,13 +161,14 @@ impl VssStore {
 		let inner = Arc::new(VssStoreInner::new(
 			schema_version,
 			async_client,
+			lazy_removal_client,
 			store_id,
 			data_encryption_key,
 			key_obfuscator,
 			entropy_source,
 		));
 
-		Ok(Self { inner, next_version, internal_runtime: Some(internal_runtime) })
+		Ok(Self { inner, next_version, internal_runtime: Some(internal_runtime), logger })
 	}
 
 	fn internal_runtime(&self) -> Arc<StoreRuntime> {
@@ -268,9 +276,12 @@ impl KVStore for VssStore {
 		let inner = Arc::clone(&self.inner);
 		let runtime = self.internal_runtime();
 		let fut = async move {
+			// Taken before the key's lock, so that a removal waiting its turn never holds up a write.
+			let _permit = if lazy { Some(inner.lazy_removal_permit.lock().await) } else { None };
+			let client = if lazy { &inner.lazy_removal_client } else { &inner.async_client };
 			inner
 				.remove_internal(
-					&inner.async_client,
+					client,
 					inner_lock_ref,
 					locking_key,
 					version,
@@ -280,10 +291,13 @@ impl KVStore for VssStore {
 				)
 				.await
 		};
+		let logger = Arc::clone(&self.logger);
 		async move {
 			if lazy {
 				runtime.spawn(async move {
-					let _ = fut.await;
+					if let Err(e) = fut.await {
+						log_error!(logger, "Gave up on a lazy removal, its key stays: {}", e);
+					}
 				});
 				Ok(())
 			} else {
@@ -372,6 +386,9 @@ struct VssStoreInner {
 	// A secondary client that will only be used for async persistence via `KVStore`, to ensure TCP
 	// connections aren't shared between our outer and the internal runtime.
 	async_client: VssClient<CustomRetryPolicy>,
+	// Used by lazy removals alone. A client sends everything over one connection, on which a write
+	// waits for the answers to all earlier requests.
+	lazy_removal_client: VssClient<CustomRetryPolicy>,
 	store_id: String,
 	data_encryption_key: [u8; 32],
 	key_obfuscator: KeyObfuscator,
@@ -379,23 +396,27 @@ struct VssStoreInner {
 	// Per-key locks that ensures that we don't have concurrent writes to the same namespace/key.
 	// The lock also encapsulates the latest written version per key.
 	locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<u64>>>>,
+	// Held by the one lazy removal that may run at a time.
+	lazy_removal_permit: tokio::sync::Mutex<()>,
 }
 
 impl VssStoreInner {
 	pub(crate) fn new(
 		schema_version: VssSchemaVersion, async_client: VssClient<CustomRetryPolicy>,
-		store_id: String, data_encryption_key: [u8; 32], key_obfuscator: KeyObfuscator,
-		entropy_source: RandomBytes,
+		lazy_removal_client: VssClient<CustomRetryPolicy>, store_id: String,
+		data_encryption_key: [u8; 32], key_obfuscator: KeyObfuscator, entropy_source: RandomBytes,
 	) -> Self {
 		let locks = Mutex::new(HashMap::new());
 		Self {
 			schema_version,
 			async_client,
+			lazy_removal_client,
 			store_id,
 			data_encryption_key,
 			key_obfuscator,
 			entropy_source,
 			locks,
+			lazy_removal_permit: tokio::sync::Mutex::new(()),
 		}
 	}
 
@@ -807,9 +828,21 @@ fn derive_data_encryption_and_obfuscation_keys(vss_seed: &[u8; 32]) -> ([u8; 32]
 }
 
 fn retry_policy() -> CustomRetryPolicy {
-	ExponentialBackoffRetryPolicy::new(Duration::from_millis(10))
-		.with_max_attempts(100)
-		.with_max_total_delay(Duration::from_secs(180))
+	retry_policy_of(Duration::from_millis(10), 100, Duration::from_secs(180))
+}
+
+/// Tries three times, 0.5 and 1.5 seconds apart. The caller of a lazy removal must cope with one
+/// that is lost, and all others wait while one is retried.
+fn lazy_removal_retry_policy() -> CustomRetryPolicy {
+	retry_policy_of(Duration::from_millis(500), 3, Duration::from_secs(3))
+}
+
+fn retry_policy_of(
+	base_delay: Duration, max_attempts: u32, max_total_delay: Duration,
+) -> CustomRetryPolicy {
+	ExponentialBackoffRetryPolicy::new(base_delay)
+		.with_max_attempts(max_attempts)
+		.with_max_total_delay(max_total_delay)
 		.with_max_jitter(Duration::from_millis(100))
 		.skip_retry_on_error(Box::new(|e: &VssError| {
 			matches!(
@@ -984,6 +1017,7 @@ pub struct VssStoreBuilder {
 	vss_url: String,
 	store_id: String,
 	network: Network,
+	logger: Arc<Logger>,
 }
 
 impl VssStoreBuilder {
@@ -991,7 +1025,13 @@ impl VssStoreBuilder {
 	pub fn new(
 		node_entropy: NodeEntropy, vss_url: String, store_id: String, network: Network,
 	) -> Self {
-		Self { node_entropy, vss_url, store_id, network }
+		let logger = Arc::new(Logger::new_log_facade());
+		Self { node_entropy, vss_url, store_id, network, logger }
+	}
+
+	/// Has the store log to `logger` instead of the `log` facade.
+	pub(crate) fn with_logger(self, logger: Arc<Logger>) -> Self {
+		Self { logger, ..self }
 	}
 
 	/// Builds a [`VssStore`] with the simple signature-based authentication scheme.
@@ -1132,6 +1172,7 @@ impl VssStoreBuilder {
 			self.store_id.clone(),
 			vss_seed_bytes,
 			header_provider,
+			Arc::clone(&self.logger),
 		)
 		.map_err(|_| VssStoreBuildError::StoreSetupFailed)?;
 
@@ -1145,10 +1186,12 @@ mod local_server_tests {
 	use std::net::{TcpListener, TcpStream};
 
 	use vss_client::types::{
-		ErrorCode, ErrorResponse, GetObjectResponse, ListKeyVersionsResponse, PutObjectResponse,
+		DeleteObjectResponse, ErrorCode, ErrorResponse, GetObjectResponse, ListKeyVersionsResponse,
+		PutObjectResponse,
 	};
 
 	use super::*;
+	use crate::logger::{LogRecord, LogWriter};
 
 	fn read_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
 		let mut request = Vec::new();
@@ -1181,8 +1224,12 @@ mod local_server_tests {
 	}
 
 	fn write_response(stream: &mut TcpStream, status: &str, body: Vec<u8>) {
+		write_response_on(stream, status, body, "close");
+	}
+
+	fn write_response_on(stream: &mut TcpStream, status: &str, body: Vec<u8>, connection: &str) {
 		let headers = format!(
-			"HTTP/1.1 {status}\r\ncontent-length: {}\r\nvss-protocol-version: 0\r\nconnection: close\r\n\r\n",
+			"HTTP/1.1 {status}\r\ncontent-length: {}\r\nvss-protocol-version: 0\r\nconnection: {connection}\r\n\r\n",
 			body.len()
 		);
 		stream.write_all(headers.as_bytes()).unwrap();
@@ -1237,6 +1284,7 @@ mod local_server_tests {
 			"store".to_string(),
 			[42; 32],
 			Arc::new(FixedHeaders::new(HashMap::new())),
+			Arc::new(Logger::new_log_facade()),
 		)
 		.unwrap();
 		KVStore::write(&store, "namespace", "", "key", vec![42]).await.unwrap();
@@ -1247,6 +1295,213 @@ mod local_server_tests {
 			nonce(&put_requests[1]),
 			"schema setup and the first store write reused an encryption nonce"
 		);
+	}
+
+	/// A VSS that keeps objects in memory, and connections open.
+	#[derive(Default)]
+	struct InMemoryVss {
+		objects: Mutex<HashMap<String, KeyValue>>,
+		removals: Mutex<Removals>,
+	}
+
+	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+	struct Removals {
+		/// How long each takes.
+		duration: Duration,
+		/// How many more are refused.
+		refused: usize,
+		in_flight: usize,
+		most_in_flight: usize,
+		done: usize,
+	}
+
+	impl InMemoryVss {
+		/// Serves requests in the background, each connection on a thread of its own, and returns a
+		/// store set up on them.
+		fn start(removals: Removals, logger: Logger) -> (Arc<Self>, VssStore) {
+			let server =
+				Arc::new(Self { removals: Mutex::new(removals), ..InMemoryVss::default() });
+			let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+			let base_url = format!("http://{}", listener.local_addr().unwrap());
+			let serving = Arc::clone(&server);
+			std::thread::spawn(move || {
+				for stream in listener.incoming() {
+					let serving = Arc::clone(&serving);
+					std::thread::spawn(move || serving.serve(stream.unwrap()));
+				}
+			});
+			let header_provider = Arc::new(FixedHeaders::new(HashMap::new()));
+			let store_id = "store".to_string();
+			let store =
+				VssStore::new(base_url, store_id, [42; 32], header_provider, Arc::new(logger));
+			(server, store.unwrap())
+		}
+
+		fn serve(&self, mut stream: TcpStream) {
+			while stream.peek(&mut [0]).is_ok_and(|bytes| bytes > 0) {
+				let (path, body) = read_request(&mut stream);
+				let (status, body) = match self.answer(&path, &body[..]) {
+					Ok(body) => ("200 OK", body),
+					Err((status, error_code)) => {
+						let error_code = error_code.into();
+						let response = ErrorResponse { error_code, message: "refused".to_string() };
+						(status, response.encode_to_vec())
+					},
+				};
+				write_response_on(&mut stream, status, body, "keep-alive");
+			}
+		}
+
+		fn answer(&self, path: &str, body: &[u8]) -> Result<Vec<u8>, (&'static str, ErrorCode)> {
+			match path {
+				"/deleteObject" => {
+					let request = DeleteObjectRequest::decode(body).unwrap();
+					self.remove(&request.key_value.unwrap().key)?;
+					Ok(DeleteObjectResponse::default().encode_to_vec())
+				},
+				"/getObject" => {
+					let request = GetObjectRequest::decode(body).unwrap();
+					let value = self.objects.lock().unwrap().get(&request.key).cloned();
+					value
+						.map(|value| GetObjectResponse { value: Some(value) }.encode_to_vec())
+						.ok_or(("404 Not Found", ErrorCode::NoSuchKeyException))
+				},
+				"/listKeyVersions" => Ok(ListKeyVersionsResponse::default().encode_to_vec()),
+				"/putObjects" => {
+					let request = PutObjectRequest::decode(body).unwrap();
+					let written = request.transaction_items.into_iter();
+					self.objects.lock().unwrap().extend(written.map(|kv| (kv.key.clone(), kv)));
+					Ok(PutObjectResponse::default().encode_to_vec())
+				},
+				_ => panic!("unexpected VSS endpoint: {path}"),
+			}
+		}
+
+		fn remove(&self, key: &str) -> Result<(), (&'static str, ErrorCode)> {
+			let duration = {
+				let mut removals = self.removals.lock().unwrap();
+				if removals.refused > 0 {
+					removals.refused -= 1;
+					let error_code = ErrorCode::InternalServerException;
+					return Err(("500 Internal Server Error", error_code));
+				}
+				removals.in_flight += 1;
+				removals.most_in_flight = removals.most_in_flight.max(removals.in_flight);
+				removals.duration
+			};
+			std::thread::sleep(duration);
+			self.objects.lock().unwrap().remove(key);
+			let mut removals = self.removals.lock().unwrap();
+			removals.in_flight -= 1;
+			removals.done += 1;
+			Ok(())
+		}
+
+		async fn wait_for_removals(&self, expected: impl Fn(&Removals) -> bool) -> Removals {
+			let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+			loop {
+				let removals = *self.removals.lock().unwrap();
+				if expected(&removals) {
+					return removals;
+				}
+				assert!(tokio::time::Instant::now() < deadline, "stuck at {removals:?}");
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+		}
+	}
+
+	#[derive(Default)]
+	struct CollectingLogger(Mutex<Vec<String>>);
+
+	impl LogWriter for CollectingLogger {
+		fn log(&self, record: LogRecord) {
+			self.0.lock().unwrap().push(format!("{} {}", record.level, record.args));
+		}
+	}
+
+	/// Awaits a store call that must not wait for the lazy removals.
+	async fn promptly<T>(call: impl Future<Output = io::Result<T>>) -> T {
+		let result = tokio::time::timeout(Duration::from_secs(5), call).await;
+		result.expect("the call waited for a lazy removal").unwrap()
+	}
+
+	#[tokio::test]
+	async fn lazy_removals_run_one_at_a_time() {
+		let slow = Removals { duration: Duration::from_millis(20), ..Removals::default() };
+		let (server, store) = InMemoryVss::start(slow, Logger::new_log_facade());
+		for i in 0..20 {
+			KVStore::remove(&store, "namespace", "", &format!("key_{i}"), true).await.unwrap();
+		}
+		let removals = server.wait_for_removals(|removals| removals.done == 20).await;
+		assert_eq!(removals.most_in_flight, 1);
+	}
+
+	#[tokio::test]
+	async fn a_write_gets_through_while_lazy_removals_run() {
+		let slow = Removals { duration: Duration::from_secs(8), ..Removals::default() };
+		let (server, store) = InMemoryVss::start(slow, Logger::new_log_facade());
+		promptly(KVStore::write(&store, "namespace", "", "key", vec![1])).await;
+		for i in 0..3 {
+			promptly(KVStore::remove(&store, "namespace", "", &format!("key_{i}"), true)).await;
+		}
+		server.wait_for_removals(|removals| removals.in_flight == 1).await;
+		promptly(KVStore::write(&store, "namespace", "", "key", vec![2])).await;
+		assert_eq!(promptly(KVStore::read(&store, "namespace", "", "key")).await, vec![2]);
+		assert_eq!(server.removals.lock().unwrap().done, 0);
+	}
+
+	#[tokio::test]
+	async fn a_lazy_removal_the_server_refuses_is_logged_and_gives_up_its_turn() {
+		let logs = Arc::new(CollectingLogger::default());
+		let writer = Arc::clone(&logs) as Arc<dyn LogWriter>;
+		let refusing = Removals { refused: 3, ..Removals::default() };
+		let (server, store) = InMemoryVss::start(refusing, Logger::new_custom_writer(writer));
+		promptly(KVStore::write(&store, "namespace", "sub", "refused", vec![1])).await;
+		promptly(KVStore::remove(&store, "namespace", "sub", "refused", true)).await;
+		server.wait_for_removals(|removals| removals.refused < 3).await;
+		promptly(KVStore::remove(&store, "namespace", "sub", "next", true)).await;
+
+		let removals = server.wait_for_removals(|removals| removals.done == 1).await;
+		assert_eq!(removals.refused, 0);
+		assert_eq!(promptly(KVStore::read(&store, "namespace", "sub", "refused")).await, vec![1]);
+		let logs = logs.0.lock().unwrap();
+		assert_eq!(logs.len(), 1, "{logs:?}");
+		assert!(
+			logs[0].starts_with("ERROR Gave up on a lazy removal")
+				&& logs[0].contains("namespace/sub/refused: InternalServerError"),
+			"{logs:?}"
+		);
+	}
+
+	#[tokio::test]
+	async fn nothing_waits_for_a_lazy_removal_that_waits_its_turn() {
+		let (server, store) = InMemoryVss::start(Removals::default(), Logger::new_log_facade());
+		for key in ["rewritten", "removed", "removed_since"] {
+			promptly(KVStore::write(&store, "namespace", "", key, vec![1])).await;
+		}
+
+		let turn = store.inner.lazy_removal_permit.lock().await;
+		for key in ["rewritten", "removed", "removed_since"] {
+			promptly(KVStore::remove(&store, "namespace", "", key, true)).await;
+		}
+		// Long enough for the removals to reach the lock they wait for.
+		tokio::time::sleep(Duration::from_millis(50)).await;
+		promptly(KVStore::write(&store, "namespace", "", "rewritten", vec![2])).await;
+		promptly(KVStore::remove(&store, "namespace", "", "removed_since", false)).await;
+		assert_eq!(server.removals.lock().unwrap().done, 1);
+		assert_eq!(promptly(KVStore::read(&store, "namespace", "", "removed")).await, vec![1]);
+		drop(turn);
+
+		// Every operation keeps its key's lock listed from the call until it ends.
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+		while !store.inner.locks.lock().unwrap().is_empty() {
+			assert!(tokio::time::Instant::now() < deadline, "the lazy removals never ended");
+			tokio::time::sleep(Duration::from_millis(5)).await;
+		}
+		assert_eq!(server.removals.lock().unwrap().done, 2);
+		assert_eq!(promptly(KVStore::read(&store, "namespace", "", "rewritten")).await, vec![2]);
+		let missing = KVStore::read(&store, "namespace", "", "removed").await.unwrap_err();
+		assert_eq!(missing.kind(), ErrorKind::NotFound);
 	}
 
 	/// Answers the store's schema setup as an empty VSS would, and then each read with the next of
@@ -1305,6 +1560,7 @@ mod local_server_tests {
 			"store".to_string(),
 			[42; 32],
 			Arc::new(FixedHeaders::new(HashMap::new())),
+			Arc::new(Logger::new_log_facade()),
 		)
 		.unwrap();
 		for kind in [ErrorKind::InvalidData, ErrorKind::InvalidData, ErrorKind::Other] {

@@ -982,7 +982,8 @@ impl NodeBuilder {
 		fixed_headers: HashMap<String, String>,
 	) -> Result<Node, BuildError> {
 		let logger = setup_logger(&self.log_writer_config, &self.config)?;
-		let builder = VssStoreBuilder::new(node_entropy, vss_url, store_id, self.config.network);
+		let builder = VssStoreBuilder::new(node_entropy, vss_url, store_id, self.config.network)
+			.with_logger(Arc::clone(&logger));
 		let vss_store = builder
 			.build_with_sigs_auth(fixed_headers)
 			.map_err(|e| vss_store_build_error(&logger, e))?;
@@ -1020,7 +1021,8 @@ impl NodeBuilder {
 		lnurl_auth_server_url: String, fixed_headers: HashMap<String, String>,
 	) -> Result<Node, BuildError> {
 		let logger = setup_logger(&self.log_writer_config, &self.config)?;
-		let builder = VssStoreBuilder::new(node_entropy, vss_url, store_id, self.config.network);
+		let builder = VssStoreBuilder::new(node_entropy, vss_url, store_id, self.config.network)
+			.with_logger(Arc::clone(&logger));
 		let vss_store = builder
 			.build_with_lnurl(lnurl_auth_server_url, fixed_headers)
 			.map_err(|e| vss_store_build_error(&logger, e))?;
@@ -1049,7 +1051,8 @@ impl NodeBuilder {
 		fixed_headers: HashMap<String, String>,
 	) -> Result<Node, BuildError> {
 		let logger = setup_logger(&self.log_writer_config, &self.config)?;
-		let builder = VssStoreBuilder::new(node_entropy, vss_url, store_id, self.config.network);
+		let builder = VssStoreBuilder::new(node_entropy, vss_url, store_id, self.config.network)
+			.with_logger(Arc::clone(&logger));
 		let vss_store = builder
 			.build_with_fixed_headers(fixed_headers)
 			.map_err(|e| vss_store_build_error(&logger, e))?;
@@ -1076,7 +1079,8 @@ impl NodeBuilder {
 		header_provider: Arc<dyn VssHeaderProvider>,
 	) -> Result<Node, BuildError> {
 		let logger = setup_logger(&self.log_writer_config, &self.config)?;
-		let builder = VssStoreBuilder::new(node_entropy, vss_url, store_id, self.config.network);
+		let builder = VssStoreBuilder::new(node_entropy, vss_url, store_id, self.config.network)
+			.with_logger(Arc::clone(&logger));
 		let vss_store = builder
 			.build_with_header_provider(header_provider)
 			.map_err(|e| vss_store_build_error(&logger, e))?;
