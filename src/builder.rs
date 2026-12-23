@@ -873,7 +873,8 @@ impl NodeBuilder {
 		.map_err(|e| {
 			log_error!(logger, "Failed to setup Sqlite store: {}", e);
 			map_sqlite_setup_error(&e)
-		})?;
+		})?
+		.with_logger(Arc::clone(&logger));
 		self.build_with_store_and_logger(node_entropy, kv_store, logger)
 	}
 
