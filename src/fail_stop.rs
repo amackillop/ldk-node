@@ -194,6 +194,8 @@ pub(crate) struct TestHooks {
 	pub(crate) before_end_reservation: std::sync::Mutex<Option<Gate>>,
 	/// Passed by an outbound payment event after it locates its record, before it binds it.
 	pub(crate) after_locate: std::sync::Mutex<Option<Gate>>,
+	/// Counts the splice hand-overs that got to wait for their mutex.
+	pub(crate) hand_overs: std::sync::atomic::AtomicUsize,
 	/// Counts the sends handed to LDK.
 	pub(crate) hand_offs: std::sync::atomic::AtomicUsize,
 	/// Sent to by a healthy node's drop before it stops the node, which then waits to receive.

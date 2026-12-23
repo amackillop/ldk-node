@@ -196,9 +196,19 @@ impl Wallet {
 	/// under this mutex. Two that LDK already has can: the one of the round before, which it reuses if
 	/// the counterparty starts a replacement (`tx_init_rbf`), and a fee bump queued behind such a one.
 	///
+	/// Refused once the node fail-stopped, also if that happened while waiting for the mutex.
+	///
 	/// The owners mutex must not be waited for while this one is held.
-	pub(crate) async fn begin_hand_over(&self) -> HandOverGuard<'_> {
-		HandOverGuard(self.input_owners.hand_over.lock().await)
+	pub(crate) async fn begin_hand_over(&self) -> Result<HandOverGuard<'_>, OwnerError> {
+		#[cfg(test)]
+		self.input_owners
+			.fail_stop
+			.hooks
+			.hand_overs
+			.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		let hand_over = HandOverGuard(self.input_owners.hand_over.lock().await);
+		self.admit()?;
+		Ok(hand_over)
 	}
 
 	fn admit(&self) -> Result<(), OwnerError> {

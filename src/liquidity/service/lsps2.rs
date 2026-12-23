@@ -1607,7 +1607,11 @@ where
 			return Err(SpliceStartError::Reservation(e.into()));
 		}
 		let contributed = {
-			let _hand_over = self.wallet.begin_hand_over().await;
+			let _hand_over = self
+				.wallet
+				.begin_hand_over()
+				.await
+				.map_err(|e| SpliceStartError::Reservation(e.into()))?;
 			self.channel_manager
 				.funding_contributed(channel_id, their_network_key, contribution, None)
 				.map_err(SpliceStartError::from)
@@ -1649,7 +1653,8 @@ pub(crate) enum SpliceStartError {
 	PriorContributionPending,
 	/// The channel refused the contribution for another reason.
 	Refused(SpliceContributionError),
-	/// The wallet could not record the contribution's inputs as reserved for the channel.
+	/// The wallet could not record the contribution's inputs as reserved for the channel, or the
+	/// node fail-stopped before LDK got it.
 	Reservation(crate::Error),
 	/// No funding template could be obtained for the channel.
 	Template(APIError),

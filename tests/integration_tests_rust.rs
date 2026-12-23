@@ -162,6 +162,8 @@ struct ContendedStore {
 	/// The writes going through `serializer` that have not returned yet, those held back included.
 	serialized_in_flight: Arc<AtomicUsize>,
 	hold: Arc<Mutex<Hold>>,
+	/// The primary namespace whose writes fail, if any.
+	failing: Arc<Mutex<Option<String>>>,
 	/// Whether the node crashed, see [`Self::crash`].
 	crashed: Arc<AtomicBool>,
 }
@@ -192,6 +194,7 @@ impl ContendedStore {
 				.map(|(namespace, key)| (namespace.to_string(), key.map(str::to_string))),
 			serialized_in_flight: Arc::new(AtomicUsize::new(0)),
 			hold: Arc::new(Mutex::new(Hold::Off)),
+			failing: Arc::new(Mutex::new(None)),
 			crashed: Arc::new(AtomicBool::new(false)),
 		}
 	}
@@ -216,6 +219,11 @@ impl ContendedStore {
 
 	fn release_hold(&self) {
 		*self.hold.lock().unwrap() = Hold::Off;
+	}
+
+	/// Fails every write to this primary namespace from now on.
+	fn fail_writes_to(&self, namespace: &str) {
+		*self.failing.lock().unwrap() = Some(namespace.to_string());
 	}
 
 	/// Leaves the store as a crash of its node at this point would: no write reaches it any more,
@@ -285,6 +293,7 @@ impl KVStore for ContendedStore {
 		let wallet_write_started = Arc::clone(&self.wallet_write_started);
 		let serialized_in_flight = Arc::clone(&self.serialized_in_flight);
 		let hold = Arc::clone(&self.hold);
+		let failing = Arc::clone(&self.failing);
 		let crashed = Arc::clone(&self.crashed);
 		let serialized = self.serialized.as_ref().map_or(true, |(namespace, only_key)| {
 			namespace == primary_namespace && only_key.as_deref().map_or(true, |k| k == key)
@@ -310,8 +319,11 @@ impl KVStore for ContendedStore {
 			} else {
 				None
 			};
+			let fails = failing.lock().unwrap().as_ref() == Some(&primary_namespace);
 			let result = if crashed.load(Ordering::Acquire) {
 				Ok(())
+			} else if fails {
+				Err(lightning::io::Error::new(lightning::io::ErrorKind::Other, "injected"))
 			} else {
 				KVStore::write(&*inner, &primary_namespace, &secondary_namespace, &key, buf).await
 			};
@@ -8146,6 +8158,10 @@ const MONITOR_UPDATES_NAMESPACE: &str = "monitor_updates";
 #[cfg(feature = "chain-esplora")]
 const TX_FACTS_NAMESPACE: &str = "channel_tx_facts";
 
+/// Logged by a node once it stopped itself after a fail-stop.
+#[cfg(feature = "chain-esplora")]
+const FAIL_STOP_COMPLETE: &str = "Shutdown after a fail-stop complete";
+
 /// Logged by a node whose signatures LDK refuses, as it dropped the splice round meanwhile.
 #[cfg(feature = "chain-esplora")]
 const LDK_REFUSED_SIGNATURES: &str = "LDK refused the signed funding transaction";
@@ -9025,6 +9041,54 @@ async fn a_splice_round_whose_coin_is_spent_elsewhere_is_cancelled() {
 	let (reason, _) = expect_splice_negotiation_failed_event!(node_a, node_b.node_id());
 	assert_eq!(reason, Some(SpliceFailureReason::LocallyCanceled));
 	assert!(pending_splice_statuses(&node_a).is_empty());
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+/// A node that fail-stops while it records a splice-out's round does not sign it any more. A new
+/// build goes on with it under the same id.
+#[cfg(feature = "chain-esplora")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_out_round_is_not_signed_once_the_node_fail_stopped() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let config_a = random_config();
+	let watch_writes = Some((SPLICE_WATCH_NAMESPACE, None));
+	let (node_a, store_a, logs_a) =
+		setup_contended_node(&chain_source, config_a.clone(), watch_writes);
+	let node_b = setup_node(&chain_source, random_config());
+	let user_channel_id_a =
+		open_channel_keeping_a_coin(&bitcoind, &electrsd, &node_a, &node_b).await;
+
+	let hold_a = Arc::clone(&store_a.serializer).write_owned().await;
+	let address = bitcoind.client.new_address().unwrap();
+	node_a
+		.splice_out(
+			&user_channel_id_a,
+			node_b.node_id(),
+			&address,
+			100_000,
+			None,
+			None,
+			UserSpliceId(1),
+		)
+		.unwrap();
+	store_a.wait_for_serialized_write().await;
+	// Any payment stops the node if its reservation cannot be written.
+	store_a.fail_writes_to("outbound_reservations");
+	node_a.spontaneous_payment().send(1_000, node_b.node_id(), None).unwrap_err();
+	assert!(node_a.fail_stop().is_some());
+	drop(hold_a);
+	assert!(logs_a.wait_for(FAIL_STOP_COMPLETE).await, "the node never stopped");
+	assert_eq!(logs_a.count(SIGNED_FUNDING), 0, "the node signed after its fail-stop");
+	drop(node_a);
+
+	let (node_a, _logs_a) = build_contended_node(&chain_source, config_a, &store_a.crash());
+	node_a.start().unwrap();
+	let round = expect_splice_negotiated_event!(node_a, node_b.node_id()).txid;
+	let rounds = wait_for_rounds(&node_a, &[1], &[SpliceOutRoundState::Signed]).await;
+	assert_eq!(rounds[0].txid, round);
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();

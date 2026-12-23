@@ -1106,8 +1106,8 @@ impl Node {
 
 	/// Returns why the node fail-stopped, if it has: the first payment-path or wallet-lock store
 	/// call of this session whose outcome is unknown. Once set, every send, the on-chain ones
-	/// included, [`Node::remove_payment`] and every wallet lock change return
-	/// [`Error::FailStopped`], the node stops itself, and only a new build recovers.
+	/// included, every splice and fee bump of one, [`Node::remove_payment`] and every wallet lock
+	/// change return [`Error::FailStopped`], the node stops itself, and only a new build recovers.
 	pub fn fail_stop(&self) -> Option<FailStop> {
 		self.fail_stop.get().cloned()
 	}
@@ -2451,6 +2451,7 @@ impl Node {
 		splice_amount_sats: u64, min_fee_rate: Option<FfiFeeRate>,
 		max_fee_rate: Option<FfiFeeRate>, user_splice_id: UserSpliceId,
 	) -> Result<SpliceContribution, Error> {
+		self.fail_stop.admit()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -2504,6 +2505,7 @@ impl Node {
 		min_fee_rate: Option<FfiFeeRate>, max_fee_rate: Option<FfiFeeRate>,
 		excluded_outpoints: Vec<bitcoin::OutPoint>, user_splice_id: UserSpliceId,
 	) -> Result<SpliceContribution, Error> {
+		self.fail_stop.admit()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -2541,6 +2543,7 @@ impl Node {
 		max_fee_rate: Option<FfiFeeRate>,
 		expected_contribution: Option<ExpectedSpliceInContribution>, user_splice_id: UserSpliceId,
 	) -> Result<SpliceContribution, Error> {
+		self.fail_stop.admit()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -2602,6 +2605,7 @@ impl Node {
 		splice_amount_sats: u64, min_fee_rate: Option<FfiFeeRate>,
 		max_fee_rate: Option<FfiFeeRate>, user_splice_id: UserSpliceId,
 	) -> Result<SpliceContribution, Error> {
+		self.fail_stop.admit()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -2658,6 +2662,7 @@ impl Node {
 		min_fee_rate: Option<FfiFeeRate>, max_fee_rate: Option<FfiFeeRate>,
 		user_splice_id: UserSpliceId,
 	) -> Result<SpliceContribution, Error> {
+		self.fail_stop.admit()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -2748,7 +2753,7 @@ impl Node {
 				operation,
 				channel_id
 			);
-			let _hand_over = self.runtime.block_on(self.wallet.begin_hand_over());
+			let _hand_over = self.runtime.block_on(self.wallet.begin_hand_over())?;
 			self.channel_manager.funding_contributed(
 				channel_id,
 				&counterparty_node_id,
@@ -2924,6 +2929,7 @@ impl Node {
 		min_fee_rate: Option<FfiFeeRate>, max_fee_rate: Option<FfiFeeRate>,
 		user_splice_id: Option<UserSpliceId>,
 	) -> Result<SpliceContribution, Error> {
+		self.fail_stop.admit()?;
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -4604,6 +4610,63 @@ mod fail_stop_tests {
 		assert!(others.is_empty(), "{:?}", others);
 	}
 
+	/// What each call that hands LDK a splice contribution returns.
+	fn splices(
+		node: &Node, counterparty: PublicKey, address: &Address,
+	) -> Vec<Result<SpliceContribution, Error>> {
+		let (channel, id) = (UserChannelId(1), UserSpliceId(1));
+		vec![
+			node.splice_out(&channel, counterparty, address, 10_000, None, None, id),
+			node.splice_out_max(&channel, counterparty, address, None, None, id),
+			node.bump_channel_funding_fee(&channel, counterparty, None, None, None),
+			node.splice_in(&channel, counterparty, 10_000, None, None, id),
+			node.splice_in_with_all(&channel, counterparty, None, None, Vec::new(), id),
+			node.splice_in_with_inputs(&channel, counterparty, Vec::new(), None, None, None, id),
+		]
+	}
+
+	#[test]
+	fn a_splice_is_refused_with_the_fail_stop_after_the_node_stopped() {
+		let (node, _) = Setup::new(150).build();
+		node.start().unwrap();
+		let address = node.onchain_payment().new_address().unwrap();
+		let stopped = watch_stopped(&node);
+		fail_a_write(&node.fail_stop);
+		stopped.recv_timeout(DEADLINE).unwrap();
+		assert!(!node.status().is_running);
+		assert_eq!(splices(&node, node.node_id(), &address), vec![Err(Error::FailStopped); 6]);
+	}
+
+	#[test]
+	fn a_contribution_that_waits_while_the_node_fail_stops_never_reaches_ldk() {
+		let (node, _) = Setup::new(151).build();
+		let hand_over = |node: &Node| {
+			let output = bitcoin::TxOut {
+				value: Amount::from_sat(10_000),
+				script_pubkey: bitcoin::ScriptBuf::new(),
+			};
+			let contribution =
+				wallet::test_utils::test_funding_contribution_with_outputs(200, 253, &[output]);
+			let channel_id = lightning::ln::types::ChannelId([1; 32]);
+			let id = Some(UserSpliceId(1));
+			node.contribute_splice(None, &channel_id, node.node_id(), contribution, id, "splice")
+		};
+		// LDK knows no such channel.
+		assert_eq!(hand_over(&node), Err(Error::ChannelSplicingFailed));
+
+		let held = node.runtime.block_on(node.wallet.begin_hand_over()).ok().unwrap();
+		let begun = node.fail_stop.hooks.hand_overs.load(Ordering::SeqCst);
+		std::thread::scope(|scope| {
+			let waiting = scope.spawn(|| hand_over(&node));
+			wait_until("the contribution waits", || {
+				node.fail_stop.hooks.hand_overs.load(Ordering::SeqCst) > begun
+			});
+			fail_a_write(&node.fail_stop);
+			drop(held);
+			assert_eq!(waiting.join().unwrap(), Err(Error::FailStopped));
+		});
+	}
+
 	#[test]
 	fn a_fail_stopped_node_refuses_every_send() {
 		let (payee, _) = Setup::new(8).build();
@@ -4671,6 +4734,7 @@ mod fail_stop_tests {
 			Err(Error::FailStopped)
 		);
 		assert_eq!(node.remove_payment(&PaymentId([1; 32])), Err(Error::FailStopped));
+		assert_eq!(splices(&node, payee_id, &address), vec![Err(Error::FailStopped); 6]);
 		#[cfg(feature = "unified-payments")]
 		{
 			let unified = node.unified_payment();

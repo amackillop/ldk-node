@@ -1573,6 +1573,11 @@ where
 		Ok(())
 	}
 
+	/// [`Wallet::begin_hand_over`], with the event replayed once the node fail-stopped.
+	async fn begin_hand_over(&self) -> Result<HandOverGuard<'_>, ReplayEvent> {
+		self.wallet.begin_hand_over().await.map_err(|_| ReplayEvent())
+	}
+
 	/// What LDK lists of `round` while the channel has it waiting for our signatures. If it does not
 	/// list it, it has dropped the round since it asked for them: its reports of that are on their
 	/// way, and another splice may be under negotiation.
@@ -4004,7 +4009,7 @@ where
 								"Not signing the funding transaction for channel {}: the channel has no funding",
 								channel_id,
 							);
-							self.cancel_splice(&self.wallet.begin_hand_over().await, round);
+							self.cancel_splice(&self.begin_hand_over().await?, round);
 							return Ok(());
 						};
 						// The round owns its inputs' locks before any signature leaves the node.
@@ -4034,7 +4039,7 @@ where
 									channel_id,
 									refusal,
 								);
-								self.cancel_splice(&self.wallet.begin_hand_over().await, round);
+								self.cancel_splice(&self.begin_hand_over().await?, round);
 								return Ok(());
 							},
 						}
@@ -4077,12 +4082,12 @@ where
 							splice: this node's share of the round is not on record",
 								channel_id,
 							);
-							self.cancel_splice(&self.wallet.begin_hand_over().await, round);
+							self.cancel_splice(&self.begin_hand_over().await?, round);
 							return Ok(());
 						}
 						// Held until LDK has the signatures, so that no other splice can take the round's place
 						// after it is recorded below.
-						let hand_over = self.wallet.begin_hand_over().await;
+						let hand_over = self.begin_hand_over().await?;
 						match self.watch_splice_out(&hand_over, round, &partially_signed_tx) {
 							Ok(()) => {},
 							Err(WatchSpliceOutError::Persist(e)) => {
@@ -4119,6 +4124,8 @@ where
 								return Ok(());
 							},
 						}
+						// The write above can have taken long enough for the node to fail-stop.
+						self.refuse_if_fail_stopped()?;
 						match self.channel_manager.funding_transaction_signed(
 							&channel_id,
 							&counterparty_node_id,
@@ -4155,7 +4162,7 @@ where
 						"Failed signing the funding transaction for channel {}, aborting the splice",
 						channel_id,
 					);
-						self.cancel_splice(&self.wallet.begin_hand_over().await, round);
+						self.cancel_splice(&self.begin_hand_over().await?, round);
 					},
 				}
 			},
