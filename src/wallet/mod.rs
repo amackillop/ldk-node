@@ -88,7 +88,7 @@ use crate::wallet::provenance::{
 };
 use crate::{ChainSource, Error};
 pub(crate) use owned_locks::{
-	DiscardedFunding, OwnerError, OwnersState, SelectionGuard, SignedRoundError,
+	DiscardedFunding, HandOverGuard, OwnerError, OwnersState, SelectionGuard, SignedRoundError,
 	HELD_BROADCAST_RETRY,
 };
 

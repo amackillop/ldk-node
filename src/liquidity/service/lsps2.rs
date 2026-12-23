@@ -1606,10 +1606,12 @@ where
 			}
 			return Err(SpliceStartError::Reservation(e.into()));
 		}
-		let contributed = self
-			.channel_manager
-			.funding_contributed(channel_id, their_network_key, contribution, None)
-			.map_err(SpliceStartError::from);
+		let contributed = {
+			let _hand_over = self.wallet.begin_hand_over().await;
+			self.channel_manager
+				.funding_contributed(channel_id, their_network_key, contribution, None)
+				.map_err(SpliceStartError::from)
+		};
 		if contributed.is_err() {
 			let reconciled =
 				self.wallet.reconcile_reservation(selection.owners(), *channel_id).await;

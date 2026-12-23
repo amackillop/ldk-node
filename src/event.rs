@@ -27,6 +27,7 @@ use lightning::events::{
 	OutboundHTLCLocator as LdkOutboundHtlcLocator, PaymentFailureReason, PaymentPurpose,
 	ReplayEvent,
 };
+use lightning::ln::channel_state::{SpliceCandidateDetails, SpliceCandidateStatus};
 use lightning::ln::channelmanager::{FailureCode, PaymentId, TrustedChannelFeatures};
 use lightning::ln::funding::FundingContribution;
 use lightning::ln::types::ChannelId;
@@ -72,7 +73,7 @@ use crate::payment::store::{
 use crate::payment::PaymentMetadata;
 use crate::probing::Prober;
 use crate::runtime::Runtime;
-use crate::splice_watch::{round_to_follow, SpliceWatch, UnknownFunding};
+use crate::splice_watch::{round_to_follow, SpliceWatch, Unsignable};
 use crate::types::{
 	ChainMonitor, CustomTlvRecord, DynStore, KeysManager, OnionMessenger, PaymentStore, Sweeper,
 	TombstoneStore, UserSpliceId, Wallet,
@@ -80,7 +81,7 @@ use crate::types::{
 use crate::wallet::provenance::{ChannelOutputRole, ChannelTxFacts, FactsRecordOutcome};
 use crate::wallet::{
 	closed_channel_tracked_rounds, funding_candidates, tracked_splice_rounds, DiscardedFunding,
-	OwnerError, SignedFundingRecord, SignedRoundError,
+	HandOverGuard, OwnerError, SignedFundingRecord, SignedRoundError,
 };
 use crate::{
 	apply_zero_conf_splice_min_depths, hex_utils, trusts_peer_0conf, BumpTransactionEventHandler,
@@ -1156,12 +1157,19 @@ async fn first_found<T, E>(
 	}
 }
 
-/// Why a splice round this node must follow on chain is not followed.
+/// A splice round LDK asked this node to sign.
+#[derive(Clone, Copy)]
+struct RoundToSign {
+	counterparty_node_id: PublicKey,
+	channel_id: ChannelId,
+	txid: Txid,
+}
+
+/// Why a splice round may not be handed to LDK signed.
 enum WatchSpliceOutError {
 	/// The watch could not be written.
 	Persist(lightning::io::Error),
-	/// The round does not spend the funding LDK reports for the channel.
-	UnknownFunding,
+	Unsignable(Unsignable),
 }
 
 impl<L: Deref + Clone + Sync + Send + 'static> EventHandler<L>
@@ -1170,20 +1178,21 @@ where
 {
 	/// Starts following the splice round `tx` on chain if it is a round of a splice-out of ours on
 	/// the channel, or a later round of a splice already followed, by the channel funding it
-	/// spends. Called while the round awaits our signatures, so the channel's funding is still the
-	/// one it spends and the round is still among the channel's candidates. After an error the
-	/// round must not be handed to LDK, as nothing would tell whether it confirmed.
+	/// spends. After an error the round must not be handed to LDK, as nothing would tell whether it
+	/// confirmed.
+	///
+	/// That LDK still has the round, its funding and the id it is recorded under come from one
+	/// listing of the channel. The counterparty can drop the round between two, and get it signed
+	/// all the same by building it again: a second listing would then show no id for it.
 	fn watch_splice_out(
-		&self, counterparty_node_id: PublicKey, channel_id: ChannelId, tx: &Transaction,
+		&self, _hand_over: &HandOverGuard<'_>, round: RoundToSign, tx: &Transaction,
 	) -> Result<(), WatchSpliceOutError> {
-		let Some(channel) = self
+		let channel = self
 			.channel_manager
-			.list_channels_with_counterparty(&counterparty_node_id)
+			.list_channels_with_counterparty(&round.counterparty_node_id)
 			.into_iter()
-			.find(|channel| channel.channel_id == channel_id)
-		else {
-			return Ok(());
-		};
+			.find(|channel| channel.channel_id == round.channel_id)
+			.ok_or(WatchSpliceOutError::Unsignable(Unsignable::Dropped))?;
 		let funding = channel
 			.funding_txo
 			.map(|txo| txo.into_bitcoin_outpoint())
@@ -1195,7 +1204,7 @@ where
 			|script| self.wallet.is_mine(script.clone()),
 			|txids| self.splice_watch.follows_any(txids),
 		)
-		.map_err(|UnknownFunding| WatchSpliceOutError::UnknownFunding)?;
+		.map_err(WatchSpliceOutError::Unsignable)?;
 		let Some(round) = followed else {
 			return Ok(());
 		};
@@ -1564,18 +1573,49 @@ where
 		Ok(())
 	}
 
-	/// Cancels a splice whose funding transaction this node will not sign, so that LDK releases
-	/// what it reserved for this node's contribution through `DiscardFunding` and surfaces the
-	/// failure through `SpliceNegotiationFailed`, which also takes back the round's record once
-	/// the round is gone from the channel's history.
+	/// What LDK lists of `round` while the channel has it waiting for our signatures. If it does not
+	/// list it, it has dropped the round since it asked for them: its reports of that are on their
+	/// way, and another splice may be under negotiation.
+	fn awaiting_signatures(
+		&self, _hand_over: &HandOverGuard<'_>, round: RoundToSign,
+	) -> Option<SpliceCandidateDetails> {
+		self.channel_manager
+			.list_channels_with_counterparty(&round.counterparty_node_id)
+			.into_iter()
+			.filter(|channel| channel.channel_id == round.channel_id)
+			.filter_map(|channel| channel.splice_details)
+			.flat_map(|details| details.candidates)
+			.find(|candidate| {
+				matches!(
+					candidate.status,
+					SpliceCandidateStatus::AwaitingSignatures { txid, .. } if txid == round.txid
+				)
+			})
+	}
+
+	/// Cancels the splice round `round`, whose funding transaction this node will not sign, so that
+	/// LDK releases what it reserved for this node's contribution through `DiscardFunding` and
+	/// surfaces the failure through `SpliceNegotiationFailed`, which also takes back the round's
+	/// record once the round is gone from the channel's history.
 	///
-	/// A refusal means the splice is already beyond cancelling — LDK reset the round itself, or
-	/// the channel is gone — in which case those reports are on their way regardless and there is
-	/// nothing further to unwind.
-	fn cancel_splice(&self, counterparty_node_id: PublicKey, channel_id: ChannelId) {
-		if let Err(e) =
-			self.channel_manager.cancel_funding_contributed(&channel_id, &counterparty_node_id)
-		{
+	/// Does nothing if LDK no longer lists the round, as the channel can then have a contribution of
+	/// another splice. LDK can still drop it before the cancel, which therefore names the listed
+	/// contribution's id. LDK then drops all it has under that id, in the round and queued: also a
+	/// fee bump of the same splice that waits behind a round the counterparty started. Each is
+	/// reported as failed, and the bump can be asked for again.
+	fn cancel_splice(&self, hand_over: &HandOverGuard<'_>, round: RoundToSign) {
+		let Some(listed) = self.awaiting_signatures(hand_over, round) else {
+			return;
+		};
+		let RoundToSign { counterparty_node_id, channel_id, .. } = round;
+		let manager = &self.channel_manager;
+		let cancelled = match listed.contribution.and_then(|c| c.user_splice_id()) {
+			Some(id) => {
+				manager.cancel_funding_contributed_for(&channel_id, &counterparty_node_id, id)
+			},
+			None => manager.cancel_funding_contributed(&channel_id, &counterparty_node_id),
+		};
+		if let Err(e) = cancelled {
 			log_error!(
 				self.logger,
 				"Failed to cancel the splice on channel {}: {:?}",
@@ -3944,6 +3984,11 @@ where
 				{
 					return Ok(());
 				}
+				let round = RoundToSign {
+					counterparty_node_id,
+					channel_id,
+					txid: unsigned_transaction.compute_txid(),
+				};
 				match self.wallet.sign_owned_inputs(unsigned_transaction) {
 					Ok((partially_signed_tx, signed_inputs)) => {
 						let prev_funding = self
@@ -3959,7 +4004,7 @@ where
 								"Not signing the funding transaction for channel {}: the channel has no funding",
 								channel_id,
 							);
-							self.cancel_splice(counterparty_node_id, channel_id);
+							self.cancel_splice(&self.wallet.begin_hand_over().await, round);
 							return Ok(());
 						};
 						// The round owns its inputs' locks before any signature leaves the node.
@@ -3989,7 +4034,7 @@ where
 									channel_id,
 									refusal,
 								);
-								self.cancel_splice(counterparty_node_id, channel_id);
+								self.cancel_splice(&self.wallet.begin_hand_over().await, round);
 								return Ok(());
 							},
 						}
@@ -4032,14 +4077,13 @@ where
 							splice: this node's share of the round is not on record",
 								channel_id,
 							);
-							self.cancel_splice(counterparty_node_id, channel_id);
+							self.cancel_splice(&self.wallet.begin_hand_over().await, round);
 							return Ok(());
 						}
-						match self.watch_splice_out(
-							counterparty_node_id,
-							channel_id,
-							&partially_signed_tx,
-						) {
+						// Held until LDK has the signatures, so that no other splice can take the round's place
+						// after it is recorded below.
+						let hand_over = self.wallet.begin_hand_over().await;
+						match self.watch_splice_out(&hand_over, round, &partially_signed_tx) {
 							Ok(()) => {},
 							Err(WatchSpliceOutError::Persist(e)) => {
 								log_error!(
@@ -4050,16 +4094,28 @@ where
 								);
 								return Err(ReplayEvent());
 							},
-							Err(WatchSpliceOutError::UnknownFunding) => {
+							Err(WatchSpliceOutError::Unsignable(Unsignable::Dropped)) => {
+								log_info!(
+									self.logger,
+									"Not signing splice round {} of channel {}: LDK dropped it",
+									round.txid,
+									channel_id,
+								);
+								return Ok(());
+							},
+							Err(WatchSpliceOutError::Unsignable(
+								refusal @ (Unsignable::NoId | Unsignable::UnknownFunding),
+							)) => {
 								// Cancelled rather than replayed: a replay would meet the same refusal
 								// and hold back every event queued behind it.
 								log_error!(
 									self.logger,
-									"Not signing the funding transaction for channel {}, aborting the splice: splice-out {} does not spend the channel's funding",
+									"Not signing splice-out {} of channel {}, aborting the splice: {:?}",
+									round.txid,
 									channel_id,
-									partially_signed_tx.compute_txid(),
+									refusal,
 								);
-								self.cancel_splice(counterparty_node_id, channel_id);
+								self.cancel_splice(&hand_over, round);
 								return Ok(());
 							},
 						}
@@ -4087,7 +4143,7 @@ where
 									channel_id,
 									e,
 								);
-								self.cancel_splice(counterparty_node_id, channel_id);
+								self.cancel_splice(&hand_over, round);
 							},
 						}
 					},
@@ -4099,7 +4155,7 @@ where
 						"Failed signing the funding transaction for channel {}, aborting the splice",
 						channel_id,
 					);
-						self.cancel_splice(counterparty_node_id, channel_id);
+						self.cancel_splice(&self.wallet.begin_hand_over().await, round);
 					},
 				}
 			},

@@ -278,10 +278,10 @@ impl Live {
 	/// whether the version is new. The id of a known version is added too, unless it has it.
 	fn add(&mut self, round: FollowedRound) -> bool {
 		let FollowedRound { txid, spent, spent_script_pubkey, user_splice_id } = round;
-		let id = user_splice_id.map(|id| (txid, id));
+		let id = (txid, user_splice_id);
 		match self.watches.iter_mut().find(|watch| watch.spent == spent) {
 			Some(watch) => {
-				if let Some(id) = id.filter(|id| !watch.user_splice_ids.contains(id)) {
+				if !watch.user_splice_ids.contains(&id) {
 					watch.user_splice_ids.push(id);
 				}
 				let is_new = !watch.versions.contains(&txid);
@@ -296,7 +296,7 @@ impl Live {
 					spent_script_pubkey,
 					versions: vec![txid],
 					spend: None,
-					user_splice_ids: id.into_iter().collect(),
+					user_splice_ids: vec![id],
 				});
 				true
 			},
@@ -377,22 +377,30 @@ pub(crate) struct FollowedRound {
 	pub txid: Txid,
 	pub spent: OutPoint,
 	pub spent_script_pubkey: ScriptBuf,
-	/// The id of the splice request our contribution to the round belongs to, if it has one.
-	pub user_splice_id: Option<UserSpliceId>,
+	/// The id of the splice request our contribution to the round belongs to.
+	pub user_splice_id: UserSpliceId,
 }
 
-/// A splice round to follow does not spend the funding LDK reports for its channel.
+/// Why this node may not sign a splice round.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct UnknownFunding;
+pub(crate) enum Unsignable {
+	/// LDK no longer has the round waiting for our signatures.
+	Dropped,
+	/// The round is to be followed, but our contribution to it carries no id to find it by.
+	NoId,
+	/// The round is to be followed, but does not spend the funding LDK reports for its channel.
+	UnknownFunding,
+}
 
-/// How to follow `tx`, a splice round of a channel that awaits our signatures, or `None` if it is
-/// neither a splice-out of ours nor a later round of a followed splice. `funding` is the channel's
-/// funding output and its script, `details` its pending splice, `is_mine` tells whether a script is
-/// the on-chain wallet's, and `follows_any` whether any of the given rounds is followed.
+/// How to follow `tx`, a splice round LDK asked this node to sign, or `None` if it is neither a
+/// splice-out of ours nor a later round of a followed splice. `funding` is the channel's funding
+/// output and its script, `details` its pending splice, both from one listing, `is_mine` tells
+/// whether a script is the on-chain wallet's, and `follows_any` whether any of the given rounds is
+/// followed.
 pub(crate) fn round_to_follow(
 	tx: &Transaction, funding: Option<(OutPoint, ScriptBuf)>, details: Option<&SpliceDetails>,
 	is_mine: impl Fn(&ScriptBuf) -> bool, follows_any: impl FnOnce(&[Txid]) -> bool,
-) -> Result<Option<FollowedRound>, UnknownFunding> {
+) -> Result<Option<FollowedRound>, Unsignable> {
 	let txid = tx.compute_txid();
 	let candidates = || details.iter().flat_map(|details| details.candidates.iter());
 	let contribution = candidates()
@@ -402,7 +410,9 @@ pub(crate) fn round_to_follow(
 				SpliceCandidateStatus::AwaitingSignatures { txid: round, .. } if *round == txid
 			)
 		})
-		.and_then(|candidate| candidate.contribution.as_ref());
+		.ok_or(Unsignable::Dropped)?
+		.contribution
+		.as_ref();
 	// A bump funded from the wallet can read as a splice-in of its surplus. It is told by the
 	// output it still pays, as a splice-in pays only the anchor reserve back to the wallet.
 	let is_splice_out = contribution.is_some_and(|contribution| {
@@ -421,9 +431,11 @@ pub(crate) fn round_to_follow(
 	}
 	let (spent, spent_script_pubkey) = funding
 		.filter(|(funding, _)| tx.input.iter().any(|input| input.previous_output == *funding))
-		.ok_or(UnknownFunding)?;
-	let user_splice_id =
-		contribution.and_then(|contribution| contribution.user_splice_id()).map(UserSpliceId);
+		.ok_or(Unsignable::UnknownFunding)?;
+	let user_splice_id = contribution
+		.and_then(|contribution| contribution.user_splice_id())
+		.map(UserSpliceId)
+		.ok_or(Unsignable::NoId)?;
 	Ok(Some(FollowedRound { txid, spent, spent_script_pubkey, user_splice_id }))
 }
 
@@ -775,19 +787,19 @@ mod tests {
 		BlockHash::from_byte_array([n; 32])
 	}
 
-	fn round(tx: &Transaction, user_splice_id: Option<u128>) -> FollowedRound {
+	fn round(tx: &Transaction, user_splice_id: u128) -> FollowedRound {
 		FollowedRound {
 			txid: tx.compute_txid(),
 			spent: funding(),
 			spent_script_pubkey: ScriptBuf::new(),
-			user_splice_id: user_splice_id.map(UserSpliceId),
+			user_splice_id: UserSpliceId(user_splice_id),
 		}
 	}
 
 	fn watching(versions: &[&Transaction]) -> Live {
 		let mut live = Live::default();
 		for tx in versions {
-			live.add(round(tx, None));
+			live.add(round(tx, 0));
 		}
 		live
 	}
@@ -919,19 +931,55 @@ mod tests {
 			txid: splice.compute_txid(),
 			spent: funding(),
 			spent_script_pubkey: script_pubkey.clone(),
-			user_splice_id: Some(UserSpliceId(5)),
+			user_splice_id: UserSpliceId(5),
 		};
 		let splice_out = splice_out_contribution().with_user_splice_id(5);
 		assert_eq!(followed(splice_out).as_ref(), Ok(&Some(expected)));
 		assert_eq!(followed(splice_in_contribution()), Ok(None));
 
 		// A bump funded from the wallet, with no version it replaces left to tell it by.
-		let external = ScriptBuf::from_bytes(vec![9]);
+		let external = splice_in_paying(ScriptBuf::from_bytes(vec![9])).with_user_splice_id(5);
 		assert_eq!(
-			followed(splice_in_paying(external)),
-			followed(splice_out_contribution()),
+			followed(external),
+			followed(splice_out_contribution().with_user_splice_id(5)),
 			"a wallet-funded splice-out"
 		);
+	}
+
+	#[test]
+	fn a_round_is_signed_only_while_listed_and_followed_only_under_an_id() {
+		let splice = spending(funding(), 1);
+		let replacement = spending(funding(), 2);
+		let negotiated = SpliceCandidateDetails {
+			contribution: Some(splice_out_contribution().with_user_splice_id(5)),
+			status: SpliceCandidateStatus::Negotiated {
+				txid: splice.compute_txid(),
+				new_channel_value_satoshis: 90_000,
+			},
+		};
+		let follow = |candidates: Vec<SpliceCandidateDetails>| {
+			let follows_splice = |txids: &[Txid]| txids.contains(&splice.compute_txid());
+			let known = Some((funding(), ScriptBuf::new()));
+			let details = Some(details(candidates));
+			round_to_follow(&replacement, known, details.as_ref(), is_mine, follows_splice)
+				.map(|round| round.map(|round| round.user_splice_id))
+		};
+
+		// The counterparty replaces the splice-out, and LDK reuses our contribution to it.
+		let reused = splice_out_contribution().with_user_splice_id(5);
+		assert_eq!(
+			follow(vec![negotiated.clone(), awaiting_signatures(&replacement, reused)]),
+			Ok(Some(UserSpliceId(5)))
+		);
+		// Dropped again, it still replaces a followed splice, but nothing shows whose it is. The
+		// counterparty can build the same transaction once more and have LDK take our signatures.
+		assert_eq!(follow(vec![negotiated.clone()]), Err(Unsignable::Dropped));
+		assert_eq!(follow(vec![]), Err(Unsignable::Dropped));
+
+		for contribution in [splice_out_contribution(), splice_in_contribution()] {
+			let replacement = awaiting_signatures(&replacement, contribution);
+			assert_eq!(follow(vec![negotiated.clone(), replacement]), Err(Unsignable::NoId));
+		}
 	}
 
 	#[test]
@@ -942,7 +990,7 @@ mod tests {
 			let round = details(vec![awaiting_signatures(&splice, splice_out_contribution())]);
 			assert_eq!(
 				round_to_follow(&splice, known.clone(), Some(&round), is_mine, |_| false),
-				Err(UnknownFunding)
+				Err(Unsignable::UnknownFunding)
 			);
 
 			// A bump of a splice-out to the wallet itself can read as a splice-in.
@@ -959,7 +1007,7 @@ mod tests {
 			let follows_first = |txids: &[Txid]| txids.contains(&first);
 			assert_eq!(
 				round_to_follow(&splice, known.clone(), Some(&bump), is_mine, follows_first),
-				Err(UnknownFunding)
+				Err(Unsignable::UnknownFunding)
 			);
 
 			let round = details(vec![awaiting_signatures(&splice, splice_in_contribution())]);
@@ -1048,7 +1096,7 @@ mod tests {
 		let splice = spending(funding(), 1);
 		let mut live = Live::default();
 		let before = live.changes_seen();
-		assert!(live.add(round(&splice, None)));
+		assert!(live.add(round(&splice, 0)));
 		assert_eq!(changed(&before, &live.changes_seen()), vec![splice.compute_txid()]);
 	}
 
@@ -1056,7 +1104,7 @@ mod tests {
 	fn adding_a_known_version_changes_nothing() {
 		let splice = spending(funding(), 1);
 		let mut live = watching(&[&splice]);
-		assert!(!live.add(round(&splice, None)));
+		assert!(!live.add(round(&splice, 0)));
 		assert_eq!(live.watches.len(), 1);
 	}
 
@@ -1074,7 +1122,7 @@ mod tests {
 	fn watching_ids(rounds: &[(&Transaction, u128)]) -> Live {
 		let mut live = Live::default();
 		for (tx, id) in rounds {
-			live.add(round(tx, Some(*id)));
+			live.add(round(tx, *id));
 		}
 		live
 	}
@@ -1165,7 +1213,7 @@ mod tests {
 		let (first, bump) = (spending(funding(), 1), spending(funding(), 2));
 		let (first_txid, bump_txid) = (first.compute_txid(), bump.compute_txid());
 		let mut state = state(watching_ids(&[(&first, 1), (&bump, 2)]));
-		state.live.add(round(&spending(funding(), 3), None));
+		state.live.add(round(&spending(funding(), 3), 9));
 		assert_eq!(found(&state, &[1]), vec![(first_txid, Undecided)]);
 		assert_eq!(found(&state, &[2]), vec![(bump_txid, Undecided)]);
 		assert_eq!(found(&state, &[2, 1]), vec![(first_txid, Undecided), (bump_txid, Undecided)]);
@@ -1173,12 +1221,12 @@ mod tests {
 		assert_eq!(found(&state, &[]), vec![]);
 
 		// A later request can build the transaction of an earlier one.
-		assert!(!state.live.add(round(&first, Some(3))));
-		assert!(!state.live.add(round(&first, Some(3))));
+		assert!(!state.live.add(round(&first, 3)));
+		assert!(!state.live.add(round(&first, 3)));
 		assert_eq!(found(&state, &[3]), vec![(first_txid, Undecided)]);
 		assert_eq!(found(&state, &[1]), vec![(first_txid, Undecided)]);
 		assert_eq!(found(&state, &[1, 3]), vec![(first_txid, Undecided)]);
-		assert_eq!(state.live.watches[0].user_splice_ids.len(), 3);
+		assert_eq!(state.live.watches[0].user_splice_ids.len(), 4);
 	}
 
 	#[test]
@@ -1247,6 +1295,7 @@ mod tests {
 	fn records_without_ids_are_read_and_readers_without_ids_read_new_records() {
 		let splice = spending(funding(), 1);
 		let mut live = watching(&[&splice]);
+		live.watches[0].user_splice_ids.clear();
 		live.confirmed([&splice].into_iter(), 101, hash(1));
 		live.tip(hash(3), 103);
 		let old_watch = || without_ids::Watch {
@@ -1263,7 +1312,7 @@ mod tests {
 		assert_eq!(Live::read(&mut &old_live.encode()[..]).unwrap(), live);
 		assert_eq!(Watch::read(&mut &old_watch().encode()[..]).unwrap(), live.watches[0]);
 
-		live.add(round(&splice, Some(1)));
+		live.add(round(&splice, 1));
 		assert_eq!(live.watches[0].user_splice_ids.len(), 1);
 		assert_eq!(without_ids::Live::read(&mut &live.encode()[..]).unwrap(), old_live);
 		let watch = without_ids::Watch::read(&mut &live.watches[0].encode()[..]).unwrap();
@@ -1288,7 +1337,7 @@ mod tests {
 
 	fn follow(node: &TestNode, tx: &Transaction, id: u128) -> Result<(), io::Error> {
 		let best_block = node.channel_manager.current_best_block();
-		node.splice_watch.watch(round(tx, Some(id)), best_block)
+		node.splice_watch.watch(round(tx, id), best_block)
 	}
 
 	fn stored_live(store: &SharedBarrierTestStore, node: &TestNode) -> Option<Live> {

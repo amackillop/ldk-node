@@ -48,6 +48,8 @@ struct OwnersMemory {
 pub(crate) struct OwnersState {
 	/// Serializes every owner write and lock change from a coin's selection to its handoff.
 	transitions: tokio::sync::Mutex<()>,
+	/// Serializes what LDK gets of our splices. Taken after `transitions` when both are needed.
+	hand_over: tokio::sync::Mutex<()>,
 	/// Taken after the wallet's own lock, and never held across an await.
 	memory: Mutex<OwnersMemory>,
 	/// Why the build rebuilt the owners from the locks, if it did.
@@ -65,6 +67,7 @@ impl OwnersState {
 		let ReadOwners { owners, rebuilt, settled } = read;
 		Self {
 			transitions: tokio::sync::Mutex::new(()),
+			hand_over: tokio::sync::Mutex::new(()),
 			memory: Mutex::new(OwnersMemory { owners, settled, unsent: HashSet::new() }),
 			rebuilt,
 			store,
@@ -77,6 +80,9 @@ impl OwnersState {
 
 /// Proof that the caller holds the transitions mutex.
 pub(crate) struct OwnersGuard<'a>(#[allow(dead_code)] tokio::sync::MutexGuard<'a, ()>);
+
+/// Proof that the caller holds the hand-over mutex.
+pub(crate) struct HandOverGuard<'a>(#[allow(dead_code)] tokio::sync::MutexGuard<'a, ()>);
 
 /// The transitions mutex held from a coin selection on, with the outputs locked when it began.
 pub(crate) struct SelectionGuard<'a> {
@@ -182,6 +188,17 @@ impl Wallet {
 	/// Takes the mutex every owner transition holds.
 	pub(crate) async fn lock_owners(&self) -> OwnersGuard<'_> {
 		OwnersGuard(self.input_owners.transitions.lock().await)
+	}
+
+	/// Takes the mutex under which LDK gets a splice contribution of ours, or our signatures for a
+	/// round or its cancellation. LDK refuses a contribution while it has one of ours queued or under
+	/// negotiation, so none handed over later can take the place of the one behind a round it lists
+	/// under this mutex. Two that LDK already has can: the one of the round before, which it reuses if
+	/// the counterparty starts a replacement (`tx_init_rbf`), and a fee bump queued behind such a one.
+	///
+	/// The owners mutex must not be waited for while this one is held.
+	pub(crate) async fn begin_hand_over(&self) -> HandOverGuard<'_> {
+		HandOverGuard(self.input_owners.hand_over.lock().await)
 	}
 
 	fn admit(&self) -> Result<(), OwnerError> {

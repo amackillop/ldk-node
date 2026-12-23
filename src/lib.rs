@@ -2741,12 +2741,22 @@ impl Node {
 			);
 			return Err(Error::ChannelSplicingFailed);
 		}
-		if let Err(e) = self.channel_manager.funding_contributed(
-			channel_id,
-			&counterparty_node_id,
-			contribution,
-			None,
-		) {
+		let handed_over = {
+			log_debug!(
+				self.logger,
+				"Handing LDK a contribution to {} channel {}",
+				operation,
+				channel_id
+			);
+			let _hand_over = self.runtime.block_on(self.wallet.begin_hand_over());
+			self.channel_manager.funding_contributed(
+				channel_id,
+				&counterparty_node_id,
+				contribution,
+				None,
+			)
+		};
+		if let Err(e) = handed_over {
 			log_error!(self.logger, "Failed to {} channel: {:?}", operation, e);
 			if let Some(selection) = selection {
 				let reconciled = self
