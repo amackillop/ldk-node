@@ -100,7 +100,7 @@ interface Node {
 	[Throws=NodeError]
 	SpliceContribution splice_in_with_inputs([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, sequence<OutPoint> outpoints, FeeRate? min_fee_rate, FeeRate? max_fee_rate, ExpectedSpliceInContribution? expected_contribution, UserSpliceId user_splice_id);
 
-	boolean splice_request_pending([ByRef]ChannelId channel_id, PublicKey counterparty_node_id, UserSpliceId user_splice_id);
+	boolean splice_request_pending(UserSpliceId user_splice_id);
 	[Throws=NodeError]
 	SpliceContribution splice_out([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, [ByRef]Address address, u64 splice_amount_sats, FeeRate? min_fee_rate, FeeRate? max_fee_rate, UserSpliceId user_splice_id);
 	[Throws=NodeError]

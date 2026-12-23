@@ -5951,13 +5951,7 @@ async fn splice_in_with_inputs_spends_only_named_coins_and_refuses_invalid_outpo
 		"mismatched expected contribution must not lock inputs"
 	);
 
-	let channel_id_b = node_b
-		.list_channels()
-		.into_iter()
-		.find(|c| c.user_channel_id == user_channel_id_b)
-		.expect("channel exists")
-		.channel_id;
-	assert!(!node_b.splice_request_pending(&channel_id_b, node_a.node_id(), UserSpliceId(7)));
+	assert!(!node_b.splice_request_pending(UserSpliceId(7)));
 
 	let contribution = node_b
 		.splice_in_with_inputs(
@@ -5971,7 +5965,7 @@ async fn splice_in_with_inputs_spends_only_named_coins_and_refuses_invalid_outpo
 		)
 		.unwrap();
 	assert_eq!(contribution.user_splice_id, Some(UserSpliceId(7)));
-	assert!(node_b.splice_request_pending(&channel_id_b, node_a.node_id(), UserSpliceId(7)));
+	assert!(node_b.splice_request_pending(UserSpliceId(7)));
 	let splice_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
 	wait_for_tx(&electrsd.client, splice_txo.txid).await;
 
@@ -5987,7 +5981,7 @@ async fn splice_in_with_inputs_spends_only_named_coins_and_refuses_invalid_outpo
 	node_b.sync_wallets().unwrap();
 	expect_channel_ready_event!(node_a, node_b.node_id());
 	expect_channel_ready_event!(node_b, node_a.node_id());
-	assert!(!node_b.splice_request_pending(&channel_id_b, node_a.node_id(), UserSpliceId(7)));
+	assert!(!node_b.splice_request_pending(UserSpliceId(7)));
 	assert_eq!(node_b.list_balances().spendable_onchain_balance_sats, 2 * coin_sat);
 
 	node_a.stop().unwrap();
@@ -8220,10 +8214,6 @@ fn handle_status_changes(node: &TestNode, txid: Txid) -> usize {
 	.count()
 }
 
-fn is_splice_pending(node: &TestNode, channel: &ChannelDetails, id: u128) -> bool {
-	node.splice_request_pending(&channel.channel_id, channel.counterparty.node_id, UserSpliceId(id))
-}
-
 /// Force-closes `node`'s `channel` and expects LDK to report the splice-out negotiated on it as
 /// failed.
 async fn close_failing_the_splice_out(node: &TestNode, channel: &ChannelDetails) {
@@ -8330,7 +8320,7 @@ async fn fail_a_broadcast_splice_out(
 
 	let (node_a, _logs_a) = build_contended_node(&chain_source, config_a, &store_a_on_disk);
 	assert_eq!(round_states(&node_a, &[1]), vec![SpliceOutRoundState::Signed]);
-	assert!(is_splice_pending(&node_a, &channel, 1));
+	assert!(node_a.splice_request_pending(UserSpliceId(1)));
 	node_a.start().unwrap();
 	if !round_wins {
 		// Let the commitment replace the round in the mempool rather than be refused.
@@ -8345,7 +8335,7 @@ async fn fail_a_broadcast_splice_out(
 			state: SpliceOutRoundState::Signed,
 		}]
 	);
-	assert!(!is_splice_pending(&node_a, &channel, 1));
+	assert!(!node_a.splice_request_pending(UserSpliceId(1)));
 	(node_a, channel, round)
 }
 
@@ -8397,7 +8387,6 @@ async fn splice_out_signed_before_a_close_is_known_before_the_node_starts() {
 	let (node_b, _store_b, logs_b) = setup_contended_node(&chain_source, random_config(), None);
 	let user_channel_id_a =
 		open_channel_keeping_a_coin(&bitcoind, &electrsd, &node_a, &node_b).await;
-	let channel = node_a.list_channels().remove(0);
 	let address = bitcoind.client.new_address().unwrap();
 	node_a
 		.splice_out(
@@ -8420,7 +8409,7 @@ async fn splice_out_signed_before_a_close_is_known_before_the_node_starts() {
 	drop(node_a);
 
 	let (node_a, _logs_a) = build_contended_node(&chain_source, config_a, &store_a);
-	assert!(!is_splice_pending(&node_a, &channel, 1));
+	assert!(!node_a.splice_request_pending(UserSpliceId(1)));
 	assert_eq!(
 		node_a.splice_out_rounds(vec![UserSpliceId(1)]),
 		vec![SpliceOutRound {
@@ -8519,7 +8508,6 @@ async fn splice_out_round_is_undecided_until_the_channel_manager_is_written() {
 	let (node_b, _store_b, logs_b) = setup_contended_node(&chain_source, random_config(), None);
 	let user_channel_id_a =
 		open_channel_keeping_a_coin(&bitcoind, &electrsd, &node_a, &node_b).await;
-	let channel = node_a.list_channels().remove(0);
 
 	store_a.hold_from_next_write_to(SPLICE_WATCH_NAMESPACE);
 	let address = bitcoind.client.new_address().unwrap();
@@ -8544,7 +8532,7 @@ async fn splice_out_round_is_undecided_until_the_channel_manager_is_written() {
 	tokio::time::sleep(Duration::from_secs(2)).await;
 	assert_eq!(logs_b.count(RECEIVED_TX_SIGNATURES), 0, "node A's signatures left early");
 	assert_eq!(round_states(&node_a, &[1]), vec![SpliceOutRoundState::Undecided]);
-	assert!(is_splice_pending(&node_a, &channel, 1));
+	assert!(node_a.splice_request_pending(UserSpliceId(1)));
 
 	store_a.release_hold();
 	assert!(logs_b.wait_for(RECEIVED_TX_SIGNATURES).await, "node A's signatures never left");
@@ -8663,6 +8651,20 @@ async fn splice_out_bump_carried_over_to_a_new_funding_is_found_by_its_id() {
 		.await;
 	node_a.sync_wallets().unwrap();
 	node_b.sync_wallets().unwrap();
+	// The only round is beaten for good, and the recipient is paid all the same: the bump waits.
+	assert_eq!(round_states(&node_a, &[1]), vec![SpliceOutRoundState::Dead]);
+	assert!(node_a.splice_request_pending(UserSpliceId(1)));
+	let details = node_a.list_channels().remove(0).splice_details.unwrap();
+	let queued = details.candidates.last().unwrap();
+	assert_eq!(queued.contribution.as_ref().unwrap().user_splice_id, Some(UserSpliceId(1)));
+	assert!(
+		matches!(
+			queued.status,
+			SpliceCandidateStatus::WaitingOnLock | SpliceCandidateStatus::WaitingOnQuiescence
+		),
+		"got {queued:?}"
+	);
+
 	let node_addr_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
 	node_a.connect(node_b.node_id(), node_addr_b, false).unwrap();
 	let carried_over = loop {
@@ -8678,7 +8680,11 @@ async fn splice_out_bump_carried_over_to_a_new_funding_is_found_by_its_id() {
 				assert_eq!(user_splice_id, Some(UserSpliceId(1)));
 				break new_funding_txo.txid;
 			},
-			Event::ChannelReady { .. } | Event::SpliceDiscarded { .. } => {},
+			// LDK has dropped the beaten round with the lock, so only the bump is left to be pending.
+			Event::ChannelReady { .. } => {
+				assert!(node_a.splice_request_pending(UserSpliceId(1)));
+			},
+			Event::SpliceDiscarded { .. } => {},
 			event => panic!("unexpected event {event:?}"),
 		}
 	};
@@ -8733,7 +8739,7 @@ async fn splice_out_without_a_commitment(
 	let rounds = node_a.splice_out_rounds(vec![UserSpliceId(1)]);
 	assert_eq!(rounds.len(), 1);
 	assert_eq!(rounds[0].state, SpliceOutRoundState::Undecided);
-	assert!(is_splice_pending(node_a, &channel, 1));
+	assert!(node_a.splice_request_pending(UserSpliceId(1)));
 	(channel, rounds[0].txid, hold_b)
 }
 
@@ -8769,7 +8775,7 @@ async fn splice_out_aborted_before_the_peer_commits_is_dead_and_can_be_retried()
 			state: SpliceOutRoundState::Dead,
 		}]
 	);
-	assert!(!is_splice_pending(&node_a, &channel, 1));
+	assert!(!node_a.splice_request_pending(UserSpliceId(1)));
 
 	wait_for_channel_ready_to_send(&node_a, &node_b, 0).await;
 	let address = bitcoind.client.new_address().unwrap();
@@ -9148,13 +9154,13 @@ async fn splice_out_stalled_before_the_commitment_is_dead_once_the_channel_is_cl
 		"the channel was not reestablished"
 	);
 	assert_eq!(round_states(&node_a, &[1]), vec![SpliceOutRoundState::Undecided]);
-	assert!(is_splice_pending(&node_a, &channel, 1));
+	assert!(node_a.splice_request_pending(UserSpliceId(1)));
 
 	node_a.stop().unwrap();
 	drop(node_a);
 	let (node_a, _logs_a) = build_contended_node(&chain_source, config_a, &store_a);
 	assert_eq!(round_states(&node_a, &[1]), vec![SpliceOutRoundState::Undecided]);
-	assert!(is_splice_pending(&node_a, &channel, 1));
+	assert!(node_a.splice_request_pending(UserSpliceId(1)));
 
 	node_a.start().unwrap();
 	close_failing_the_splice_out(&node_a, &channel).await;
@@ -9166,6 +9172,37 @@ async fn splice_out_stalled_before_the_commitment_is_dead_once_the_channel_is_cl
 			state: SpliceOutRoundState::Dead,
 		}]
 	);
+
+	node_a.stop().unwrap();
+	drop(hold_b);
+	node_b.stop().unwrap();
+}
+
+/// LDK still has a splice-out pending after its channel closed, until this node has handled the
+/// failure LDK reports for it. Node A's event queue is held so that the failure waits in LDK.
+#[cfg(feature = "chain-esplora")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_out_of_a_closed_channel_is_pending_until_its_failure_is_handled() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let (node_a, store_a, logs_a) =
+		setup_contended_node(&chain_source, random_config(), Some(("", Some("events"))));
+	let (node_b, store_b, _logs_b) = setup_contended_node(&chain_source, random_config(), None);
+	let (channel, _round, hold_b) =
+		splice_out_without_a_commitment(&bitcoind, &electrsd, &node_a, &logs_a, &node_b, &store_b)
+			.await;
+
+	let hold_a = Arc::clone(&store_a.serializer).write_owned().await;
+	node_a.force_close_channel(&channel.user_channel_id, node_b.node_id(), None).unwrap();
+	store_a.wait_for_serialized_write().await;
+	assert!(node_a.list_channels().is_empty());
+	assert_eq!(round_states(&node_a, &[1]), vec![SpliceOutRoundState::Dead]);
+	assert!(node_a.splice_request_pending(UserSpliceId(1)));
+
+	drop(hold_a);
+	expect_event!(node_a, ChannelClosed);
+	expect_splice_negotiation_failed_event!(node_a, node_b.node_id());
+	wait_until("LDK drops the failure", || !node_a.splice_request_pending(UserSpliceId(1))).await;
 
 	node_a.stop().unwrap();
 	drop(hold_b);
@@ -9211,14 +9248,14 @@ async fn splice_out_stalled_after_the_commitment_is_dead_once_the_close_settles(
 		"the channel was not reestablished"
 	);
 	assert_eq!(round_states(&node_a, &[1]), vec![SpliceOutRoundState::Signed]);
-	assert!(is_splice_pending(&node_a, &channel, 1));
+	assert!(node_a.splice_request_pending(UserSpliceId(1)));
 
 	store_a.wait_for_monitor_with(round).await;
 	node_a.stop().unwrap();
 	drop(node_a);
 	let (node_a, _logs_a) = build_contended_node(&chain_source, config_a, &store_a);
 	assert_eq!(round_states(&node_a, &[1]), vec![SpliceOutRoundState::Signed]);
-	assert!(is_splice_pending(&node_a, &channel, 1));
+	assert!(node_a.splice_request_pending(UserSpliceId(1)));
 
 	node_a.start().unwrap();
 	close_failing_the_splice_out(&node_a, &channel).await;

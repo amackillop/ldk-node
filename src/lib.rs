@@ -169,7 +169,6 @@ use lightning::ln::funding::{
 };
 use lightning::ln::msgs::{BaseMessageHandler, SocketAddress};
 use lightning::ln::peer_handler::CustomMessageHandler;
-use lightning::ln::types::ChannelId;
 use lightning::routing::gossip::NodeAlias;
 use lightning::sign::EntropySource;
 use lightning::util::persist::KVStore;
@@ -2557,20 +2556,35 @@ impl Node {
 		)
 	}
 
-	/// Returns whether a splice request tagged with `user_splice_id` on `channel_id` is still live
-	/// in LDK or has an undelivered [`Event::ChannelReady`] or [`Event::SpliceNegotiationFailed`]
-	/// queued inside `ChannelManager`.
+	/// Returns whether a splice request tagged with `user_splice_id` is still live in LDK or has an
+	/// undelivered [`Event::ChannelReady`] or [`Event::SpliceNegotiationFailed`] queued inside
+	/// `ChannelManager`, on any channel. That includes a closed one until LDK archives its monitor,
+	/// at least 4,032 blocks after it first sees all of the channel's funds settled on chain.
+	///
+	/// One id can have several contributions, such as a splice-out and a fee bump of it that waits
+	/// for the counterparty. The bump can outlive the splice-out: LDK carries it over to the new
+	/// funding if another splice locks, and it still pays then.
 	///
 	/// May be called before [`Node::start`] during startup reconciliation.
-	pub fn splice_request_pending(
-		&self, channel_id: &ChannelId, counterparty_node_id: PublicKey,
-		user_splice_id: UserSpliceId,
-	) -> bool {
-		self.channel_manager.splice_request_pending(
-			channel_id,
-			&counterparty_node_id,
-			user_splice_id.0,
-		)
+	pub fn splice_request_pending(&self, user_splice_id: UserSpliceId) -> bool {
+		// Monitors outlive the channels LDK lists. Collected first, as the guard of a monitor must not
+		// be held while LDK's channels are locked.
+		let channels: Vec<_> = self
+			.chain_monitor
+			.list_monitors()
+			.into_iter()
+			.filter_map(|channel_id| {
+				let monitor = self.chain_monitor.get_monitor(channel_id).ok()?;
+				Some((channel_id, monitor.get_counterparty_node_id()))
+			})
+			.collect();
+		channels.into_iter().any(|(channel_id, counterparty_node_id)| {
+			self.channel_manager.splice_request_pending(
+				&channel_id,
+				&counterparty_node_id,
+				user_splice_id.0,
+			)
+		})
 	}
 
 	/// Remove funds from an existing channel, sending them to an on-chain address.
