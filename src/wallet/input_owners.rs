@@ -799,15 +799,40 @@ pub(crate) fn sample_monitor(monitor: &impl MonitorReads) -> Option<LdkMonitor> 
 	(monitor.funding() == funding).then_some(LdkMonitor { funding, watched })
 }
 
-/// Why the record of the owners had to be rebuilt.
+/// What the node knows of the wallet outputs it holds locked without knowing why, as
+/// [`Node::input_owners_report`] returns it.
+///
+/// [`Node::input_owners_report`]: crate::Node::input_owners_report
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum LostRecord {
-	/// The store holds no record, but its marker says that one was written.
+pub struct InputOwnersReport {
+	/// Why this build had to rebuild the record of who holds each locked output, or `None` if it
+	/// did not.
+	pub rebuilt: Option<LostRecord>,
+	/// The outputs locked for a reason that was lost, in this session or an earlier one, except
+	/// those a splice on record spends. They are still the wallet's. Sends, channel opens and new
+	/// splices leave them alone, as a signed transaction may spend them, but a force-close can
+	/// still use one to pay its fees. Each is released once a transaction spending it has six
+	/// confirmations, which may never happen.
+	pub held: Vec<OutPoint>,
+}
+
+/// Why the record of who holds each locked wallet output had to be rebuilt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LostRecord {
+	/// The store holds no record, but says that one was written.
 	Deleted,
-	/// The record's `len` bytes are damaged or name an owner this version does not know.
-	Undecodable { error: DecodeError, len: usize },
+	/// The record is damaged or was written by a version that knows holders this one does not.
+	Undecodable {
+		/// Why it does not decode.
+		error: DecodeError,
+		/// The record's length in bytes.
+		len: usize,
+	},
 	/// The store holds a record it could not decrypt or decode.
-	Unreadable { message: String },
+	Unreadable {
+		/// The store's error message.
+		message: String,
+	},
 }
 
 impl std::fmt::Display for LostRecord {

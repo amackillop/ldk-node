@@ -219,6 +219,7 @@ pub use types::{
 };
 #[cfg(feature = "storage-vss")]
 pub use vss_client;
+pub use wallet::input_owners::{InputOwnersReport, LostRecord};
 
 use crate::config::{LIQUIDITY_DISCOVERY_RETRY_INITIAL_DELAY, LIQUIDITY_DISCOVERY_RETRY_MAX_DELAY};
 use crate::ffi::{maybe_deref, maybe_map_fee_rate_opt, maybe_wrap, FfiFeeRate};
@@ -1108,6 +1109,13 @@ impl Node {
 	/// [`Error::FailStopped`], the node stops itself, and only a new build recovers.
 	pub fn fail_stop(&self) -> Option<FailStop> {
 		self.fail_stop.get().cloned()
+	}
+
+	/// Returns why this build had to rebuild the record of who holds each locked wallet output, if
+	/// it did, and the outputs that stay locked for a reason that was lost with it. The latter are
+	/// reported by every later session too, until they are released.
+	pub fn input_owners_report(&self) -> InputOwnersReport {
+		self.wallet.input_owners_report()
 	}
 
 	/// Returns the status of the [`Node`].

@@ -20,8 +20,8 @@ use lightning::chain::channelmonitor::ANTI_REORG_DELAY;
 use lightning::ln::types::ChannelId;
 
 use super::input_owners::{
-	plan_sweep, ChainDepth, FundingView, InputOwners, InputOwnersStore, LdkView, LostRecord,
-	ReadOwners, Retirement, SignRefusal, SignedRound, SweepInput,
+	plan_sweep, ChainDepth, FundingView, InputOwners, InputOwnersReport, InputOwnersStore, LdkView,
+	LostRecord, ReadOwners, Retirement, SignRefusal, SignedRound, SweepInput,
 };
 use super::persist::KVStoreWalletPersister;
 use super::Wallet;
@@ -201,6 +201,14 @@ impl Wallet {
 
 	fn snapshot(&self) -> Option<LdkView> {
 		self.input_owners.view.get().and_then(|view| view.snapshot())
+	}
+
+	/// Why the build rebuilt the owners, if it did, and the outputs held for an unknown reason.
+	pub(crate) fn input_owners_report(&self) -> InputOwnersReport {
+		InputOwnersReport {
+			rebuilt: self.input_owners.rebuilt.clone(),
+			held: self.owners_copy().held(),
+		}
 	}
 
 	fn owners_copy(&self) -> InputOwners {

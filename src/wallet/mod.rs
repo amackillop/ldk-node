@@ -5808,7 +5808,8 @@ mod tests {
 	use crate::types::{DynStore, DynStoreWrapper, UserChannelId};
 	use crate::wallet::input_owners::tests::with_owner_tag;
 	use crate::wallet::input_owners::{
-		FundingView, InputOwners, LdkCandidate, LdkChannel, LdkMonitor, LdkView, Owner, SignRefusal,
+		FundingView, InputOwners, InputOwnersReport, LdkCandidate, LdkChannel, LdkMonitor, LdkView,
+		LostRecord, Owner, SignRefusal,
 	};
 	use crate::wallet::provenance::{
 		live_channels_of, ChannelOutput, ChannelOutputFact, ChannelOutputRole, LocalFundingFigures,
@@ -5819,6 +5820,7 @@ mod tests {
 	use crate::{FailStopOperation, FailStopRecord};
 	use crate::{NodeMetrics, PersistedNodeMetrics};
 	use lightning::chain::chaininterface::TransactionType as LdkTransactionType;
+	use lightning::ln::msgs::DecodeError;
 	use lightning::util::ser::{Readable, Writeable};
 
 	const EXTERNAL_DESCRIPTOR: &str = "wpkh(tprv8ZgxMBicQKsPdy6LMhUtFHAgpocR8GC6QmwMSFpZs7h6Eziw3SpThFfczTDh5rW2krkqffa11UpX3XkeTTB2FvzZKWXqPY54Y6Rq4AQ5R8L/84'/1'/0'/0/*)";
@@ -16880,6 +16882,56 @@ mod tests {
 		assert_eq!(owners_on_record(&store).await.held(), vec![y]);
 	}
 
+	/// The session that rebuilds the record reports why. The coins no round on record spends are
+	/// reported from the build on and by every later session, until they are freed. A coin whose
+	/// round is then dropped joins them.
+	#[tokio::test]
+	async fn a_rebuild_is_reported_for_its_session_and_its_held_coins_until_freed() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let (live, held) = (owner_coin(&wallet, 1, 1), owner_coin(&wallet, 2, 2));
+		wallet.lock_outpoints(vec![live, held]).await.unwrap();
+		write_owners_key(&store, INPUT_OWNERS_PERSISTENCE_KEY, with_owner_tag(251)).await;
+		let len = with_owner_tag(251).len();
+		drop(wallet);
+
+		let wallet = new_test_wallet(Arc::clone(&store), true).await;
+		let rebuilt =
+			Some(LostRecord::Undecodable { error: DecodeError::UnknownRequiredFeature, len });
+		assert_eq!(
+			wallet.input_owners_report(),
+			InputOwnersReport { rebuilt: rebuilt.clone(), held: sorted(vec![live, held]) }
+		);
+		let funding = foreign_funding(9);
+		let round = splice_round(funding, &[live], 1).compute_txid();
+		let view = view_of(1, Some(funding), vec![(Some(round), vec![live])], &[round]);
+		stub_funding_view(&wallet, view.clone());
+		wallet.sweep_locks_at_start().await.unwrap();
+		assert_eq!(wallet.input_owners_report(), InputOwnersReport { rebuilt, held: vec![held] });
+
+		drop(wallet);
+		let wallet = new_test_wallet(Arc::clone(&store), true).await;
+		let stub = stub_funding_view(&wallet, view);
+		wallet.sweep_locks_at_start().await.unwrap();
+		assert_eq!(
+			wallet.input_owners_report(),
+			InputOwnersReport { rebuilt: None, held: vec![held] }
+		);
+		insert_confirmed_tx(&wallet, tx_spending(&wallet, held), 3);
+		extend_chain(&wallet, 3 + ANTI_REORG_DELAY);
+		wallet.retire_owners().await.unwrap();
+		assert_eq!(
+			wallet.input_owners_report(),
+			InputOwnersReport { rebuilt: None, held: Vec::new() }
+		);
+		set_view(&stub, view_of(1, Some(funding), vec![], &[]));
+		wallet.retire_owners().await.unwrap();
+		assert_eq!(
+			wallet.input_owners_report(),
+			InputOwnersReport { rebuilt: None, held: vec![live] }
+		);
+	}
+
 	/// A record deleted after it was written keeps every lock.
 	#[tokio::test]
 	async fn a_deleted_record_is_rebuilt() {
@@ -16916,6 +16968,10 @@ mod tests {
 		assert!(all_locked(&wallet, &[listed]));
 		assert!(none_locked(&wallet, &[leftover]));
 		assert!(owners_on_record(&store).await.is_empty());
+		assert_eq!(
+			wallet.input_owners_report(),
+			InputOwnersReport { rebuilt: None, held: Vec::new() }
+		);
 
 		set_view(&stub, view_of(1, funding, vec![], &[]));
 		wallet.discard_funding(owner_chan(1), contribution_discard(&[listed])).await.unwrap();

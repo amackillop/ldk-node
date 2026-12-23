@@ -53,9 +53,10 @@ use ldk_node::payment::{
 	TransactionType, UnifiedPaymentResult, UnspentOutput,
 };
 use ldk_node::{
-	BuildError, Builder, Event, ExpectedSpliceInContribution, Node, NodeError, OnchainSyncedTx,
-	ReserveType, SpliceCandidateStatus, SpliceDiscardReason, SpliceFailureReason, SpliceOutput,
-	SpliceParameters, SpliceTxStatus, UserChannelId, UserSpliceId,
+	BuildError, Builder, Event, ExpectedSpliceInContribution, InputOwnersReport, LostRecord, Node,
+	NodeError, OnchainSyncedTx, ReserveType, SpliceCandidateStatus, SpliceDiscardReason,
+	SpliceFailureReason, SpliceOutput, SpliceParameters, SpliceTxStatus, UserChannelId,
+	UserSpliceId,
 };
 use lightning::chain::channelmonitor::ANTI_REORG_DELAY;
 use lightning::ln::channelmanager::{PaymentId, BREAKDOWN_TIMEOUT};
@@ -2255,16 +2256,23 @@ async fn a_node_with_a_broken_owners_record_splices_in_and_out() {
 		.unwrap();
 	let locked = |node: &TestNode| {
 		let unspent = node.onchain_payment().list_unspent().into_iter();
-		unspent.filter(|u| u.is_locked).map(|u| u.outpoint).collect::<Vec<_>>()
+		let mut locked: Vec<_> = unspent.filter(|u| u.is_locked).map(|u| u.outpoint).collect();
+		locked.sort();
+		locked
 	};
 	let held = locked(&node_a);
 	assert!(!held.is_empty());
+
+	assert_eq!(node_a.input_owners_report(), InputOwnersReport { rebuilt: None, held: vec![] });
 
 	node_a.stop().unwrap();
 	drop(node_a);
 	break_input_owners_record(&store_a).await;
 	let node_a = setup_node_with_store(&chain_source, config_a, store_a);
 	assert_eq!(locked(&node_a), held);
+	let report = node_a.input_owners_report();
+	assert!(matches!(report.rebuilt, Some(LostRecord::Undecodable { len: 40, .. })));
+	assert_eq!(report.held, held);
 	let address_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
 	node_a.connect(node_b.node_id(), address_b, true).unwrap();
 
@@ -2391,6 +2399,9 @@ async fn a_pending_splice_bumps_its_fee_after_its_owners_record_broke() {
 	for coin in &coins {
 		assert_eq!(owned_and_locked(&store_a, *coin).await, (true, true));
 	}
+	let report = node_a.input_owners_report();
+	assert!(report.rebuilt.is_some());
+	assert!(report.held.is_empty(), "the pending splice owns its coins");
 	let peer_usable = || node_a.list_channels().first().is_some_and(|c| c.is_usable);
 	for _ in 0..60 {
 		if peer_usable() {
