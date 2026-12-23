@@ -729,48 +729,57 @@ impl FundingView for NodeFundingView {
 	fn snapshot(&self) -> Option<LdkView> {
 		let channel_manager = self.channel_manager.upgrade()?;
 		let chain_monitor = self.chain_monitor.upgrade()?;
-		let channels = channel_manager
-			.list_channels()
-			.into_iter()
-			.map(|channel| LdkChannel {
-				channel_id: channel.channel_id,
-				user_channel_id: channel.user_channel_id,
-				is_outbound: channel.is_outbound,
-				funding: channel.funding_txo.map(|txo| txo.into_bitcoin_outpoint()),
-				funding_confirmations: channel.confirmations.unwrap_or(0),
-				candidates: channel
-					.splice_details
-					.iter()
-					.flat_map(|splice| splice.candidates.iter())
-					.map(|candidate| LdkCandidate {
-						txid: crate::wallet::round_txid(candidate),
-						inputs: candidate
-							.contribution
-							.iter()
-							.flat_map(|contribution| {
-								contribution.inputs().iter().map(|input| input.outpoint())
-							})
-							.collect(),
-					})
-					.collect(),
-				tracked_rounds: tracked_splice_rounds(
-					channel.splice_details.as_ref(),
-					channel.funding_txo,
-				)
-				.into_iter()
-				.collect(),
-			})
-			.collect();
-		let monitors = chain_monitor
-			.list_monitors()
-			.into_iter()
-			.filter_map(|channel_id| {
-				let monitor = chain_monitor.get_monitor(channel_id).ok()?;
-				Some((channel_id, sample_monitor(&*monitor)?))
-			})
-			.collect();
-		Some(LdkView { channels, monitors })
+		let channels = read_channels(&channel_manager);
+		Some(LdkView { channels, monitors: read_monitors(&chain_monitor) })
 	}
+}
+
+/// What the channel manager reports of every channel it lists.
+pub(crate) fn read_channels(channel_manager: &ChannelManager) -> Vec<LdkChannel> {
+	channel_manager
+		.list_channels()
+		.into_iter()
+		.map(|channel| LdkChannel {
+			channel_id: channel.channel_id,
+			user_channel_id: channel.user_channel_id,
+			is_outbound: channel.is_outbound,
+			funding: channel.funding_txo.map(|txo| txo.into_bitcoin_outpoint()),
+			funding_confirmations: channel.confirmations.unwrap_or(0),
+			candidates: channel
+				.splice_details
+				.iter()
+				.flat_map(|splice| splice.candidates.iter())
+				.map(|candidate| LdkCandidate {
+					txid: crate::wallet::round_txid(candidate),
+					inputs: candidate
+						.contribution
+						.iter()
+						.flat_map(|contribution| {
+							contribution.inputs().iter().map(|input| input.outpoint())
+						})
+						.collect(),
+				})
+				.collect(),
+			tracked_rounds: tracked_splice_rounds(
+				channel.splice_details.as_ref(),
+				channel.funding_txo,
+			)
+			.into_iter()
+			.collect(),
+		})
+		.collect()
+}
+
+/// What each channel's monitor watches, without those whose funding moved during the read.
+pub(crate) fn read_monitors(chain_monitor: &ChainMonitor) -> HashMap<ChannelId, LdkMonitor> {
+	chain_monitor
+		.list_monitors()
+		.into_iter()
+		.filter_map(|channel_id| {
+			let monitor = chain_monitor.get_monitor(channel_id).ok()?;
+			Some((channel_id, sample_monitor(&*monitor)?))
+		})
+		.collect()
 }
 
 /// What [`sample_monitor`] reads from a channel monitor.

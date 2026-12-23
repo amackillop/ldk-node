@@ -204,8 +204,8 @@ pub use probing::ArcedProbingConfigBuilder as ProbingConfigBuilder;
 pub use probing::ProbingConfigError;
 use probing::{run_prober, Prober};
 use runtime::Runtime;
-pub use splice_watch::SpliceTxStatus;
-use splice_watch::SpliceWatch;
+use splice_watch::{read_rounds, SpliceWatch};
+pub use splice_watch::{SpliceOutRound, SpliceOutRoundState, SpliceTxStatus};
 pub use tokio;
 use types::{
 	Broadcaster, BumpTransactionEventHandler, ChainMonitor, ChannelManager, DynStore, Graph,
@@ -225,6 +225,7 @@ use crate::config::{LIQUIDITY_DISCOVERY_RETRY_INITIAL_DELAY, LIQUIDITY_DISCOVERY
 use crate::ffi::{maybe_deref, maybe_map_fee_rate_opt, maybe_wrap, FfiFeeRate};
 use crate::liquidity::Liquidity;
 use crate::scoring::setup_background_pathfinding_scores_sync;
+use crate::wallet::input_owners::{read_channels, read_monitors};
 use crate::wallet::{FundingAmount, DUST_LIMIT_SATS};
 
 #[cfg(not(feature = "uniffi"))]
@@ -3050,6 +3051,43 @@ impl Node {
 	/// [`Config::emit_splice_tx_status_changed_events`]: crate::config::Config::emit_splice_tx_status_changed_events
 	pub fn splice_tx_status(&self, txid: &Txid) -> Option<SpliceTxStatus> {
 		self.splice_watch.status(txid, self.channel_manager.current_best_block().height)
+	}
+
+	/// Returns every round of the splice-outs made under any of `user_splice_ids`, and whether each
+	/// can still confirm. A round is a transaction this node was asked to sign for the splice-out:
+	/// its first version, a fee bump, or a version the counterparty started.
+	///
+	/// Pass the ids of all attempts at one payment together, so that their rounds are read as one
+	/// state: if a round is [`SpliceTxStatus::Conflicted`] by another round under one of these ids,
+	/// the answer has both.
+	///
+	/// A round is recorded under its id before LDK gets this node's signatures, so none can have
+	/// left the node for a splice-out without rounds. LDK may still be negotiating it, which
+	/// [`Node::splice_request_pending`] tells. Rounds recorded by a version of LDK Node that did not
+	/// store ids are not returned, and neither is a fee bump of a splice-out to this node's own
+	/// address, if the on-chain wallet funds it, it leaves a surplus in the channel, and another
+	/// splice locked before it was negotiated.
+	///
+	/// [`SpliceOutRoundState::Dead`], or no round, may rest on a close, or on an abort of the splice
+	/// on an open channel, that LDK has yet to persist. After a crash the round can then be back.
+	/// Another splice-out is safe, as its signatures leave the node only once LDK has persisted that
+	/// too. Paying the recipient in any other way is safe only once a transaction spending the
+	/// funding of the round is `ANTI_REORG_DELAY` deep.
+	///
+	/// With [`Config::emit_splice_tx_status_changed_events`] enabled,
+	/// [`Event::SpliceTxStatusChanged`] is raised when a round confirms and when another
+	/// transaction makes it [`SpliceOutRoundState::Dead`].
+	///
+	/// May be called before [`Node::start`] during startup reconciliation.
+	///
+	/// [`Config::emit_splice_tx_status_changed_events`]: crate::config::Config::emit_splice_tx_status_changed_events
+	pub fn splice_out_rounds(&self, user_splice_ids: Vec<UserSpliceId>) -> Vec<SpliceOutRound> {
+		let best_height = self.channel_manager.current_best_block().height;
+		read_rounds(
+			|| self.splice_watch.rounds(&user_splice_ids, best_height),
+			|| read_channels(&self.channel_manager),
+			|| read_monitors(&self.chain_monitor),
+		)
 	}
 
 	/// Manually sync the network graph from the Rapid Gossip Sync server, if that is the gossip

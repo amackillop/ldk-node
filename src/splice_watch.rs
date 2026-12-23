@@ -9,7 +9,7 @@
 //! deep, or which other transaction spent the funding it replaces, across reorgs and later
 //! splices of the channel.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use bitcoin::block::Header;
@@ -20,6 +20,7 @@ use lightning::chain::{BlockLocator, Confirm, Filter, Listen, WatchedOutput};
 use lightning::impl_writeable_tlv_based;
 use lightning::io;
 use lightning::ln::channel_state::{SpliceCandidateStatus, SpliceDetails};
+use lightning::ln::types::ChannelId;
 use lightning::util::persist::KVStore;
 use lightning::util::ser::{Readable, Writeable};
 
@@ -31,7 +32,8 @@ use crate::io::{
 };
 use crate::logger::{log_error, LdkLogger, Logger};
 use crate::runtime::Runtime;
-use crate::types::DynStore;
+use crate::types::{DynStore, UserSpliceId};
+use crate::wallet::input_owners::{LdkChannel, LdkMonitor, LdkView};
 
 /// Where a transaction of one of this node's splice-outs stands on chain, as returned by
 /// [`Node::splice_tx_status`].
@@ -62,6 +64,87 @@ pub enum SpliceTxStatus {
 	},
 }
 
+/// One transaction of a splice-out of this node, as returned by [`Node::splice_out_rounds`].
+///
+/// [`Node::splice_out_rounds`]: crate::Node::splice_out_rounds
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct SpliceOutRound {
+	/// The transaction.
+	pub txid: Txid,
+	/// Where the transaction stands on chain.
+	pub status: SpliceTxStatus,
+	/// Whether the transaction can still confirm.
+	pub state: SpliceOutRoundState,
+}
+
+/// Whether a transaction of a splice-out can still confirm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum SpliceOutRoundState {
+	/// It can no longer confirm: our signatures never left the node, or another transaction spending
+	/// the same funding is `ANTI_REORG_DELAY` deep. See [`Node::splice_out_rounds`] for how a crash
+	/// right after a close or an abort can undo the first.
+	///
+	/// [`Node::splice_out_rounds`]: crate::Node::splice_out_rounds
+	Dead,
+	/// Our signatures may have left the node, or it has confirmed.
+	Signed,
+	/// Nothing shows that our signatures left, and nothing rules it out.
+	Undecided,
+}
+
+/// A round the watch follows and what it saw of it on chain.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct WatchedRound {
+	txid: Txid,
+	spent: OutPoint,
+	status: SpliceTxStatus,
+	/// Whether the spend `status` rests on is treated as final.
+	settled: bool,
+}
+
+impl WatchedRound {
+	/// The round with the state that what the chain showed and then LDK's view tell.
+	fn with_ldk_view(self, ldk: &LdkView) -> SpliceOutRound {
+		let state = self.state(ldk);
+		SpliceOutRound { txid: self.txid, status: self.status, state }
+	}
+
+	fn state(&self, ldk: &LdkView) -> SpliceOutRoundState {
+		match self.status {
+			SpliceTxStatus::Confirmed { .. } => return SpliceOutRoundState::Signed,
+			SpliceTxStatus::Conflicted { .. } if self.settled => return SpliceOutRoundState::Dead,
+			SpliceTxStatus::Conflicted { .. } | SpliceTxStatus::Unconfirmed => {},
+		}
+		// LDK sends our `tx_signatures` only once the monitor watches the round, and the monitor
+		// stops only on a promotion or a matured close (channelmonitor.rs, `outputs_to_watch`).
+		if ldk.monitors.values().any(|monitor| monitor.watched.contains(&self.txid)) {
+			return SpliceOutRoundState::Signed;
+		}
+		if ldk.channels.iter().any(|channel| channel.tracked_rounds.contains(&self.txid)) {
+			return SpliceOutRoundState::Undecided;
+		}
+		if ldk.monitors.values().any(|monitor| monitor.funding == self.spent) {
+			return SpliceOutRoundState::Dead;
+		}
+		SpliceOutRoundState::Undecided
+	}
+}
+
+/// Reads the rounds the watch follows, then LDK's channels, then its monitors, and tells each
+/// round's state. In any other order a round recorded, or signed and closed, between two reads
+/// would look dead.
+pub(crate) fn read_rounds(
+	watched: impl FnOnce() -> Vec<WatchedRound>, channels: impl FnOnce() -> Vec<LdkChannel>,
+	monitors: impl FnOnce() -> HashMap<ChannelId, LdkMonitor>,
+) -> Vec<SpliceOutRound> {
+	let watched = watched();
+	let channels = channels();
+	let ldk = LdkView { channels, monitors: monitors() };
+	watched.into_iter().map(|round| round.with_ldk_view(&ldk)).collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Spend {
 	txid: Txid,
@@ -82,6 +165,9 @@ struct Watch {
 	spent_script_pubkey: ScriptBuf,
 	versions: Vec<Txid>,
 	spend: Option<Spend>,
+	/// The ids of the splice requests that made each version. A version can have several, if two
+	/// requests build the same transaction, or none.
+	user_splice_ids: Vec<(Txid, UserSpliceId)>,
 }
 
 impl_writeable_tlv_based!(Watch, {
@@ -89,9 +175,30 @@ impl_writeable_tlv_based!(Watch, {
 	(2, spent_script_pubkey, required),
 	(4, versions, required_vec),
 	(6, spend, option),
+	(1_000_001, user_splice_ids, optional_vec), // Fork type; renumber when upstreamed
 });
 
 impl Watch {
+	/// The versions made under any of `user_splice_ids`, with confirmations counted at
+	/// `best_height`.
+	fn rounds<'a>(
+		&'a self, user_splice_ids: &'a [UserSpliceId], best_height: u32, settled: bool,
+	) -> impl Iterator<Item = WatchedRound> + 'a {
+		self.versions
+			.iter()
+			.filter(|version| {
+				self.user_splice_ids
+					.iter()
+					.any(|(txid, id)| txid == *version && user_splice_ids.contains(id))
+			})
+			.map(move |txid| WatchedRound {
+				txid: *txid,
+				spent: self.spent,
+				status: self.status(txid, best_height),
+				settled,
+			})
+	}
+
 	fn status(&self, txid: &Txid, tip_height: u32) -> SpliceTxStatus {
 		match &self.spend {
 			None => SpliceTxStatus::Unconfirmed,
@@ -139,12 +246,17 @@ impl Live {
 		confirmations(spend.height, self.tip_height) >= ANTI_REORG_DELAY
 	}
 
+	/// Whether a spend of the funding `watch` follows is treated as final.
+	fn has_settled(&self, watch: &Watch) -> bool {
+		watch.spend.as_ref().is_some_and(|spend| self.is_settled(spend))
+	}
+
 	/// What a caller sees of each version, so that comparing two of these shows what changed.
 	fn changes_seen(&self) -> Vec<(Txid, Seen)> {
 		self.watches
 			.iter()
 			.flat_map(|watch| {
-				let settled = watch.spend.as_ref().is_some_and(|spend| self.is_settled(spend));
+				let settled = self.has_settled(watch);
 				watch.versions.iter().map(move |txid| {
 					let status = match watch.status(txid, self.tip_height) {
 						SpliceTxStatus::Confirmed { height, block_hash, confirmations } => {
@@ -162,14 +274,21 @@ impl Live {
 			.collect()
 	}
 
-	/// Adds `txid` to the watch of the splice spending `spent`, or starts one. Returns whether
-	/// anything changed.
-	fn add(&mut self, spent: OutPoint, spent_script_pubkey: ScriptBuf, txid: Txid) -> bool {
+	/// Adds `round` to the watch of the splice spending the same funding, or starts one. Returns
+	/// whether the version is new. The id of a known version is added too, unless it has it.
+	fn add(&mut self, round: FollowedRound) -> bool {
+		let FollowedRound { txid, spent, spent_script_pubkey, user_splice_id } = round;
+		let id = user_splice_id.map(|id| (txid, id));
 		match self.watches.iter_mut().find(|watch| watch.spent == spent) {
-			Some(watch) if watch.versions.contains(&txid) => false,
 			Some(watch) => {
-				watch.versions.push(txid);
-				true
+				if let Some(id) = id.filter(|id| !watch.user_splice_ids.contains(id)) {
+					watch.user_splice_ids.push(id);
+				}
+				let is_new = !watch.versions.contains(&txid);
+				if is_new {
+					watch.versions.push(txid);
+				}
+				is_new
 			},
 			None => {
 				self.watches.push(Watch {
@@ -177,6 +296,7 @@ impl Live {
 					spent_script_pubkey,
 					versions: vec![txid],
 					spend: None,
+					user_splice_ids: id.into_iter().collect(),
 				});
 				true
 			},
@@ -234,7 +354,7 @@ impl Live {
 	fn split_settled(mut self) -> (Vec<Watch>, Self) {
 		let (settled, live) = std::mem::take(&mut self.watches)
 			.into_iter()
-			.partition(|watch| watch.spend.as_ref().is_some_and(|spend| self.is_settled(spend)));
+			.partition(|watch| self.has_settled(watch));
 		self.watches = live;
 		(settled, self)
 	}
@@ -257,6 +377,8 @@ pub(crate) struct FollowedRound {
 	pub txid: Txid,
 	pub spent: OutPoint,
 	pub spent_script_pubkey: ScriptBuf,
+	/// The id of the splice request our contribution to the round belongs to, if it has one.
+	pub user_splice_id: Option<UserSpliceId>,
 }
 
 /// A splice round to follow does not spend the funding LDK reports for its channel.
@@ -273,16 +395,19 @@ pub(crate) fn round_to_follow(
 ) -> Result<Option<FollowedRound>, UnknownFunding> {
 	let txid = tx.compute_txid();
 	let candidates = || details.iter().flat_map(|details| details.candidates.iter());
+	let contribution = candidates()
+		.find(|candidate| {
+			matches!(
+				&candidate.status,
+				SpliceCandidateStatus::AwaitingSignatures { txid: round, .. } if *round == txid
+			)
+		})
+		.and_then(|candidate| candidate.contribution.as_ref());
 	// A bump funded from the wallet can read as a splice-in of its surplus. It is told by the
 	// output it still pays, as a splice-in pays only the anchor reserve back to the wallet.
-	let is_splice_out = candidates().any(|candidate| {
-		matches!(
-			&candidate.status,
-			SpliceCandidateStatus::AwaitingSignatures { txid: round, .. } if *round == txid
-		) && candidate.contribution.as_ref().is_some_and(|contribution| {
-			matches!(SpliceParameters::from(contribution), SpliceParameters::Out { .. })
-				|| contribution.outputs().iter().any(|output| !is_mine(&output.script_pubkey))
-		})
+	let is_splice_out = contribution.is_some_and(|contribution| {
+		matches!(SpliceParameters::from(contribution), SpliceParameters::Out { .. })
+			|| contribution.outputs().iter().any(|output| !is_mine(&output.script_pubkey))
 	});
 	// Such a bump of a splice-out to the wallet itself is told only by the version it replaces.
 	let pending: Vec<Txid> = candidates()
@@ -297,7 +422,9 @@ pub(crate) fn round_to_follow(
 	let (spent, spent_script_pubkey) = funding
 		.filter(|(funding, _)| tx.input.iter().any(|input| input.previous_output == *funding))
 		.ok_or(UnknownFunding)?;
-	Ok(Some(FollowedRound { txid, spent, spent_script_pubkey }))
+	let user_splice_id =
+		contribution.and_then(|contribution| contribution.user_splice_id()).map(UserSpliceId);
+	Ok(Some(FollowedRound { txid, spent, spent_script_pubkey, user_splice_id }))
 }
 
 fn settled_key(spent: &OutPoint) -> String {
@@ -310,6 +437,14 @@ struct State {
 }
 
 impl State {
+	fn rounds(&self, user_splice_ids: &[UserSpliceId], best_height: u32) -> Vec<WatchedRound> {
+		let best_height = best_height.max(self.live.tip_height);
+		let live = self.live.watches.iter().map(|watch| (watch, self.live.has_settled(watch)));
+		live.chain(self.settled.iter().map(|watch| (watch, true)))
+			.flat_map(|(watch, settled)| watch.rounds(user_splice_ids, best_height, settled))
+			.collect()
+	}
+
 	/// Moves `watch` from the live watches to the settled ones.
 	fn settle(&mut self, watch: Watch) {
 		self.live.watches.retain(|live| live.spent != watch.spent);
@@ -405,17 +540,17 @@ impl SpliceWatch {
 		})
 	}
 
-	/// Follows `txid`, a version of a splice-out spending `spent`, from now on. `best_block` is the
-	/// node's, which the watch is measured from if it has seen no block yet.
+	/// Follows `round`, a version of a splice-out, from now on. `best_block` is the node's, which
+	/// the watch is measured from if it has seen no block yet.
 	pub(crate) fn watch(
-		&self, spent: OutPoint, spent_script_pubkey: ScriptBuf, txid: Txid,
-		best_block: BlockLocator,
+		&self, round: FollowedRound, best_block: BlockLocator,
 	) -> Result<(), io::Error> {
+		let spent = round.spent;
 		self.update(|live| {
 			if live.tip_hash.is_none() {
 				live.tip(best_block.block_hash, best_block.height);
 			}
-			if live.add(spent, spent_script_pubkey, txid) {
+			if live.add(round) {
 				if let Some(watch) = live.watches.iter().find(|watch| watch.spent == spent) {
 					register(&*self.chain_source, watch);
 				}
@@ -435,6 +570,15 @@ impl SpliceWatch {
 			.chain(state.settled.iter())
 			.find(|watch| watch.versions.contains(txid))
 			.map(|watch| watch.status(txid, best_height))
+	}
+
+	/// Every version made under any of `user_splice_ids`, read under one lock. Confirmations are
+	/// counted as in [`Self::status`]; whether a spend is final goes by the last block the watch
+	/// saw.
+	pub(crate) fn rounds(
+		&self, user_splice_ids: &[UserSpliceId], best_height: u32,
+	) -> Vec<WatchedRound> {
+		self.state.lock().expect("lock").rounds(user_splice_ids, best_height)
 	}
 
 	/// Whether a live watch follows any of `txids`.
@@ -596,6 +740,7 @@ impl Listen for SpliceWatch {
 
 #[cfg(test)]
 mod tests {
+	use std::cell::{Cell, RefCell};
 	use std::sync::atomic::Ordering;
 	use std::time::Duration;
 
@@ -606,7 +751,7 @@ mod tests {
 
 	use super::*;
 	use crate::entropy::NodeEntropy;
-	use crate::event::tests::{KvCall, SharedBarrierTestStore};
+	use crate::event::tests::{Fault, KvCall, SharedBarrierTestStore};
 	use crate::wallet::test_utils::{
 		test_funding_contribution_with_outputs, test_funding_contribution_with_parts,
 	};
@@ -630,10 +775,19 @@ mod tests {
 		BlockHash::from_byte_array([n; 32])
 	}
 
+	fn round(tx: &Transaction, user_splice_id: Option<u128>) -> FollowedRound {
+		FollowedRound {
+			txid: tx.compute_txid(),
+			spent: funding(),
+			spent_script_pubkey: ScriptBuf::new(),
+			user_splice_id: user_splice_id.map(UserSpliceId),
+		}
+	}
+
 	fn watching(versions: &[&Transaction]) -> Live {
 		let mut live = Live::default();
 		for tx in versions {
-			live.add(funding(), ScriptBuf::new(), tx.compute_txid());
+			live.add(round(tx, None));
 		}
 		live
 	}
@@ -765,8 +919,10 @@ mod tests {
 			txid: splice.compute_txid(),
 			spent: funding(),
 			spent_script_pubkey: script_pubkey.clone(),
+			user_splice_id: Some(UserSpliceId(5)),
 		};
-		assert_eq!(followed(splice_out_contribution()).as_ref(), Ok(&Some(expected)));
+		let splice_out = splice_out_contribution().with_user_splice_id(5);
+		assert_eq!(followed(splice_out).as_ref(), Ok(&Some(expected)));
 		assert_eq!(followed(splice_in_contribution()), Ok(None));
 
 		// A bump funded from the wallet, with no version it replaces left to tell it by.
@@ -892,7 +1048,7 @@ mod tests {
 		let splice = spending(funding(), 1);
 		let mut live = Live::default();
 		let before = live.changes_seen();
-		assert!(live.add(funding(), ScriptBuf::new(), splice.compute_txid()));
+		assert!(live.add(round(&splice, None)));
 		assert_eq!(changed(&before, &live.changes_seen()), vec![splice.compute_txid()]);
 	}
 
@@ -900,7 +1056,7 @@ mod tests {
 	fn adding_a_known_version_changes_nothing() {
 		let splice = spending(funding(), 1);
 		let mut live = watching(&[&splice]);
-		assert!(!live.add(funding(), ScriptBuf::new(), splice.compute_txid()));
+		assert!(!live.add(round(&splice, None)));
 		assert_eq!(live.watches.len(), 1);
 	}
 
@@ -913,6 +1069,205 @@ mod tests {
 		assert_eq!(Live::read(&mut &live.encode()[..]).unwrap(), live);
 		let watch = &live.watches[0];
 		assert_eq!(&Watch::read(&mut &watch.encode()[..]).unwrap(), watch);
+	}
+
+	fn watching_ids(rounds: &[(&Transaction, u128)]) -> Live {
+		let mut live = Live::default();
+		for (tx, id) in rounds {
+			live.add(round(tx, Some(*id)));
+		}
+		live
+	}
+
+	/// The txids and states of the rounds under `ids`, with a view of LDK that holds nothing.
+	fn found(state: &State, ids: &[u128]) -> Vec<(Txid, SpliceOutRoundState)> {
+		let ids: Vec<UserSpliceId> = ids.iter().copied().map(UserSpliceId).collect();
+		state
+			.rounds(&ids, state.live.tip_height)
+			.into_iter()
+			.map(|round| round.with_ldk_view(&LdkView::default()))
+			.map(|round| (round.txid, round.state))
+			.collect()
+	}
+
+	fn state(live: Live) -> State {
+		State { live, settled: Vec::new() }
+	}
+
+	#[test]
+	fn a_round_takes_the_state_of_the_first_rule_that_holds() {
+		use SpliceOutRoundState::{Dead, Signed, Undecided};
+
+		let round = Txid::from_byte_array([7; 32]);
+		let other = OutPoint { txid: Txid::from_byte_array([8; 32]), vout: 0 };
+		let unconfirmed = (SpliceTxStatus::Unconfirmed, false);
+		let confirmed = (
+			SpliceTxStatus::Confirmed { height: 101, block_hash: hash(1), confirmations: 1 },
+			false,
+		);
+		let conflicted = SpliceTxStatus::Conflicted { by: other.txid, height: 101 };
+		let monitor = |funding: OutPoint, watches_round: bool| LdkMonitor {
+			funding,
+			watched: std::iter::once(funding.txid).chain(watches_round.then_some(round)).collect(),
+		};
+		// What the chain showed, whether the manager tracks the round, the monitor, if any.
+		let cases = [
+			// 1: the round confirmed.
+			(confirmed.clone(), true, Some(monitor(funding(), false)), Signed),
+			(confirmed.clone(), false, Some(monitor(funding(), false)), Signed),
+			(confirmed, false, None, Signed),
+			// 2: a competing spend is final.
+			((conflicted.clone(), true), true, Some(monitor(funding(), true)), Dead),
+			((conflicted.clone(), true), false, None, Dead),
+			((conflicted.clone(), false), false, Some(monitor(funding(), true)), Signed),
+			((conflicted.clone(), false), false, None, Undecided),
+			// 3: a monitor watches the round.
+			(unconfirmed.clone(), true, Some(monitor(funding(), true)), Signed),
+			(unconfirmed.clone(), false, Some(monitor(funding(), true)), Signed),
+			(unconfirmed.clone(), false, Some(monitor(other, true)), Signed),
+			// 4: only the manager tracks it.
+			(unconfirmed.clone(), true, Some(monitor(funding(), false)), Undecided),
+			// 5: the monitor is still on the funding the round spends.
+			(unconfirmed.clone(), false, Some(monitor(funding(), false)), Dead),
+			((conflicted, false), false, Some(monitor(funding(), false)), Dead),
+			// 6: no monitor, or one whose funding moved on.
+			(unconfirmed.clone(), false, None, Undecided),
+			(unconfirmed, false, Some(monitor(other, false)), Undecided),
+		];
+		for (i, ((status, settled), tracked, monitor, expected)) in cases.into_iter().enumerate() {
+			let channel_id = ChannelId([1; 32]);
+			let ldk = LdkView {
+				channels: vec![LdkChannel {
+					channel_id,
+					user_channel_id: 1,
+					is_outbound: true,
+					funding: Some(funding()),
+					funding_confirmations: 6,
+					candidates: Vec::new(),
+					tracked_rounds: tracked.then_some(round).into_iter().collect(),
+				}],
+				monitors: monitor.map(|monitor| (channel_id, monitor)).into_iter().collect(),
+			};
+			let watched =
+				WatchedRound { txid: round, spent: funding(), status: status.clone(), settled };
+			assert_eq!(
+				watched.with_ldk_view(&ldk),
+				SpliceOutRound { txid: round, status, state: expected },
+				"case {i}"
+			);
+		}
+	}
+
+	#[test]
+	fn rounds_are_found_by_every_id_they_were_made_under() {
+		use SpliceOutRoundState::Undecided;
+
+		let (first, bump) = (spending(funding(), 1), spending(funding(), 2));
+		let (first_txid, bump_txid) = (first.compute_txid(), bump.compute_txid());
+		let mut state = state(watching_ids(&[(&first, 1), (&bump, 2)]));
+		state.live.add(round(&spending(funding(), 3), None));
+		assert_eq!(found(&state, &[1]), vec![(first_txid, Undecided)]);
+		assert_eq!(found(&state, &[2]), vec![(bump_txid, Undecided)]);
+		assert_eq!(found(&state, &[2, 1]), vec![(first_txid, Undecided), (bump_txid, Undecided)]);
+		assert_eq!(found(&state, &[3]), vec![]);
+		assert_eq!(found(&state, &[]), vec![]);
+
+		// A later request can build the transaction of an earlier one.
+		assert!(!state.live.add(round(&first, Some(3))));
+		assert!(!state.live.add(round(&first, Some(3))));
+		assert_eq!(found(&state, &[3]), vec![(first_txid, Undecided)]);
+		assert_eq!(found(&state, &[1]), vec![(first_txid, Undecided)]);
+		assert_eq!(found(&state, &[1, 3]), vec![(first_txid, Undecided)]);
+		assert_eq!(state.live.watches[0].user_splice_ids.len(), 3);
+	}
+
+	#[test]
+	fn a_competing_spend_is_final_by_the_last_block_the_watch_saw() {
+		use SpliceOutRoundState::{Dead, Undecided};
+
+		let splice = spending(funding(), 1);
+		let mut state = state(watching_ids(&[(&splice, 1)]));
+		state.live.confirmed([&spending(funding(), 2)].into_iter(), 101, hash(1));
+		state.live.tip_height = 101 + ANTI_REORG_DELAY - 2;
+		let ahead = state.rounds(&[UserSpliceId(1)], state.live.tip_height + 100);
+		assert_eq!(ahead.iter().map(|round| round.settled).collect::<Vec<_>>(), vec![false]);
+		assert_eq!(found(&state, &[1]), vec![(splice.compute_txid(), Undecided)]);
+
+		state.live.tip_height += 1;
+		assert_eq!(found(&state, &[1]), vec![(splice.compute_txid(), Dead)]);
+	}
+
+	#[test]
+	fn ids_survive_settling_and_the_store() {
+		let splice = spending(funding(), 1);
+		let mut live = watching_ids(&[(&splice, 1)]);
+		live.confirmed([&spending(funding(), 2)].into_iter(), 101, hash(1));
+		live.tip_height = 101 + ANTI_REORG_DELAY - 1;
+		let (settled, live) = live.split_settled();
+		let settled =
+			settled.iter().map(|watch| Watch::read(&mut &watch.encode()[..]).unwrap()).collect();
+		let state = State { live, settled };
+		assert_eq!(found(&state, &[1]), vec![(splice.compute_txid(), SpliceOutRoundState::Dead)]);
+	}
+
+	/// The records as written before versions had ids.
+	mod without_ids {
+		use super::*;
+
+		#[derive(Debug, PartialEq, Eq)]
+		pub(super) struct Watch {
+			pub spent: OutPoint,
+			pub spent_script_pubkey: ScriptBuf,
+			pub versions: Vec<Txid>,
+			pub spend: Option<Spend>,
+		}
+
+		impl_writeable_tlv_based!(Watch, {
+			(0, spent, required),
+			(2, spent_script_pubkey, required),
+			(4, versions, required_vec),
+			(6, spend, option),
+		});
+
+		#[derive(Debug, PartialEq, Eq)]
+		pub(super) struct Live {
+			pub watches: Vec<Watch>,
+			pub tip_height: u32,
+			pub tip_hash: Option<BlockHash>,
+		}
+
+		impl_writeable_tlv_based!(Live, {
+			(0, watches, required_vec),
+			(2, tip_height, required),
+			(4, tip_hash, option),
+		});
+	}
+
+	#[test]
+	fn records_without_ids_are_read_and_readers_without_ids_read_new_records() {
+		let splice = spending(funding(), 1);
+		let mut live = watching(&[&splice]);
+		live.confirmed([&splice].into_iter(), 101, hash(1));
+		live.tip(hash(3), 103);
+		let old_watch = || without_ids::Watch {
+			spent: funding(),
+			spent_script_pubkey: ScriptBuf::new(),
+			versions: vec![splice.compute_txid()],
+			spend: Some(Spend { txid: splice.compute_txid(), height: 101, block_hash: hash(1) }),
+		};
+		let old_live = without_ids::Live {
+			watches: vec![old_watch()],
+			tip_height: 103,
+			tip_hash: Some(hash(3)),
+		};
+		assert_eq!(Live::read(&mut &old_live.encode()[..]).unwrap(), live);
+		assert_eq!(Watch::read(&mut &old_watch().encode()[..]).unwrap(), live.watches[0]);
+
+		live.add(round(&splice, Some(1)));
+		assert_eq!(live.watches[0].user_splice_ids.len(), 1);
+		assert_eq!(without_ids::Live::read(&mut &live.encode()[..]).unwrap(), old_live);
+		let watch = without_ids::Watch::read(&mut &live.watches[0].encode()[..]).unwrap();
+		assert_eq!(watch, old_watch());
 	}
 
 	/// A node over `store` that raises [`Event::SpliceTxStatusChanged`].
@@ -931,9 +1286,9 @@ mod tests {
 		node
 	}
 
-	fn follow(node: &TestNode, tx: &Transaction) -> Result<(), io::Error> {
+	fn follow(node: &TestNode, tx: &Transaction, id: u128) -> Result<(), io::Error> {
 		let best_block = node.channel_manager.current_best_block();
-		node.splice_watch.watch(funding(), ScriptBuf::new(), tx.compute_txid(), best_block)
+		node.splice_watch.watch(round(tx, Some(id)), best_block)
 	}
 
 	fn stored_live(store: &SharedBarrierTestStore, node: &TestNode) -> Option<Live> {
@@ -952,7 +1307,7 @@ mod tests {
 		let splice = spending(funding(), 1);
 		// Waiting for a store on a current-thread runtime panics.
 		let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-		let update = || runtime.block_on(async { follow(&node, &splice) });
+		let update = || runtime.block_on(async { follow(&node, &splice, 1) });
 		std::panic::catch_unwind(std::panic::AssertUnwindSafe(update)).unwrap_err();
 		assert_eq!(
 			node.splice_tx_status(&splice.compute_txid()),
@@ -960,7 +1315,7 @@ mod tests {
 		);
 		assert_eq!(stored_live(&store, &node), None);
 
-		follow(&node, &splice).unwrap();
+		follow(&node, &splice, 1).unwrap();
 		let stored = stored_live(&store, &node).expect("the round is stored");
 		assert_eq!(stored.watches[0].versions, vec![splice.compute_txid()]);
 	}
@@ -970,7 +1325,7 @@ mod tests {
 		let store = SharedBarrierTestStore::new();
 		let node = node_over(store.clone());
 		let (splice, bump) = (spending(funding(), 1), spending(funding(), 2));
-		follow(&node, &splice).unwrap();
+		follow(&node, &splice, 1).unwrap();
 
 		let (entered, release) =
 			store.gate(SPLICE_WATCH_PERSISTENCE_PRIMARY_NAMESPACE, KvCall::Write);
@@ -985,7 +1340,7 @@ mod tests {
 		let (followed, follows) = std::sync::mpsc::channel();
 		let following = {
 			let (node, bump) = (Arc::clone(&node), bump.clone());
-			std::thread::spawn(move || followed.send(follow(&node, &bump).is_ok()).unwrap())
+			std::thread::spawn(move || followed.send(follow(&node, &bump, 2).is_ok()).unwrap())
 		};
 		let early = follows.recv_timeout(Duration::from_millis(200));
 		release.notify_one();
@@ -1026,8 +1381,8 @@ mod tests {
 		let node = node_over(store.clone());
 		let (splice, bump) = (spending(funding(), 1), spending(funding(), 2));
 		let both = vec![splice.compute_txid(), bump.compute_txid()];
-		follow(&node, &splice).unwrap();
-		follow(&node, &bump).unwrap();
+		follow(&node, &splice, 1).unwrap();
+		follow(&node, &bump, 2).unwrap();
 		let watch = &node.splice_watch;
 		watch.transactions_confirmed(&header(), &[(1, &spending(funding(), 3))], 1);
 		watch.best_block_updated(&header(), ANTI_REORG_DELAY - 1);
@@ -1081,7 +1436,7 @@ mod tests {
 			node_over(store.clone())
 		};
 		let (splice, bump) = (spending(funding(), 1), spending(funding(), 2));
-		follow(&node, &splice).unwrap();
+		follow(&node, &splice, 1).unwrap();
 
 		let (entered, release) =
 			(Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
@@ -1118,7 +1473,7 @@ mod tests {
 		let (followed, follows) = std::sync::mpsc::channel();
 		{
 			let node = Arc::clone(&node);
-			runtime.spawn(async move { followed.send(follow(&node, &bump).is_ok()).unwrap() });
+			runtime.spawn(async move { followed.send(follow(&node, &bump, 2).is_ok()).unwrap() });
 		}
 		std::thread::sleep(Duration::from_millis(100));
 		release.notify_one();
@@ -1132,6 +1487,89 @@ mod tests {
 		assert_eq!(followed, Ok(true));
 		runtime.block_on(handling).unwrap().unwrap();
 		syncing.join().unwrap();
+	}
+
+	#[test]
+	fn each_id_of_a_round_is_stored_and_answered_before_the_node_starts() {
+		let store = SharedBarrierTestStore::new();
+		let node = node_over(store.clone());
+		let splice = spending(funding(), 1);
+		let expected = SpliceOutRound {
+			txid: splice.compute_txid(),
+			status: SpliceTxStatus::Unconfirmed,
+			state: SpliceOutRoundState::Undecided,
+		};
+		let stored = |id: u128| {
+			let live = stored_live(&store, &node).expect("the watch is stored");
+			found(&state(live), &[id]).len()
+		};
+		for id in [1, 2] {
+			assert_eq!(node.splice_out_rounds(vec![UserSpliceId(id)]), vec![]);
+			follow(&node, &splice, id).unwrap();
+			assert_eq!(node.splice_out_rounds(vec![UserSpliceId(id)]), vec![expected.clone()]);
+			assert_eq!(stored(id), 1);
+		}
+
+		// An id whose write fails is reported, so that the round is not handed to LDK, and is
+		// written when the round is followed again.
+		let namespace = SPLICE_WATCH_PERSISTENCE_PRIMARY_NAMESPACE;
+		store.fail(namespace, KvCall::Write, Fault::BeforeCommit);
+		follow(&node, &splice, 3).unwrap_err();
+		store.reset_faults();
+		assert_eq!(stored(3), 0);
+		follow(&node, &splice, 3).unwrap();
+		assert_eq!(stored(3), 1);
+	}
+
+	/// A round is recorded, then signed while the manager tracks it, then the monitor watches it,
+	/// and then the channel closes and the manager forgets it. Whatever happens between two reads,
+	/// the round never looks dead.
+	#[test]
+	fn a_round_that_moves_on_between_two_reads_never_looks_dead() {
+		const STEPS: usize = 5;
+		let round = Txid::from_byte_array([7; 32]);
+		let channel_id = ChannelId([1; 32]);
+		for (start, first, second) in (0..STEPS)
+			.flat_map(|start| (0..STEPS).map(move |first| (start, first)))
+			.flat_map(|(start, first)| (0..STEPS).map(move |second| (start, first, second)))
+		{
+			let step = Cell::new(start);
+			let gaps = RefCell::new(vec![second, first]);
+			// The step a read sees, after which the given number of steps pass.
+			let read = || {
+				let gap = gaps.borrow_mut().pop().unwrap_or(0);
+				step.replace(step.get() + gap)
+			};
+			let watched = || {
+				let watched = WatchedRound {
+					txid: round,
+					spent: funding(),
+					status: SpliceTxStatus::Unconfirmed,
+					settled: false,
+				};
+				(read() >= 1).then_some(watched).into_iter().collect()
+			};
+			let channels = || {
+				let tracked = (1..4).contains(&read());
+				vec![LdkChannel {
+					channel_id,
+					user_channel_id: 1,
+					is_outbound: true,
+					funding: Some(funding()),
+					funding_confirmations: 6,
+					candidates: Vec::new(),
+					tracked_rounds: tracked.then_some(round).into_iter().collect(),
+				}]
+			};
+			let monitors = || {
+				let watches = read() >= 3;
+				let watched = watches.then_some(round).into_iter().collect();
+				HashMap::from([(channel_id, LdkMonitor { funding: funding(), watched })])
+			};
+			for found in read_rounds(watched, channels, monitors) {
+				assert_ne!(found.state, SpliceOutRoundState::Dead, "{start} {first} {second}");
+			}
+		}
 	}
 
 	#[test]

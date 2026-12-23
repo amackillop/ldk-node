@@ -72,7 +72,7 @@ use crate::payment::store::{
 use crate::payment::PaymentMetadata;
 use crate::probing::Prober;
 use crate::runtime::Runtime;
-use crate::splice_watch::{round_to_follow, FollowedRound, SpliceWatch, UnknownFunding};
+use crate::splice_watch::{round_to_follow, SpliceWatch, UnknownFunding};
 use crate::types::{
 	ChainMonitor, CustomTlvRecord, DynStore, KeysManager, OnionMessenger, PaymentStore, Sweeper,
 	TombstoneStore, UserSpliceId, Wallet,
@@ -1174,11 +1174,11 @@ where
 			|txids| self.splice_watch.follows_any(txids),
 		)
 		.map_err(|UnknownFunding| WatchSpliceOutError::UnknownFunding)?;
-		let Some(FollowedRound { txid, spent, spent_script_pubkey }) = followed else {
+		let Some(round) = followed else {
 			return Ok(());
 		};
 		self.splice_watch
-			.watch(spent, spent_script_pubkey, txid, self.channel_manager.current_best_block())
+			.watch(round, self.channel_manager.current_best_block())
 			.map_err(WatchSpliceOutError::Persist)
 	}
 
