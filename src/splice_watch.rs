@@ -220,13 +220,13 @@ impl Live {
 			.collect()
 	}
 
-	/// Removes and returns the watches whose spend is now treated as final.
-	fn take_settled(&mut self) -> Vec<Watch> {
+	/// The watches whose spend is now treated as final, and the rest.
+	fn split_settled(mut self) -> (Vec<Watch>, Self) {
 		let (settled, live) = std::mem::take(&mut self.watches)
 			.into_iter()
 			.partition(|watch| watch.spend.as_ref().is_some_and(|spend| self.is_settled(spend)));
 		self.watches = live;
-		settled
+		(settled, self)
 	}
 }
 
@@ -297,13 +297,29 @@ fn settled_key(spent: &OutPoint) -> String {
 struct State {
 	live: Live,
 	settled: Vec<Watch>,
-	// Cleared when a write of the live watches fails, so the next update writes them even if it
-	// changes nothing itself.
+}
+
+impl State {
+	/// Moves `watch` from the live watches to the settled ones.
+	fn settle(&mut self, watch: Watch) {
+		self.live.watches.retain(|live| live.spent != watch.spent);
+		self.settled.push(watch);
+	}
+}
+
+/// What only an update needs.
+struct Writer {
+	// Clear during an update, and after one that did not get to its end, so the next writes the live
+	// watches even if it changes nothing itself.
 	live_persisted: bool,
 }
 
 pub(crate) struct SpliceWatch {
+	// Held only for as long as it takes to read or change: a query takes it, possibly on the worker
+	// that has to finish the write an update waits for.
 	state: Mutex<State>,
+	// Held by one update at a time, across its events and writes. Taken before `state`.
+	writer: tokio::sync::Mutex<Writer>,
 	kv_store: Arc<DynStore>,
 	chain_source: Arc<ChainSource>,
 	// Where status changes are raised. Unraised while unset.
@@ -361,7 +377,8 @@ impl SpliceWatch {
 			register(&*chain_source, watch);
 		}
 		Ok(Self {
-			state: Mutex::new(State { live, settled, live_persisted }),
+			state: Mutex::new(State { live, settled }),
+			writer: tokio::sync::Mutex::new(Writer { live_persisted }),
 			kv_store,
 			chain_source,
 			event_queue,
@@ -430,12 +447,22 @@ impl SpliceWatch {
 	/// own key, and the live watches whenever they or, while any is live, their tip changed. As
 	/// the events precede the writes, a crash in between raises them again after a restart, and a
 	/// failed event fails the update before anything is written.
+	///
+	/// The result is readable before the events are raised, so that whoever handles one finds it.
 	fn update(&self, update: impl FnOnce(&mut Live)) -> Result<(), io::Error> {
-		let mut state = self.state.lock().expect("lock");
-		let before = state.live.changes_seen();
-		let previous = state.live.clone();
-		update(&mut state.live);
-		let changed_txids = changed(&before, &state.live.changes_seen());
+		let mut writer = match self.writer.try_lock() {
+			Ok(writer) => writer,
+			Err(_) => self.runtime.block_on(self.writer.lock()),
+		};
+		// Cleared before the state changes, so that a panic on the way leaves it clear as well.
+		let live_persisted = std::mem::replace(&mut writer.live_persisted, false);
+		let (previous, live) = {
+			let mut state = self.state.lock().expect("lock");
+			let previous = state.live.clone();
+			update(&mut state.live);
+			(previous, state.live.clone())
+		};
+		let changed_txids = changed(&previous.changes_seen(), &live.changes_seen());
 
 		if let Some(event_queue) = &self.event_queue {
 			for txid in changed_txids {
@@ -447,20 +474,19 @@ impl SpliceWatch {
 						txid,
 						e
 					);
-					state.live_persisted = false;
 					return Err(io::Error::new(io::ErrorKind::Other, e));
 				}
 			}
 		}
 
-		let mut settled = state.live.take_settled().into_iter();
-		let tip_moved = (state.live.tip_hash, state.live.tip_height)
-			!= (previous.tip_hash, previous.tip_height);
-		let write_live = !state.live_persisted
-			|| state.live.watches != previous.watches
-			|| (tip_moved && !state.live.watches.is_empty());
+		let (settled, live) = live.split_settled();
+		let tip_moved =
+			(live.tip_hash, live.tip_height) != (previous.tip_hash, previous.tip_height);
+		let write_live = !live_persisted
+			|| live.watches != previous.watches
+			|| (tip_moved && !live.watches.is_empty());
 
-		while let Some(watch) = settled.next() {
+		for watch in settled {
 			let written = self.runtime.block_on(KVStore::write(
 				&*self.kv_store,
 				SPLICE_WATCH_PERSISTENCE_PRIMARY_NAMESPACE,
@@ -468,29 +494,22 @@ impl SpliceWatch {
 				&settled_key(&watch.spent),
 				watch.encode(),
 			));
-			match written {
-				Ok(()) => state.settled.push(watch),
-				Err(e) => {
-					// Kept live with every watch not yet written, so the next update writes them.
-					state.live.watches.push(watch);
-					state.live.watches.extend(settled);
-					state.live_persisted = false;
-					return Err(e);
-				},
-			}
+			// After a failure it stays live with every watch not yet written, so the next update
+			// writes them.
+			written?;
+			self.state.lock().expect("lock").settle(watch);
 		}
 
 		if write_live {
-			let written = self.runtime.block_on(KVStore::write(
+			self.runtime.block_on(KVStore::write(
 				&*self.kv_store,
 				SPLICE_WATCH_PERSISTENCE_PRIMARY_NAMESPACE,
 				SPLICE_WATCH_LIVE_SECONDARY_NAMESPACE,
 				SPLICE_WATCH_LIVE_KEY,
-				state.live.encode(),
-			));
-			state.live_persisted = written.is_ok();
-			written?;
+				live.encode(),
+			))?;
 		}
+		writer.live_persisted = true;
 		Ok(())
 	}
 
@@ -554,15 +573,21 @@ impl Listen for SpliceWatch {
 
 #[cfg(test)]
 mod tests {
+	use std::time::Duration;
+
 	use bitcoin::hashes::Hash;
 	use bitcoin::{absolute, transaction, Amount, TxIn, TxOut};
 	use lightning::ln::channel_state::SpliceCandidateDetails;
 	use lightning::ln::funding::FundingContribution;
 
 	use super::*;
+	use crate::entropy::NodeEntropy;
+	use crate::event::tests::{KvCall, SharedBarrierTestStore};
 	use crate::wallet::test_utils::{
 		test_funding_contribution_with_outputs, test_funding_contribution_with_parts,
 	};
+
+	type TestNode = Arc<crate::Node>;
 
 	fn spending(outpoint: OutPoint, sats: u64) -> Transaction {
 		Transaction {
@@ -769,10 +794,10 @@ mod tests {
 		live.confirmed([&splice].into_iter(), 101, hash(1));
 		live.tip_height = 101 + ANTI_REORG_DELAY - 2;
 		assert_eq!(live.relevant_txids(), vec![(splice.compute_txid(), 101, Some(hash(1)))]);
-		assert!(live.take_settled().is_empty());
+		assert!(live.clone().split_settled().0.is_empty());
 
 		live.tip_height = 101 + ANTI_REORG_DELAY - 1;
-		let settled = live.take_settled();
+		let (settled, live) = live.split_settled();
 		assert!(live.watches.is_empty());
 		assert!(live.relevant_txids().is_empty());
 		assert_eq!(
@@ -833,6 +858,160 @@ mod tests {
 		assert_eq!(Live::read(&mut &live.encode()[..]).unwrap(), live);
 		let watch = &live.watches[0];
 		assert_eq!(&Watch::read(&mut &watch.encode()[..]).unwrap(), watch);
+	}
+
+	/// A node over `store` that raises [`Event::SpliceTxStatusChanged`].
+	fn node_over(store: SharedBarrierTestStore) -> TestNode {
+		let mut config = crate::Config::default();
+		config.emit_splice_tx_status_changed_events = true;
+		let mut builder = crate::Builder::from_config(config);
+		builder.set_log_facade_logger();
+		#[cfg(not(feature = "uniffi"))]
+		let entropy = NodeEntropy::from_seed_bytes([42; 64]);
+		#[cfg(feature = "uniffi")]
+		let entropy = Arc::new(NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap());
+		let node = builder.build_with_store(entropy, store).unwrap();
+		#[cfg(not(feature = "uniffi"))]
+		let node = Arc::new(node);
+		node
+	}
+
+	fn follow(node: &TestNode, tx: &Transaction) -> Result<(), io::Error> {
+		let best_block = node.channel_manager.current_best_block();
+		node.splice_watch.watch(funding(), ScriptBuf::new(), tx.compute_txid(), best_block)
+	}
+
+	fn stored_live(store: &SharedBarrierTestStore, node: &TestNode) -> Option<Live> {
+		let bytes = node.runtime.block_on(store.read_present(
+			SPLICE_WATCH_PERSISTENCE_PRIMARY_NAMESPACE,
+			SPLICE_WATCH_LIVE_SECONDARY_NAMESPACE,
+			SPLICE_WATCH_LIVE_KEY,
+		));
+		bytes.map(|bytes| Live::read(&mut &bytes[..]).unwrap())
+	}
+
+	#[test]
+	fn a_round_whose_update_panicked_is_written_when_it_is_followed_again() {
+		let store = SharedBarrierTestStore::new();
+		let node = node_over(store.clone());
+		let splice = spending(funding(), 1);
+		// Waiting for a store on a current-thread runtime panics.
+		let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+		let update = || runtime.block_on(async { follow(&node, &splice) });
+		std::panic::catch_unwind(std::panic::AssertUnwindSafe(update)).unwrap_err();
+		assert_eq!(
+			node.splice_tx_status(&splice.compute_txid()),
+			Some(SpliceTxStatus::Unconfirmed)
+		);
+		assert_eq!(stored_live(&store, &node), None);
+
+		follow(&node, &splice).unwrap();
+		let stored = stored_live(&store, &node).expect("the round is stored");
+		assert_eq!(stored.watches[0].versions, vec![splice.compute_txid()]);
+	}
+
+	#[test]
+	fn an_update_waits_for_the_write_of_the_one_before_it() {
+		let store = SharedBarrierTestStore::new();
+		let node = node_over(store.clone());
+		let (splice, bump) = (spending(funding(), 1), spending(funding(), 2));
+		follow(&node, &splice).unwrap();
+
+		let (entered, release) =
+			store.gate(SPLICE_WATCH_PERSISTENCE_PRIMARY_NAMESPACE, KvCall::Write);
+		let syncing = {
+			let (node, splice) = (Arc::clone(&node), splice.clone());
+			std::thread::spawn(move || {
+				let header = bitcoin::constants::genesis_block(bitcoin::Network::Regtest).header;
+				node.splice_watch.transactions_confirmed(&header, &[(1, &splice)], 1)
+			})
+		};
+		node.runtime.block_on(entered.notified());
+		let (followed, follows) = std::sync::mpsc::channel();
+		let following = {
+			let (node, bump) = (Arc::clone(&node), bump.clone());
+			std::thread::spawn(move || followed.send(follow(&node, &bump).is_ok()).unwrap())
+		};
+		let early = follows.recv_timeout(Duration::from_millis(200));
+		release.notify_one();
+		syncing.join().unwrap();
+		following.join().unwrap();
+		assert!(early.is_err(), "the second update did not wait for the first one's write");
+		assert_eq!(follows.recv(), Ok(true));
+
+		let stored = stored_live(&store, &node).expect("the watch is stored");
+		assert_eq!(stored.watches[0].versions, vec![splice.compute_txid(), bump.compute_txid()]);
+		assert_eq!(stored.watches[0].spend.as_ref().map(|s| s.txid), Some(splice.compute_txid()));
+	}
+
+	/// While one task writes the event queue, a sync that has a change to report waits for it. A
+	/// task that asks for a status, or follows a round, must not keep the only worker from the task
+	/// that both of them wait for.
+	#[test]
+	fn a_status_is_answered_while_a_sync_waits_for_the_event_queue() {
+		const DEADLINE: Duration = Duration::from_secs(10);
+		let runtime = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(1)
+			.enable_all()
+			.build()
+			.unwrap();
+		let store = SharedBarrierTestStore::new();
+		let node = {
+			let _context = runtime.enter();
+			node_over(store.clone())
+		};
+		let (splice, bump) = (spending(funding(), 1), spending(funding(), 2));
+		follow(&node, &splice).unwrap();
+
+		let (entered, release) =
+			(Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+		*store.event_write_barrier.lock().unwrap() = Some((Arc::clone(&entered), release.clone()));
+		let event_queue = Arc::clone(&node.event_queue);
+		let handling = runtime.spawn(async move { event_queue.event_handled().await });
+		runtime.block_on(entered.notified());
+
+		let syncing = {
+			let (node, splice) = (Arc::clone(&node), splice.clone());
+			std::thread::spawn(move || {
+				let header = bitcoin::constants::genesis_block(bitcoin::Network::Regtest).header;
+				node.splice_watch.transactions_confirmed(&header, &[(1, &splice)], 1)
+			})
+		};
+		// While the sync holds the state it is changing it, so a status asked for from then on waits
+		// for the change.
+		let has_begun = || {
+			let state = node.splice_watch.state.try_lock();
+			state.map_or(true, |state| state.live.watches[0].spend.is_some())
+		};
+		let deadline = std::time::Instant::now() + DEADLINE;
+		while !has_begun() {
+			assert!(std::time::Instant::now() < deadline, "the sync never began its update");
+			std::thread::sleep(Duration::from_millis(5));
+		}
+
+		let (answered, answer) = std::sync::mpsc::channel();
+		{
+			let (node, txid) = (Arc::clone(&node), splice.compute_txid());
+			runtime.spawn(async move { answered.send(node.splice_tx_status(&txid)).unwrap() });
+		}
+		let status = answer.recv_timeout(DEADLINE);
+		let (followed, follows) = std::sync::mpsc::channel();
+		{
+			let node = Arc::clone(&node);
+			runtime.spawn(async move { followed.send(follow(&node, &bump).is_ok()).unwrap() });
+		}
+		std::thread::sleep(Duration::from_millis(100));
+		release.notify_one();
+		let followed = follows.recv_timeout(DEADLINE);
+		// A stuck worker would keep the runtime's drop, and the node's stop, waiting for ever.
+		if status.is_err() || followed.is_err() {
+			std::mem::forget((runtime, node));
+			panic!("stuck: status {status:?}, followed {followed:?}");
+		}
+		assert!(matches!(status, Ok(Some(SpliceTxStatus::Confirmed { height: 1, .. }))));
+		assert_eq!(followed, Ok(true));
+		runtime.block_on(handling).unwrap().unwrap();
+		syncing.join().unwrap();
 	}
 
 	#[test]
