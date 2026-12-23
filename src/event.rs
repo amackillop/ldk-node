@@ -521,7 +521,13 @@ pub enum Event {
 	/// A failed fee bump leaves the splice it meant to bump unaffected; in particular, the
 	/// splice's in-flight funding transaction may still confirm.
 	///
+	/// LDK has persisted the failure by the time this is emitted, so that a crash cannot bring the
+	/// round back. That does not tell whether it can confirm: LDK also reports a round as failed
+	/// whose signatures may have left, which [`Node::splice_out_rounds`] tells for a splice-out.
+	///
 	/// This event is not emitted when only the counterparty contributes to a splice.
+	///
+	/// [`Node::splice_out_rounds`]: crate::Node::splice_out_rounds
 	SpliceNegotiationFailed {
 		/// The `channel_id` of the channel.
 		channel_id: ChannelId,
@@ -1130,6 +1136,9 @@ where
 	pending_funding_fee_rates: Arc<Mutex<HashMap<u128, FeeRate>>>,
 	/// Why LDK Node refused an inbound payment, until LDK's `HTLCHandlingFailed` for it.
 	receive_failures: Mutex<HashMap<PaymentHash, PaymentReceiveFailureReason>>,
+	/// The splice failure sent back to LDK by [`EventHandler::replay_until_saved`], until it is
+	/// handled, so that an equal one behind it waits for a write of its own.
+	replayed_failure: Mutex<Option<LdkEvent>>,
 	fail_stop: Arc<FailStopCell>,
 	/// Changes once the stop sequence tells the background processor to stop.
 	processor_stop: tokio::sync::watch::Receiver<()>,
@@ -1256,6 +1265,7 @@ where
 			config,
 			pending_funding_fee_rates,
 			receive_failures: Mutex::new(HashMap::new()),
+			replayed_failure: Mutex::new(None),
 			fail_stop,
 			processor_stop,
 		}
@@ -1278,6 +1288,20 @@ where
 		// LDK hands a replayed event straight back, so replaying at once spins the processor on
 		// its worker and starves the stop sequence, which signals only after its other waits.
 		let _ = self.processor_stop.clone().changed().await;
+		Err(ReplayEvent())
+	}
+
+	/// Has LDK offer `failure` a second time before it is handled, as it is then on disk. LDK keeps
+	/// a replayed event at the head of its queue, with every later one behind it, and its background
+	/// processor offers them again only after it has written the channel manager, both the event and
+	/// what it reports included (`process_events_async`).
+	fn replay_until_saved(&self, failure: &LdkEvent) -> Result<(), ReplayEvent> {
+		let mut replayed = self.replayed_failure.lock().expect("lock");
+		if replayed.as_ref() == Some(failure) {
+			return Ok(());
+		}
+		log_debug!(self.logger, "Holding back a splice's failure until LDK has written it");
+		*replayed = Some(failure.clone());
 		Err(ReplayEvent())
 	}
 
@@ -1704,6 +1728,9 @@ where
 
 	pub async fn handle_event(&self, event: LdkEvent) -> Result<(), ReplayEvent> {
 		self.replay_once_processor_stops().await?;
+		if matches!(event, LdkEvent::SpliceNegotiationFailed { .. }) {
+			self.replay_until_saved(&event)?;
+		}
 		match event {
 			LdkEvent::FundingGenerationReady {
 				temporary_channel_id,
@@ -4321,6 +4348,7 @@ where
 						return Err(ReplayEvent());
 					},
 				};
+				*self.replayed_failure.lock().expect("lock") = None;
 			},
 		}
 		Ok(())
@@ -6757,18 +6785,18 @@ pub(crate) mod tests {
 				)
 				.await
 				.unwrap();
-			event_handler
-				.handle_event(LdkEvent::SpliceNegotiationFailed {
-					channel_id,
-					user_channel_id: 7,
-					counterparty_node_id,
-					contribution: None,
-					reason: LdkNegotiationFailureReason::CounterpartyAborted {
-						msg: UntrustedString("tx_abort".to_string()),
-					},
-				})
-				.await
-				.unwrap();
+			let failure = LdkEvent::SpliceNegotiationFailed {
+				channel_id,
+				user_channel_id: 7,
+				counterparty_node_id,
+				contribution: None,
+				reason: LdkNegotiationFailureReason::CounterpartyAborted {
+					msg: UntrustedString("tx_abort".to_string()),
+				},
+			};
+			// Handled once LDK offers it again.
+			assert!(event_handler.handle_event(failure.clone()).await.is_err());
+			event_handler.handle_event(failure).await.unwrap();
 		});
 		assert_eq!(
 			node.next_event(),
@@ -6834,6 +6862,60 @@ pub(crate) mod tests {
 		);
 		node.event_handled().unwrap();
 		assert_eq!(node.next_event(), None);
+	}
+
+	/// A failure that could not be handled was saved all the same, so it waits for no other write.
+	#[test]
+	fn a_splice_failure_is_held_back_once_however_often_its_handling_fails() {
+		let store = SharedBarrierTestStore::new();
+		let (node, event_handler) = node_and_event_handler_with_store(store.clone());
+		let failure = LdkEvent::SpliceNegotiationFailed {
+			channel_id: ChannelId([1; 32]),
+			user_channel_id: 7,
+			counterparty_node_id: node.node_id(),
+			contribution: None,
+			reason: LdkNegotiationFailureReason::ChannelClosing,
+		};
+		let handle = || node.runtime.block_on(event_handler.handle_event(failure.clone()));
+		store.fail_event_writes.store(true, Ordering::SeqCst);
+		assert!(handle().is_err(), "held back");
+		assert!(handle().is_err(), "the event queue cannot be written");
+		store.reset_faults();
+		assert_eq!(node.next_event(), None);
+		handle().expect("held back again");
+		assert!(matches!(node.next_event(), Some(Event::SpliceNegotiationFailed { .. })));
+		node.event_handled().unwrap();
+		assert!(handle().is_err(), "the next one waits for its own write");
+	}
+
+	/// LDK writes its channel manager between two offers of an event.
+	#[test]
+	fn each_splice_failure_is_handled_when_ldk_offers_it_again() {
+		let (node, event_handler) =
+			node_and_event_handler_with_store(SharedBarrierTestStore::new());
+		let failure = |byte: u8| LdkEvent::SpliceNegotiationFailed {
+			channel_id: ChannelId([byte; 32]),
+			user_channel_id: 7,
+			counterparty_node_id: node.node_id(),
+			contribution: None,
+			reason: LdkNegotiationFailureReason::ChannelClosing,
+		};
+		// Each is offered from the head of LDK's queue until it is handled, also after one that looks
+		// the same.
+		for byte in [1, 1, 2, 1] {
+			for expected in [None, Some(ChannelId([byte; 32]))] {
+				let handled = node.runtime.block_on(event_handler.handle_event(failure(byte)));
+				assert_eq!(handled.is_ok(), expected.is_some());
+				let reported = node.next_event().map(|event| match event {
+					Event::SpliceNegotiationFailed { channel_id, .. } => channel_id,
+					event => panic!("{event:?}"),
+				});
+				assert_eq!(reported, expected);
+				if reported.is_some() {
+					node.event_handled().unwrap();
+				}
+			}
+		}
 	}
 
 	#[test]

@@ -3105,8 +3105,9 @@ impl Node {
 	/// [`SpliceOutRoundState::Dead`], or no round, may rest on a close, or on an abort of the splice
 	/// on an open channel, that LDK has yet to persist. After a crash the round can then be back.
 	/// Another splice-out is safe, as its signatures leave the node only once LDK has persisted that
-	/// too. Paying the recipient in any other way is safe only once a transaction spending the
-	/// funding of the round is `ANTI_REORG_DELAY` deep.
+	/// too. Paying the recipient in any other way is safe only once LDK has persisted it, which
+	/// [`Event::SpliceNegotiationFailed`] tells, or once a transaction spending the funding of the
+	/// round is `ANTI_REORG_DELAY` deep.
 	///
 	/// With [`Config::emit_splice_tx_status_changed_events`] enabled,
 	/// [`Event::SpliceTxStatusChanged`] is raised when a round confirms and when another

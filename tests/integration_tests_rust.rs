@@ -162,8 +162,8 @@ struct ContendedStore {
 	/// The writes going through `serializer` that have not returned yet, those held back included.
 	serialized_in_flight: Arc<AtomicUsize>,
 	hold: Arc<Mutex<Hold>>,
-	/// The primary namespace whose writes fail, if any.
-	failing: Arc<Mutex<Option<String>>>,
+	/// The primary namespace, or a key in it, whose writes fail, if any.
+	failing: Arc<Mutex<Option<(String, Option<String>)>>>,
 	/// Whether the node crashed, see [`Self::crash`].
 	crashed: Arc<AtomicBool>,
 }
@@ -221,9 +221,9 @@ impl ContendedStore {
 		*self.hold.lock().unwrap() = Hold::Off;
 	}
 
-	/// Fails every write to this primary namespace from now on.
-	fn fail_writes_to(&self, namespace: &str) {
-		*self.failing.lock().unwrap() = Some(namespace.to_string());
+	/// Fails every write to this primary namespace, or to this key in it, from now on.
+	fn fail_writes_to(&self, (namespace, key): (&str, Option<&str>)) {
+		*self.failing.lock().unwrap() = Some((namespace.to_string(), key.map(str::to_string)));
 	}
 
 	/// Leaves the store as a crash of its node at this point would: no write reaches it any more,
@@ -261,6 +261,30 @@ impl ContendedStore {
 		tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), poll)
 			.await
 			.expect("timed out waiting for a monitor holding the transaction");
+	}
+
+	/// Waits until the channel manager on disk holds `txid`.
+	async fn wait_for_channel_manager_with(&self, txid: Txid) {
+		let needle = txid.to_byte_array();
+		let deadline =
+			tokio::time::Instant::now() + Duration::from_secs(common::INTEROP_TIMEOUT_SECS);
+		loop {
+			let manager = KVStore::read(
+				&*self.inner,
+				CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE,
+				"",
+				CHANNEL_MANAGER_PERSISTENCE_KEY,
+			);
+			let manager = manager.await.unwrap();
+			if manager.windows(needle.len()).any(|window| window == needle) {
+				return;
+			}
+			assert!(
+				tokio::time::Instant::now() < deadline,
+				"timed out waiting for a channel manager holding the transaction"
+			);
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
 	}
 
 	/// Waits for a write going through `serializer` to start — one a test holds back by holding
@@ -319,7 +343,9 @@ impl KVStore for ContendedStore {
 			} else {
 				None
 			};
-			let fails = failing.lock().unwrap().as_ref() == Some(&primary_namespace);
+			let fails = failing.lock().unwrap().as_ref().is_some_and(|(namespace, only_key)| {
+				*namespace == primary_namespace && only_key.as_ref().map_or(true, |k| *k == key)
+			});
 			let result = if crashed.load(Ordering::Acquire) {
 				Ok(())
 			} else if fails {
@@ -9082,7 +9108,7 @@ async fn splice_out_round_is_not_signed_once_the_node_fail_stopped() {
 		.unwrap();
 	store_a.wait_for_serialized_write().await;
 	// Any payment stops the node if its reservation cannot be written.
-	store_a.fail_writes_to("outbound_reservations");
+	store_a.fail_writes_to(("outbound_reservations", None));
 	node_a.spontaneous_payment().send(1_000, node_b.node_id(), None).unwrap_err();
 	assert!(node_a.fail_stop().is_some());
 	drop(hold_a);
@@ -9205,6 +9231,199 @@ async fn splice_out_of_a_closed_channel_is_pending_until_its_failure_is_handled(
 	wait_until("LDK drops the failure", || !node_a.splice_request_pending(UserSpliceId(1))).await;
 
 	node_a.stop().unwrap();
+	drop(hold_b);
+	node_b.stop().unwrap();
+}
+
+/// Has node A drop a splice-out under id 1 while it writes a channel manager that still has it, and
+/// holds back the next write of one, which then is the first without it. LDK takes a new failure to
+/// the application between the two. `drop_splice_out` gets node A and has it drop the splice-out.
+/// Returns the hold.
+#[cfg(feature = "chain-esplora")]
+async fn drop_during_a_channel_manager_write<F: Future>(
+	node_a: &TestNode, store_a: &ContendedStore, channel: &ChannelDetails, round: Txid,
+	drop_splice_out: F,
+) -> (tokio::sync::OwnedRwLockWriteGuard<()>, F::Output) {
+	store_a.wait_for_channel_manager_with(round).await;
+	let hold = Arc::clone(&store_a.serializer).write_owned().await;
+	// Any change makes node A write its channel manager.
+	let config = channel.config.clone();
+	node_a
+		.update_channel_config(&channel.user_channel_id, channel.counterparty.node_id, config)
+		.unwrap();
+	store_a.wait_for_serialized_write().await;
+	let dropped = drop_splice_out.await;
+	wait_until("node A drops the splice-out", || {
+		round_states(node_a, &[1]) == [SpliceOutRoundState::Dead]
+	})
+	.await;
+	// Waits behind the write under way and ahead of the next.
+	let mut next_hold = std::pin::pin!(Arc::clone(&store_a.serializer).write_owned());
+	std::future::poll_fn(|cx| {
+		assert!(next_hold.as_mut().poll(cx).is_pending());
+		std::task::Poll::Ready(())
+	})
+	.await;
+	drop(hold);
+	(next_hold.await, dropped)
+}
+
+/// Has node A drop a splice-out under id 1 as in [`drop_during_a_channel_manager_write`], because
+/// node B comes back from a crash without it.
+#[cfg(feature = "chain-esplora")]
+async fn drop_a_saved_splice_out(
+	bitcoind: &BitcoinD, electrsd: &ElectrsD, config_a: &TestConfig,
+) -> (
+	TestNode,
+	ContendedStore,
+	Arc<CollectingLogWriter>,
+	TestNode,
+	tokio::sync::OwnedRwLockWriteGuard<()>,
+) {
+	let chain_source = TestChainSource::Esplora(electrsd);
+	let (node_a, store_a, logs_a) =
+		setup_contended_node(&chain_source, config_a.clone(), MANAGER_WRITES);
+	let config_b = random_config();
+	let (node_b, store_b, _logs_b) = setup_contended_node(&chain_source, config_b.clone(), None);
+	let (channel, round, hold_b) =
+		splice_out_without_a_commitment(bitcoind, electrsd, &node_a, &logs_a, &node_b, &store_b)
+			.await;
+	let crash_b = async {
+		let store_b_on_disk = store_b.crash();
+		node_a.disconnect(node_b.node_id()).unwrap();
+		drop(hold_b);
+		node_b.stop().unwrap();
+		drop(node_b);
+		let (node_b, _logs_b) = build_contended_node(&chain_source, config_b, &store_b_on_disk);
+		node_b.start().unwrap();
+		let node_addr_a = node_a.listening_addresses().unwrap().first().unwrap().clone();
+		node_b.connect(node_a.node_id(), node_addr_a, false).unwrap();
+		node_b
+	};
+	let (hold_a, node_b) =
+		drop_during_a_channel_manager_write(&node_a, &store_a, &channel, round, crash_b).await;
+	(node_a, store_a, logs_a, node_b, hold_a)
+}
+
+/// Logged by a node each time it sends a splice's failure back to LDK, to be offered again once it
+/// is written.
+#[cfg(feature = "chain-esplora")]
+const HOLDING_BACK_FAILURE: &str = "Holding back a splice's failure until LDK has written it";
+
+/// Waits until LDK has offered `node` the failure of its splice-out under id 1, and expects that the
+/// node has not reported it and still calls the splice-out pending.
+#[cfg(feature = "chain-esplora")]
+async fn expect_splice_out_failure_held_back(node: &TestNode, logs: &CollectingLogWriter) {
+	assert!(logs.wait_for(HOLDING_BACK_FAILURE).await, "LDK never offered the failure");
+	assert_eq!(node.next_event(), None);
+	assert!(node.splice_request_pending(UserSpliceId(1)));
+}
+
+/// Expects that LDK has the splice-out under id 1 again in what `store` holds, as after a crash, so
+/// that a failure reported before it would have been wrong.
+#[cfg(feature = "chain-esplora")]
+fn expect_splice_out_back(electrsd: &ElectrsD, config: TestConfig, store: &ContendedStore) {
+	let chain_source = TestChainSource::Esplora(electrsd);
+	let (node, _logs) = build_contended_node(&chain_source, config, store);
+	assert!(node.splice_request_pending(UserSpliceId(1)));
+	assert_eq!(round_states(&node, &[1]), vec![SpliceOutRoundState::Undecided]);
+	assert_eq!(node.list_channels().len(), 1);
+	assert_eq!(node.next_event(), None);
+}
+
+/// The failure of a splice-out is reported only once LDK has written that it dropped it. It holds up
+/// no payment for good: one sent meanwhile arrives.
+#[cfg(feature = "chain-esplora")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_out_failure_is_reported_once_ldk_has_written_it() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let (node_a, _store_a, logs_a, node_b, hold_a) =
+		drop_a_saved_splice_out(&bitcoind, &electrsd, &random_config()).await;
+	expect_splice_out_failure_held_back(&node_a, &logs_a).await;
+
+	wait_for_channel_ready_to_send(&node_b, &node_a, 1_000).await;
+	let description =
+		Bolt11InvoiceDescription::Direct(Description::new("meanwhile".to_string()).unwrap());
+	let invoice = node_a.bolt11_payment().receive(1_000, &description.into(), 3600).unwrap();
+	node_b.bolt11_payment().send(&invoice, None).unwrap();
+
+	drop(hold_a);
+	expect_splice_negotiation_failed_event!(node_a, node_b.node_id());
+	wait_until("LDK drops the failure", || !node_a.splice_request_pending(UserSpliceId(1))).await;
+	expect_event!(node_a, PaymentReceived);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+/// If the node dies before LDK has written that it dropped a splice-out, the splice-out is back, and
+/// the application was never told that it failed.
+#[cfg(feature = "chain-esplora")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_out_failure_a_crash_undoes_is_never_reported() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let config_a = random_config();
+	let (node_a, store_a, logs_a, node_b, hold_a) =
+		drop_a_saved_splice_out(&bitcoind, &electrsd, &config_a).await;
+	expect_splice_out_failure_held_back(&node_a, &logs_a).await;
+
+	let store_a_on_disk = store_a.crash();
+	drop(hold_a);
+	node_a.stop().unwrap();
+	drop(node_a);
+	expect_splice_out_back(&electrsd, config_a, &store_a_on_disk);
+	node_b.stop().unwrap();
+}
+
+/// A failed write of the channel manager ends LDK's event processing, so the failure of a splice-out
+/// it would have saved is not reported either, however long the node is left running.
+#[cfg(feature = "chain-esplora")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_out_failure_ldk_could_not_write_is_never_reported() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let config_a = random_config();
+	let (node_a, store_a, logs_a, node_b, hold_a) =
+		drop_a_saved_splice_out(&bitcoind, &electrsd, &config_a).await;
+	store_a.fail_writes_to(MANAGER_WRITES.unwrap());
+	drop(hold_a);
+	expect_splice_out_failure_held_back(&node_a, &logs_a).await;
+
+	// The panic of LDK's processor comes out of the stop. A drop would stop the node once more.
+	let store_a_on_disk = store_a.crash();
+	let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| node_a.stop()));
+	assert!(stopped.is_err(), "the channel manager was written");
+	assert_eq!(node_a.next_event(), None, "the failure was reported before LDK had written it");
+	std::mem::forget(node_a);
+	expect_splice_out_back(&electrsd, config_a, &store_a_on_disk);
+	node_b.stop().unwrap();
+}
+
+/// The same for a splice-out that fails with its channel, whose close is lost in the crash too.
+#[cfg(feature = "chain-esplora")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_out_failure_of_a_close_a_crash_undoes_is_never_reported() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let config_a = random_config();
+	let (node_a, store_a, logs_a) =
+		setup_contended_node(&chain_source, config_a.clone(), MANAGER_WRITES);
+	let (node_b, store_b, _logs_b) = setup_contended_node(&chain_source, random_config(), None);
+	let (channel, round, hold_b) =
+		splice_out_without_a_commitment(&bitcoind, &electrsd, &node_a, &logs_a, &node_b, &store_b)
+			.await;
+	let close = async {
+		node_a.force_close_channel(&channel.user_channel_id, node_b.node_id(), None).unwrap();
+	};
+	let (hold_a, ()) =
+		drop_during_a_channel_manager_write(&node_a, &store_a, &channel, round, close).await;
+	expect_event!(node_a, ChannelClosed);
+	expect_splice_out_failure_held_back(&node_a, &logs_a).await;
+
+	let store_a_on_disk = store_a.crash();
+	drop(hold_a);
+	node_a.stop().unwrap();
+	drop(node_a);
+	expect_splice_out_back(&electrsd, config_a, &store_a_on_disk);
 	drop(hold_b);
 	node_b.stop().unwrap();
 }
