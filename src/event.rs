@@ -3674,14 +3674,6 @@ where
 				};
 				match self.wallet.discard_funding(channel_id, discarded).await {
 					Ok(()) => {},
-					// Nothing moves until a start reads the owners, and a replay would meet the
-					// same refusal.
-					Err(OwnerError::Unreadable) => {
-						log_error!(
-							self.logger,
-							"Not reclaiming unused wallet state: owners unreadable"
-						);
-					},
 					Err(e) => {
 						log_error!(self.logger, "Failed reclaiming unused wallet state: {}", e);
 						return Err(ReplayEvent());
@@ -3970,16 +3962,6 @@ where
 									"Not signing the funding transaction for channel {}, aborting the splice: {:?}",
 									channel_id,
 									refusal,
-								);
-								self.cancel_splice(counterparty_node_id, channel_id);
-								return Ok(());
-							},
-							// A replay would meet the same refusal until a start reads the owners.
-							Err(SignedRoundError::Unreadable) => {
-								log_error!(
-									self.logger,
-									"Not signing the funding transaction for channel {}, aborting the splice: the wallet's input owners could not be read",
-									channel_id,
 								);
 								self.cancel_splice(counterparty_node_id, channel_id);
 								return Ok(());

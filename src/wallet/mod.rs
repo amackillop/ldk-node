@@ -6197,7 +6197,7 @@ mod tests {
 			Wallet::unreported_rounds_at_start(&bdk_wallet, &channel_tx_facts_store).await.unwrap();
 		let owners_store = input_owners::InputOwnersStore::new(Arc::clone(&store));
 		let locked: Vec<OutPoint> = bdk_wallet.list_locked_outpoints().collect();
-		let owners = owners_store.read(locked).await.map(|read| read.owners).map_err(|_| ());
+		let owners = owners_store.read(locked).await.unwrap();
 
 		Arc::new(Wallet::new(
 			bdk_wallet,
@@ -16551,46 +16551,6 @@ mod tests {
 		assert!(all_locked(&wallet, &[y]));
 	}
 
-	/// A record that cannot be read keeps every lock and refuses every owner write until a
-	/// start reads it.
-	#[tokio::test]
-	async fn an_unreadable_owners_record_keeps_every_lock() {
-		let failing = FailSwitchStore::failing_only(INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE);
-		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(failing.clone()));
-		let wallet = new_test_wallet(Arc::clone(&store), false).await;
-		let (x, leftover) = (owner_coin(&wallet, 1, 1), owner_coin(&wallet, 2, 2));
-		let funding = foreign_funding(9);
-		let listing_x = view_of(1, Some(funding), vec![(None, vec![x])], &[]);
-		stub_funding_view(&wallet, listing_x.clone());
-		reserve(&wallet, 1, &[x]).await;
-		wallet.lock_outpoints(vec![leftover]).await.unwrap();
-
-		drop(wallet);
-		failing.fail_reads.store(true, Ordering::Release);
-		let wallet = new_test_wallet(Arc::clone(&store), true).await;
-		stub_funding_view(&wallet, listing_x.clone());
-		assert_eq!(wallet.owned_outpoints(), None);
-		wallet.sweep_locks_at_start().await.unwrap();
-		let owners = wallet.lock_owners().await;
-		assert_eq!(
-			wallet.reserve_inputs(&owners, owner_chan(1), vec![x]).await,
-			Err(OwnerError::Unreadable)
-		);
-		drop(owners);
-		insert_confirmed_tx(&wallet, tx_spending(&wallet, leftover), 3);
-		wallet.apply_update(Update::default()).await.unwrap();
-		assert!(all_locked(&wallet, &[x, leftover]));
-
-		drop(wallet);
-		failing.fail_reads.store(false, Ordering::Release);
-		let wallet = new_test_wallet(store, true).await;
-		stub_funding_view(&wallet, listing_x);
-		wallet.sweep_locks_at_start().await.unwrap();
-		assert_eq!(wallet.owned_outpoints(), Some([x].into()));
-		assert!(all_locked(&wallet, &[x]));
-		assert!(none_locked(&wallet, &[leftover]));
-	}
-
 	/// A contribution LDK refused leaves nothing locked once its reservation is reconciled.
 	#[tokio::test]
 	async fn a_reservation_ldk_never_took_is_freed_by_its_reconcile() {
@@ -16649,14 +16609,15 @@ mod tests {
 		assert!(matches!(wallet.begin_selection().await, Err(OwnerError::FailStopped)));
 	}
 
-	/// A reservation refused on an unreadable record frees what its selection locked, and keeps
-	/// the signed round's X locked before it.
+	/// A contribution dropped before its reservation frees what its selection locked, and keeps what
+	/// was locked before it: the signed round's X, and a coin no owner lists.
 	#[tokio::test]
-	async fn a_refused_reservation_frees_only_what_its_selection_locked() {
-		let failing = FailSwitchStore::failing_only(INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE);
-		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(failing.clone()));
-		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+	async fn a_dropped_contribution_frees_only_what_its_selection_locked() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
 		let (x, y) = (owner_coin(&wallet, 1, 1), owner_coin(&wallet, 2, 2));
+		let unowned = owner_coin(&wallet, 3, 3);
+		wallet.lock_outpoints(vec![unowned]).await.unwrap();
 		let funding = foreign_funding(9);
 		let stub =
 			stub_funding_view(&wallet, view_of(1, Some(funding), vec![(None, vec![x])], &[]));
@@ -16665,15 +16626,10 @@ mod tests {
 		set_view(&stub, view_of(1, Some(funding), vec![], &[round.compute_txid()]));
 		wallet.record_signed_round(owner_chan(1), &round, &[x], funding).await.unwrap();
 
-		drop(wallet);
-		failing.fail_reads.store(true, Ordering::Release);
-		let wallet = new_test_wallet(store, true).await;
 		let selection = wallet.begin_selection().await.unwrap();
-		wallet.lock_outpoints(vec![y]).await.unwrap();
-		let reserved = wallet.reserve_inputs(selection.owners(), owner_chan(1), vec![x, y]).await;
-		assert_eq!(reserved, Err(OwnerError::Unreadable));
+		wallet.lock_outpoints(vec![x, y]).await.unwrap();
 		wallet.release_selection(&selection, Vec::new()).await.unwrap();
-		assert!(all_locked(&wallet, &[x]));
+		assert!(all_locked(&wallet, &[x, unowned]));
 		assert!(none_locked(&wallet, &[y]));
 	}
 
@@ -16766,27 +16722,28 @@ mod tests {
 		assert!(all_locked(&wallet, &[x, y]));
 	}
 
-	/// Each start reads the owners again, so a start after one that could not read them
-	/// recovers them on the same instance.
+	/// A second start of the same node settles the owners it holds: it neither reads the store nor
+	/// writes what the first start wrote.
 	#[tokio::test]
-	async fn a_start_reads_the_owners_again() {
+	async fn a_second_start_uses_the_owners_it_holds() {
 		let failing = FailSwitchStore::failing_only(INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE);
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(failing.clone()));
 		let wallet = new_test_wallet(store, false).await;
-		let x = owner_coin(&wallet, 1, 1);
+		let (x, leftover) = (owner_coin(&wallet, 1, 1), owner_coin(&wallet, 2, 2));
 		stub_funding_view(
 			&wallet,
 			view_of(1, Some(foreign_funding(9)), vec![(None, vec![x])], &[]),
 		);
+		wallet.sweep_locks_at_start().await.unwrap();
 		reserve(&wallet, 1, &[x]).await;
+		wallet.lock_outpoints(vec![leftover]).await.unwrap();
 
 		failing.fail_reads.store(true, Ordering::Release);
-		wallet.sweep_locks_at_start().await.unwrap();
-		assert_eq!(wallet.owned_outpoints(), None);
-		failing.fail_reads.store(false, Ordering::Release);
+		failing.fail_writes.store(true, Ordering::Release);
 		wallet.sweep_locks_at_start().await.unwrap();
 		assert_eq!(wallet.owned_outpoints(), Some([x].into()));
 		assert!(all_locked(&wallet, &[x]));
+		assert!(none_locked(&wallet, &[leftover]));
 	}
 
 	/// The value under `key`, or `None` if the store holds none.

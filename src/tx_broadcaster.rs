@@ -53,13 +53,6 @@ impl BroadcastPackage {
 		self.0.iter().map(|(tx, _)| tx.compute_txid()).collect()
 	}
 
-	/// Whether LDK handed any transaction over as a channel funding.
-	pub(crate) fn has_funding(&self) -> bool {
-		self.0
-			.iter()
-			.any(|(_, tx_type)| matches!(tx_type, Some(LdkTransactionType::Funding { .. })))
-	}
-
 	/// The package without the transactions `txids` names.
 	pub(crate) fn without(self, txids: &HashSet<Txid>) -> Self {
 		Self(self.0.into_iter().filter(|(tx, _)| !txids.contains(&tx.compute_txid())).collect())

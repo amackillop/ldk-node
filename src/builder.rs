@@ -2257,13 +2257,11 @@ fn build_with_store_internal(
 	let (fail_stop, fail_stop_woken) = FailStopCell::new(fail_stop_handler);
 	let input_owners_store = InputOwnersStore::new(Arc::clone(&kv_store));
 	let locked_outputs: Vec<_> = bdk_wallet.list_locked_outpoints().collect();
-	let input_owners = runtime
-		.block_on(input_owners_store.read(locked_outputs))
-		.map(|read| read.owners)
-		.map_err(|e| {
-			// Every lock is kept and no owner is written until a start reads the record.
-			log_error!(logger, "Failed to read the wallet's input owners: {}", e);
-		});
+	let input_owners =
+		runtime.block_on(input_owners_store.read(locked_outputs)).map_err(|e| {
+			log_error!(logger, "Failed to read the wallet's input owners from store: {}", e);
+			BuildError::ReadFailed
+		})?;
 
 	let wallet = Arc::new(Wallet::new(
 		bdk_wallet,
@@ -3164,22 +3162,30 @@ mod tests {
 	use super::{sanitize_alias, BuildError, NodeAlias, NodeBuilder};
 	use crate::entropy::NodeEntropy;
 	use crate::io::test_utils::InMemoryStore;
+	use crate::io::{
+		INPUT_OWNERS_PERSISTENCE_KEY, INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE,
+		INPUT_OWNERS_PERSISTENCE_SECONDARY_NAMESPACE, INPUT_OWNERS_WRITTEN_PERSISTENCE_KEY,
+	};
 	use crate::logger::Logger;
 	use crate::UserSpliceId;
 
-	struct ChannelManagerReadFailingStore(InMemoryStore);
+	/// A store whose read of one key, given with its namespaces, fails with an error of `kind`.
+	struct ReadFailingStore {
+		inner: InMemoryStore,
+		failing: (&'static str, &'static str, &'static str),
+		kind: io::ErrorKind,
+	}
 
-	impl KVStore for ChannelManagerReadFailingStore {
+	impl KVStore for ReadFailingStore {
 		fn read(
 			&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
 		) -> impl Future<Output = Result<Vec<u8>, io::Error>> + 'static + Send {
-			let fail_read = primary_namespace == CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE
-				&& secondary_namespace == CHANNEL_MANAGER_PERSISTENCE_SECONDARY_NAMESPACE
-				&& key == CHANNEL_MANAGER_PERSISTENCE_KEY;
-			let read = KVStore::read(&self.0, primary_namespace, secondary_namespace, key);
+			let fail_read = (primary_namespace, secondary_namespace, key) == self.failing;
+			let kind = self.kind;
+			let read = KVStore::read(&self.inner, primary_namespace, secondary_namespace, key);
 			async move {
 				if fail_read {
-					Err(io::Error::new(io::ErrorKind::Other, "channel manager read failed"))
+					Err(io::Error::new(kind, "this read fails"))
 				} else {
 					read.await
 				}
@@ -3189,30 +3195,30 @@ mod tests {
 		fn write(
 			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
 		) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
-			KVStore::write(&self.0, primary_namespace, secondary_namespace, key, buf)
+			KVStore::write(&self.inner, primary_namespace, secondary_namespace, key, buf)
 		}
 
 		fn remove(
 			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
 		) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
-			KVStore::remove(&self.0, primary_namespace, secondary_namespace, key, lazy)
+			KVStore::remove(&self.inner, primary_namespace, secondary_namespace, key, lazy)
 		}
 
 		fn list(
 			&self, primary_namespace: &str, secondary_namespace: &str,
 		) -> impl Future<Output = Result<Vec<String>, io::Error>> + 'static + Send {
-			KVStore::list(&self.0, primary_namespace, secondary_namespace)
+			KVStore::list(&self.inner, primary_namespace, secondary_namespace)
 		}
 	}
 
-	impl PaginatedKVStore for ChannelManagerReadFailingStore {
+	impl PaginatedKVStore for ReadFailingStore {
 		fn list_paginated(
 			&self, primary_namespace: &str, secondary_namespace: &str,
 			page_token: Option<PageToken>,
 		) -> impl Future<Output = Result<PaginatedListResponse, io::Error>> + 'static + Send
 		{
 			PaginatedKVStore::list_paginated(
-				&self.0,
+				&self.inner,
 				primary_namespace,
 				secondary_namespace,
 				page_token,
@@ -3231,11 +3237,45 @@ mod tests {
 
 		let result = builder.build_with_store_and_logger(
 			node_entropy,
-			ChannelManagerReadFailingStore(InMemoryStore::new()),
+			ReadFailingStore {
+				inner: InMemoryStore::new(),
+				failing: (
+					CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE,
+					CHANNEL_MANAGER_PERSISTENCE_SECONDARY_NAMESPACE,
+					CHANNEL_MANAGER_PERSISTENCE_KEY,
+				),
+				kind: io::ErrorKind::Other,
+			},
 			logger,
 		);
 
 		assert!(matches!(result, Err(BuildError::ReadFailed)));
+	}
+
+	/// A store that does not answer for the record of who holds the wallet's locks, or for its
+	/// marker, fails the build. A value it cannot decode does not.
+	#[test]
+	fn a_failed_owners_read_fails_the_build() {
+		let build = |key, kind| {
+			#[cfg(not(feature = "uniffi"))]
+			let node_entropy = NodeEntropy::from_seed_bytes([42; 64]);
+			#[cfg(feature = "uniffi")]
+			let node_entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
+			let failing = (
+				INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE,
+				INPUT_OWNERS_PERSISTENCE_SECONDARY_NAMESPACE,
+				key,
+			);
+			let store = ReadFailingStore { inner: InMemoryStore::new(), failing, kind };
+			let logger = Arc::new(Logger::new_log_facade());
+			NodeBuilder::new().build_with_store_and_logger(node_entropy, store, logger)
+		};
+		for key in [INPUT_OWNERS_PERSISTENCE_KEY, INPUT_OWNERS_WRITTEN_PERSISTENCE_KEY] {
+			for kind in [io::ErrorKind::Other, io::ErrorKind::TimedOut] {
+				assert!(matches!(build(key, kind), Err(BuildError::ReadFailed)));
+			}
+			assert!(build(key, io::ErrorKind::InvalidData).is_ok());
+		}
 	}
 
 	// Both tests below need that no test in this binary installed a `CryptoProvider`: an https

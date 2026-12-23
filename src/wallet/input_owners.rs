@@ -36,11 +36,12 @@
 //! signed or replaced, but its end frees nothing, as the lost record may have named an earlier
 //! round that can still confirm.
 //!
-//! The start sweep: (1) read the owners, (2) reconcile reservations and adopt as a round every
-//! candidate with a txid and inputs of this node, (3) retire by every rule, (4) lock what an owner
-//! lists, (5) unlock what no owner, unnegotiated candidate or recorded outbound funding holds,
-//! unless an unconfirmed outbound funding has no recorded inputs or a record cannot be read,
-//! (6) write the owners, the marker that they were written if it is missing, and then the locks.
+//! The start sweep: (1) take the owners the build read, (2) reconcile reservations and adopt as a
+//! round every candidate with a txid and inputs of this node, (3) retire by every rule, (4) lock
+//! what an owner lists, (5) unlock what no owner, unnegotiated candidate or recorded outbound
+//! funding holds, unless an unconfirmed outbound funding has no recorded inputs or its record
+//! cannot be read, (6) write the owners, the marker that they were written if it is missing, and
+//! then the locks.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
@@ -655,8 +656,7 @@ impl LdkView {
 
 /// What the start sweep reads.
 pub(crate) struct SweepInput<'a> {
-	/// `None` when the record could not be read.
-	pub owners: Option<InputOwners>,
+	pub owners: InputOwners,
 	pub locked: HashSet<OutPoint>,
 	pub ldk: &'a LdkView,
 	/// The recorded inputs of outbound channels' fundings, or `None` to keep every unowned lock.
@@ -666,18 +666,14 @@ pub(crate) struct SweepInput<'a> {
 /// What the start sweep writes: the owners first, then the locks.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct SweepPlan {
-	/// `None` when nothing is written.
-	pub owners: Option<InputOwners>,
+	pub owners: InputOwners,
 	pub lock: Vec<OutPoint>,
 	pub unlock: Vec<OutPoint>,
 }
 
 /// The start sweep's steps 2 to 5.
 pub(crate) fn plan_sweep(input: SweepInput<'_>, chain: &impl ChainDepth) -> SweepPlan {
-	let Some(owners) = input.owners else {
-		return SweepPlan::default();
-	};
-	let owners = owners.reconcile_all(input.ldk).adopt_candidates(input.ldk).retire(
+	let owners = input.owners.reconcile_all(input.ldk).adopt_candidates(input.ldk).retire(
 		&Retirement::All,
 		Some(input.ldk),
 		chain,
@@ -700,7 +696,7 @@ pub(crate) fn plan_sweep(input: SweepInput<'_>, chain: &impl ChainDepth) -> Swee
 			.collect(),
 	};
 	unlock.sort();
-	SweepPlan { owners: Some(owners), lock, unlock }
+	SweepPlan { owners, lock, unlock }
 }
 
 /// Reads LDK's view of the node's channels for the wallet.
@@ -1112,11 +1108,10 @@ pub(crate) mod tests {
 		];
 		let ldk = view(vec![listed], vec![(chan(1), op(9), vec![])]);
 		let locked = [op(1), op(2), op(3), op(4)];
-		let sweep = |owners| {
-			plan_sweep(sweep_input(Some(owners), &locked, &ldk, Some(&[])), &Chain::default())
-		};
+		let sweep =
+			|owners| plan_sweep(sweep_input(owners, &locked, &ldk, Some(&[])), &Chain::default());
 		let plan = sweep(InputOwners::rebuilt(locked));
-		let owners = plan.owners.unwrap();
+		let owners = plan.owners;
 		assert_eq!(owners.held(), vec![op(3), op(4)]);
 		let bumped =
 			round_of(1, 10, &[op(1)], op(9)).sign(signed(1, 11, &[op(1), op(2)], op(9))).unwrap();
@@ -1125,7 +1120,7 @@ pub(crate) mod tests {
 		assert!(plan.lock.is_empty() && plan.unlock.is_empty());
 
 		let again = sweep(owners.clone());
-		assert_eq!(again.owners, Some(owners));
+		assert_eq!(again.owners, owners);
 		assert!(again.lock.is_empty() && again.unlock.is_empty());
 	}
 
@@ -1149,9 +1144,9 @@ pub(crate) mod tests {
 			let left = owners.clone().retire(&Retirement::All, ldk, &spent);
 			assert_eq!(left.held(), vec![op(2)]);
 		}
-		let input = sweep_input(Some(owners.clone()), &[op(1), op(2)], &at_rest, Some(&[]));
+		let input = sweep_input(owners.clone(), &[op(1), op(2)], &at_rest, Some(&[]));
 		let plan = plan_sweep(input, &unknown);
-		assert_eq!(plan, SweepPlan { owners: Some(owners), ..Default::default() });
+		assert_eq!(plan, SweepPlan { owners, ..Default::default() });
 	}
 
 	/// A coin whose holder is unknown may go into the round on record that spends it and into that
@@ -1464,8 +1459,7 @@ pub(crate) mod tests {
 	}
 
 	fn sweep_input<'a>(
-		owners: Option<InputOwners>, locked: &[OutPoint], ldk: &'a LdkView,
-		outbound: Option<&[OutPoint]>,
+		owners: InputOwners, locked: &[OutPoint], ldk: &'a LdkView, outbound: Option<&[OutPoint]>,
 	) -> SweepInput<'a> {
 		SweepInput {
 			owners,
@@ -1480,34 +1474,24 @@ pub(crate) mod tests {
 	fn the_sweep_never_skips() {
 		let ldk = LdkView::default();
 		let plan = plan_sweep(
-			sweep_input(Some(InputOwners::default()), &[], &ldk, Some(&[])),
+			sweep_input(InputOwners::default(), &[], &ldk, Some(&[])),
 			&Chain::default(),
 		);
-		assert_eq!(plan, SweepPlan { owners: Some(InputOwners::default()), ..Default::default() });
+		assert_eq!(plan, SweepPlan::default());
 		let mut session = channel(1, op(9), 0);
 		session.candidates = vec![LdkCandidate { txid: Some(txid(10)), inputs: vec![op(1)] }];
 		let ldk_session = view(vec![session], vec![]);
 		let plan = plan_sweep(
-			sweep_input(Some(InputOwners::default()), &[], &ldk_session, Some(&[])),
+			sweep_input(InputOwners::default(), &[], &ldk_session, Some(&[])),
 			&Chain::default(),
 		);
 		assert_eq!(plan.lock, vec![op(1)]);
 		let owners = InputOwners::default()
 			.open(7, txid(30), vec![op(3)])
 			.mark_broadcast(&[txid(30)].into());
-		let plan =
-			plan_sweep(sweep_input(Some(owners.clone()), &[], &ldk, Some(&[])), &Chain::default());
-		assert_eq!(plan.owners, Some(owners));
+		let plan = plan_sweep(sweep_input(owners.clone(), &[], &ldk, Some(&[])), &Chain::default());
+		assert_eq!(plan.owners, owners);
 		assert_eq!(plan.lock, vec![op(3)]);
-	}
-
-	/// An unreadable record keeps every lock and writes nothing.
-	#[test]
-	fn an_unreadable_record_keeps_every_lock() {
-		let ldk = LdkView::default();
-		let plan =
-			plan_sweep(sweep_input(None, &[op(1), op(2)], &ldk, Some(&[])), &Chain::default());
-		assert_eq!(plan, SweepPlan::default());
 	}
 
 	#[test]
@@ -1517,14 +1501,12 @@ pub(crate) mod tests {
 		let ldk = view(vec![listed], vec![]);
 		let locked = [op(1), op(2), op(3)];
 		let plan = plan_sweep(
-			sweep_input(Some(InputOwners::default()), &locked, &ldk, Some(&[op(2)])),
+			sweep_input(InputOwners::default(), &locked, &ldk, Some(&[op(2)])),
 			&Chain::default(),
 		);
 		assert_eq!(plan.unlock, vec![op(3)]);
-		let keep_all = plan_sweep(
-			sweep_input(Some(InputOwners::default()), &locked, &ldk, None),
-			&Chain::default(),
-		);
+		let keep_all =
+			plan_sweep(sweep_input(InputOwners::default(), &locked, &ldk, None), &Chain::default());
 		assert!(keep_all.unlock.is_empty());
 	}
 
@@ -1543,25 +1525,24 @@ pub(crate) mod tests {
 		];
 		let ldk = view(vec![listed], vec![(chan(1), op(9), vec![])]);
 		let plan = plan_sweep(
-			sweep_input(Some(InputOwners::default()), &[op(4)], &ldk, Some(&[])),
+			sweep_input(InputOwners::default(), &[op(4)], &ldk, Some(&[])),
 			&Chain::default(),
 		);
-		let owners = plan.owners.unwrap();
+		let owners = plan.owners;
 		assert_eq!(owners.round_txids(chan(1)), [txid(10), txid(11), txid(12)].into());
 		assert_eq!(plan.lock, vec![op(1), op(2), op(5), op(99)]);
 		assert!(plan.unlock.is_empty());
 
 		let partial = round_of(1, 10, &[op(1)], op(9));
-		let plan =
-			plan_sweep(sweep_input(Some(partial), &[op(1)], &ldk, Some(&[])), &Chain::default());
+		let plan = plan_sweep(sweep_input(partial, &[op(1)], &ldk, Some(&[])), &Chain::default());
 		assert!(plan.lock.contains(&op(2)));
 
 		let chain = Chain { spent: [op(1)].into(), ..Default::default() };
 		let plan = plan_sweep(
-			sweep_input(Some(InputOwners::default()), &[op(1), op(2)], &ldk, Some(&[])),
+			sweep_input(InputOwners::default(), &[op(1), op(2)], &ldk, Some(&[])),
 			&chain,
 		);
-		assert_eq!(plan.owners.unwrap().round_txids(chan(1)), [txid(11), txid(12)].into());
+		assert_eq!(plan.owners.round_txids(chan(1)), [txid(11), txid(12)].into());
 		assert_eq!(plan.unlock, vec![op(1), op(2)]);
 	}
 
@@ -1569,11 +1550,9 @@ pub(crate) mod tests {
 	fn the_sweep_retires_an_unbroadcast_open_lost_with_its_channel() {
 		let owners = InputOwners::default().open(7, txid(30), vec![op(3)]);
 		let ldk = LdkView::default();
-		let plan = plan_sweep(
-			sweep_input(Some(owners.clone()), &[op(3)], &ldk, Some(&[])),
-			&Chain::default(),
-		);
-		assert_eq!(plan.owners, Some(InputOwners::default()));
+		let plan =
+			plan_sweep(sweep_input(owners.clone(), &[op(3)], &ldk, Some(&[])), &Chain::default());
+		assert_eq!(plan.owners, InputOwners::default());
 		assert_eq!(plan.unlock, vec![op(3)]);
 		assert_eq!(owners.unsent_opens_retired(&InputOwners::default()), vec![txid(30)]);
 	}

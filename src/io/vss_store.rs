@@ -558,7 +558,7 @@ impl VssStoreInner {
 						"Failed to decode data read from key {}/{}/{}: {}",
 						primary_namespace, secondary_namespace, key, e
 					);
-					Error::new(ErrorKind::Other, msg)
+					Error::new(ErrorKind::InvalidData, msg)
 				})?;
 
 		let storable_builder = StorableBuilder::new(VssEntropySource(&self.entropy_source));
@@ -1140,11 +1140,13 @@ impl VssStoreBuilder {
 }
 
 #[cfg(test)]
-mod nonce_tests {
+mod local_server_tests {
 	use std::io::{Read, Write};
 	use std::net::{TcpListener, TcpStream};
 
-	use vss_client::types::{ErrorCode, ErrorResponse, ListKeyVersionsResponse, PutObjectResponse};
+	use vss_client::types::{
+		ErrorCode, ErrorResponse, GetObjectResponse, ListKeyVersionsResponse, PutObjectResponse,
+	};
 
 	use super::*;
 
@@ -1245,6 +1247,71 @@ mod nonce_tests {
 			nonce(&put_requests[1]),
 			"schema setup and the first store write reused an encryption nonce"
 		);
+	}
+
+	/// Answers the store's schema setup as an empty VSS would, and then each read with the next of
+	/// `responses`, a status and a body.
+	fn serve_reads(listener: TcpListener, responses: Vec<(&'static str, Vec<u8>)>) {
+		let mut responses = responses.into_iter().peekable();
+		let mut set_up = false;
+		while responses.peek().is_some() {
+			let (mut stream, _) = listener.accept().unwrap();
+			let (path, _) = read_request(&mut stream);
+			let (status, body) = match path.as_str() {
+				"/getObject" if set_up => responses.next().unwrap(),
+				"/getObject" => {
+					let error_code = ErrorCode::NoSuchKeyException.into();
+					let response = ErrorResponse { error_code, message: "missing".to_string() };
+					("404 Not Found", response.encode_to_vec())
+				},
+				"/listKeyVersions" => {
+					("200 OK", ListKeyVersionsResponse::default().encode_to_vec())
+				},
+				"/putObjects" => {
+					set_up = true;
+					("200 OK", PutObjectResponse::default().encode_to_vec())
+				},
+				_ => panic!("unexpected VSS endpoint: {path}"),
+			};
+			write_response(&mut stream, status, body);
+		}
+	}
+
+	/// A value damaged at any layer is reported apart from a server that refuses the read.
+	#[tokio::test]
+	async fn a_value_that_does_not_decode_is_invalid_data() {
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let base_url = format!("http://{}", listener.local_addr().unwrap());
+		let object = |value: Vec<u8>| {
+			let value = Some(KeyValue { key: "key".to_string(), version: 1, value });
+			("200 OK", GetObjectResponse { value }.encode_to_vec())
+		};
+		let mut undecryptable = StorableBuilder::new(VssEntropySource(&RandomBytes::new([1; 32])))
+			.build(vec![42], -1, &[7; 32], &[]);
+		undecryptable.data[0] ^= 1;
+		let refused = ErrorResponse {
+			error_code: ErrorCode::InvalidRequestException.into(),
+			message: "refused".to_string(),
+		};
+		let responses = vec![
+			object(vec![0xff; 8]),
+			object(undecryptable.encode_to_vec()),
+			("400 Bad Request", refused.encode_to_vec()),
+		];
+		let server = std::thread::spawn(move || serve_reads(listener, responses));
+
+		let store = VssStore::new(
+			base_url,
+			"store".to_string(),
+			[42; 32],
+			Arc::new(FixedHeaders::new(HashMap::new())),
+		)
+		.unwrap();
+		for kind in [ErrorKind::InvalidData, ErrorKind::InvalidData, ErrorKind::Other] {
+			let error = KVStore::read(&store, "namespace", "", "key").await.unwrap_err();
+			assert_eq!(error.kind(), kind, "{error}");
+		}
+		server.join().unwrap();
 	}
 }
 
