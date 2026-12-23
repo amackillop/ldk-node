@@ -3605,6 +3605,11 @@ impl Wallet {
 		Ok(address_info.address.script_pubkey())
 	}
 
+	/// Whether `script_pubkey` belongs to this wallet.
+	pub(crate) fn is_mine(&self, script_pubkey: ScriptBuf) -> bool {
+		self.inner.lock().expect("lock").is_mine(script_pubkey)
+	}
+
 	/// Signs the inputs of `unsigned_tx` that spend wallet outputs, and returns it with those
 	/// outputs.
 	pub(crate) fn sign_owned_inputs(

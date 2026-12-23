@@ -18,11 +18,12 @@ use lightning::chain::transaction::TransactionData;
 use lightning::chain::{BlockLocator, Confirm, Filter, Listen, WatchedOutput};
 use lightning::impl_writeable_tlv_based;
 use lightning::io;
+use lightning::ln::channel_state::{SpliceCandidateStatus, SpliceDetails};
 use lightning::util::persist::KVStore;
 use lightning::util::ser::{Readable, Writeable};
 
 use crate::chain::ChainSource;
-use crate::event::{Event, EventQueue};
+use crate::event::{Event, EventQueue, SpliceParameters};
 use crate::io::{
 	SPLICE_WATCH_LIVE_KEY, SPLICE_WATCH_LIVE_SECONDARY_NAMESPACE,
 	SPLICE_WATCH_PERSISTENCE_PRIMARY_NAMESPACE, SPLICE_WATCH_SETTLED_SECONDARY_NAMESPACE,
@@ -240,6 +241,55 @@ fn changed(before: &[(Txid, SpliceTxStatus)], after: &[(Txid, SpliceTxStatus)]) 
 		.collect()
 }
 
+/// A splice round to follow on chain, by the funding output it spends.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FollowedRound {
+	pub txid: Txid,
+	pub spent: OutPoint,
+	pub spent_script_pubkey: ScriptBuf,
+}
+
+/// A splice round to follow does not spend the funding LDK reports for its channel.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct UnknownFunding;
+
+/// How to follow `tx`, a splice round of a channel that awaits our signatures, or `None` if it is
+/// neither a splice-out of ours nor a later round of a followed splice. `funding` is the channel's
+/// funding output and its script, `details` its pending splice, `is_mine` tells whether a script is
+/// the on-chain wallet's, and `follows_any` whether any of the given rounds is followed.
+pub(crate) fn round_to_follow(
+	tx: &Transaction, funding: Option<(OutPoint, ScriptBuf)>, details: Option<&SpliceDetails>,
+	is_mine: impl Fn(&ScriptBuf) -> bool, follows_any: impl FnOnce(&[Txid]) -> bool,
+) -> Result<Option<FollowedRound>, UnknownFunding> {
+	let txid = tx.compute_txid();
+	let candidates = || details.iter().flat_map(|details| details.candidates.iter());
+	// A bump funded from the wallet can read as a splice-in of its surplus. It is told by the
+	// output it still pays, as a splice-in pays only the anchor reserve back to the wallet.
+	let is_splice_out = candidates().any(|candidate| {
+		matches!(
+			&candidate.status,
+			SpliceCandidateStatus::AwaitingSignatures { txid: round, .. } if *round == txid
+		) && candidate.contribution.as_ref().is_some_and(|contribution| {
+			matches!(SpliceParameters::from(contribution), SpliceParameters::Out { .. })
+				|| contribution.outputs().iter().any(|output| !is_mine(&output.script_pubkey))
+		})
+	});
+	// Such a bump of a splice-out to the wallet itself is told only by the version it replaces.
+	let pending: Vec<Txid> = candidates()
+		.filter_map(|candidate| match &candidate.status {
+			SpliceCandidateStatus::Negotiated { txid, .. } => Some(*txid),
+			_ => None,
+		})
+		.collect();
+	if !is_splice_out && !follows_any(&pending) {
+		return Ok(None);
+	}
+	let (spent, spent_script_pubkey) = funding
+		.filter(|(funding, _)| tx.input.iter().any(|input| input.previous_output == *funding))
+		.ok_or(UnknownFunding)?;
+	Ok(Some(FollowedRound { txid, spent, spent_script_pubkey }))
+}
+
 fn settled_key(spent: &OutPoint) -> String {
 	format!("{}_{}", spent.txid, spent.vout)
 }
@@ -352,14 +402,13 @@ impl SpliceWatch {
 			.map(|watch| watch.status(txid, best_height))
 	}
 
-	/// Whether a live watch of a splice spending `spent` follows any of `txids`.
-	pub(crate) fn follows_any(&self, spent: &OutPoint, txids: &[Txid]) -> bool {
+	/// Whether a live watch follows any of `txids`.
+	pub(crate) fn follows_any(&self, txids: &[Txid]) -> bool {
 		let state = self.state.lock().expect("lock");
 		state
 			.live
 			.watches
 			.iter()
-			.filter(|watch| watch.spent == *spent)
 			.any(|watch| watch.versions.iter().any(|version| txids.contains(version)))
 	}
 
@@ -507,8 +556,13 @@ impl Listen for SpliceWatch {
 mod tests {
 	use bitcoin::hashes::Hash;
 	use bitcoin::{absolute, transaction, Amount, TxIn, TxOut};
+	use lightning::ln::channel_state::SpliceCandidateDetails;
+	use lightning::ln::funding::FundingContribution;
 
 	use super::*;
+	use crate::wallet::test_utils::{
+		test_funding_contribution_with_outputs, test_funding_contribution_with_parts,
+	};
 
 	fn spending(outpoint: OutPoint, sats: u64) -> Transaction {
 		Transaction {
@@ -594,6 +648,118 @@ mod tests {
 		live.disconnected_above(hash(0), 100);
 		assert_eq!(status(&live, &splice.compute_txid()), Some(SpliceTxStatus::Unconfirmed));
 		assert_eq!((live.tip_hash, live.tip_height), (Some(hash(0)), 100));
+	}
+
+	fn awaiting_signatures(
+		tx: &Transaction, contribution: FundingContribution,
+	) -> SpliceCandidateDetails {
+		SpliceCandidateDetails {
+			contribution: Some(contribution),
+			status: SpliceCandidateStatus::AwaitingSignatures {
+				is_initiator: true,
+				funding_feerate_sat_per_1000_weight: 253,
+				new_channel_value_satoshis: 90_000,
+				txid: tx.compute_txid(),
+			},
+		}
+	}
+
+	fn details(candidates: Vec<SpliceCandidateDetails>) -> SpliceDetails {
+		SpliceDetails { candidates, confirmed_candidate: None, received_splice_locked_txid: None }
+	}
+
+	fn splice_out_contribution() -> FundingContribution {
+		let output = TxOut { value: Amount::from_sat(1_000), script_pubkey: ScriptBuf::new() };
+		test_funding_contribution_with_outputs(200, 253, &[output])
+	}
+
+	fn own_script() -> ScriptBuf {
+		ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::all_zeros())
+	}
+
+	fn is_mine(script: &ScriptBuf) -> bool {
+		*script == own_script()
+	}
+
+	/// A contribution that adds to the channel from the wallet, besides paying `script_pubkey`.
+	fn splice_in_paying(script_pubkey: ScriptBuf) -> FundingContribution {
+		let coin = Transaction {
+			output: vec![TxOut { value: Amount::from_sat(50_000), script_pubkey: own_script() }],
+			..spending(OutPoint::null(), 1)
+		};
+		let output = TxOut { value: Amount::from_sat(1_000), script_pubkey };
+		let contribution =
+			test_funding_contribution_with_parts(200, 253, 253, &[coin], &[output], None);
+		assert!(contribution.value_added() > Amount::ZERO);
+		contribution
+	}
+
+	/// A splice-in that keeps the anchor reserve back.
+	fn splice_in_contribution() -> FundingContribution {
+		splice_in_paying(own_script())
+	}
+
+	#[test]
+	fn a_splice_out_is_followed_by_the_channel_funding_it_spends() {
+		let splice = spending(funding(), 1);
+		let script_pubkey = ScriptBuf::from_bytes(vec![7]);
+		let followed = |contribution| {
+			round_to_follow(
+				&splice,
+				Some((funding(), script_pubkey.clone())),
+				Some(&details(vec![awaiting_signatures(&splice, contribution)])),
+				is_mine,
+				|_| false,
+			)
+		};
+		let expected = FollowedRound {
+			txid: splice.compute_txid(),
+			spent: funding(),
+			spent_script_pubkey: script_pubkey.clone(),
+		};
+		assert_eq!(followed(splice_out_contribution()).as_ref(), Ok(&Some(expected)));
+		assert_eq!(followed(splice_in_contribution()), Ok(None));
+
+		// A bump funded from the wallet, with no version it replaces left to tell it by.
+		let external = ScriptBuf::from_bytes(vec![9]);
+		assert_eq!(
+			followed(splice_in_paying(external)),
+			followed(splice_out_contribution()),
+			"a wallet-funded splice-out"
+		);
+	}
+
+	#[test]
+	fn a_splice_out_that_spends_no_known_funding_is_refused() {
+		let splice = spending(funding(), 1);
+		let other = OutPoint { vout: 1, ..funding() };
+		for known in [None, Some((other, ScriptBuf::new()))] {
+			let round = details(vec![awaiting_signatures(&splice, splice_out_contribution())]);
+			assert_eq!(
+				round_to_follow(&splice, known.clone(), Some(&round), is_mine, |_| false),
+				Err(UnknownFunding)
+			);
+
+			// A bump of a splice-out to the wallet itself can read as a splice-in.
+			let first = Txid::from_byte_array([8; 32]);
+			let negotiated = SpliceCandidateDetails {
+				contribution: Some(splice_out_contribution()),
+				status: SpliceCandidateStatus::Negotiated {
+					txid: first,
+					new_channel_value_satoshis: 90_000,
+				},
+			};
+			let bump =
+				details(vec![negotiated, awaiting_signatures(&splice, splice_in_contribution())]);
+			let follows_first = |txids: &[Txid]| txids.contains(&first);
+			assert_eq!(
+				round_to_follow(&splice, known.clone(), Some(&bump), is_mine, follows_first),
+				Err(UnknownFunding)
+			);
+
+			let round = details(vec![awaiting_signatures(&splice, splice_in_contribution())]);
+			assert_eq!(round_to_follow(&splice, known, Some(&round), is_mine, |_| false), Ok(None));
+		}
 	}
 
 	#[test]

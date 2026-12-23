@@ -27,7 +27,6 @@ use lightning::events::{
 	OutboundHTLCLocator as LdkOutboundHtlcLocator, PaymentFailureReason, PaymentPurpose,
 	ReplayEvent,
 };
-use lightning::ln::channel_state::SpliceCandidateStatus;
 use lightning::ln::channelmanager::{FailureCode, PaymentId, TrustedChannelFeatures};
 use lightning::ln::funding::FundingContribution;
 use lightning::ln::types::ChannelId;
@@ -73,7 +72,7 @@ use crate::payment::store::{
 use crate::payment::PaymentMetadata;
 use crate::probing::Prober;
 use crate::runtime::Runtime;
-use crate::splice_watch::SpliceWatch;
+use crate::splice_watch::{round_to_follow, FollowedRound, SpliceWatch, UnknownFunding};
 use crate::types::{
 	ChainMonitor, CustomTlvRecord, DynStore, KeysManager, OnionMessenger, PaymentStore, Sweeper,
 	TombstoneStore, UserSpliceId, Wallet,
@@ -1134,6 +1133,14 @@ where
 	processor_stop: tokio::sync::watch::Receiver<()>,
 }
 
+/// Why a splice round this node must follow on chain is not followed.
+enum WatchSpliceOutError {
+	/// The watch could not be written.
+	Persist(lightning::io::Error),
+	/// The round does not spend the funding LDK reports for the channel.
+	UnknownFunding,
+}
+
 impl<L: Deref + Clone + Sync + Send + 'static> EventHandler<L>
 where
 	L::Target: LdkLogger,
@@ -1141,10 +1148,11 @@ where
 	/// Starts following the splice round `tx` on chain if it is a round of a splice-out of ours on
 	/// the channel, or a later round of a splice already followed, by the channel funding it
 	/// spends. Called while the round awaits our signatures, so the channel's funding is still the
-	/// one it spends and the round is still among the channel's candidates.
+	/// one it spends and the round is still among the channel's candidates. After an error the
+	/// round must not be handed to LDK, as nothing would tell whether it confirmed.
 	fn watch_splice_out(
 		&self, counterparty_node_id: PublicKey, channel_id: ChannelId, tx: &Transaction,
-	) -> Result<(), lightning::io::Error> {
+	) -> Result<(), WatchSpliceOutError> {
 		let Some(channel) = self
 			.channel_manager
 			.list_channels_with_counterparty(&counterparty_node_id)
@@ -1153,52 +1161,24 @@ where
 		else {
 			return Ok(());
 		};
-		let txid = tx.compute_txid();
-		let is_splice_out =
-			channel.splice_details.iter().flat_map(|d| d.candidates.iter()).any(|candidate| {
-				matches!(
-					&candidate.status,
-					SpliceCandidateStatus::AwaitingSignatures { txid: round, .. } if *round == txid
-				) && candidate.contribution.as_ref().is_some_and(|contribution| {
-					matches!(SpliceParameters::from(contribution), SpliceParameters::Out { .. })
-				})
-			});
 		let funding = channel
 			.funding_txo
 			.map(|txo| txo.into_bitcoin_outpoint())
-			.filter(|funding| tx.input.iter().any(|input| input.previous_output == *funding));
-		let (Some(spent), Some(redeem_script)) = (funding, channel.funding_redeem_script.as_ref())
-		else {
-			if is_splice_out {
-				log_error!(
-					self.logger,
-					"Not following splice-out {} of channel {}: it spends no known funding",
-					txid,
-					channel_id
-				);
-			}
+			.zip(channel.funding_redeem_script.as_ref().map(|script| script.to_p2wsh()));
+		let followed = round_to_follow(
+			tx,
+			funding,
+			channel.splice_details.as_ref(),
+			|script| self.wallet.is_mine(script.clone()),
+			|txids| self.splice_watch.follows_any(txids),
+		)
+		.map_err(|UnknownFunding| WatchSpliceOutError::UnknownFunding)?;
+		let Some(FollowedRound { txid, spent, spent_script_pubkey }) = followed else {
 			return Ok(());
 		};
-		// A bump funded from the wallet can read as a splice-in of its surplus, so an RBF of a
-		// followed version still pending is followed whatever its contribution reads as.
-		let pending: Vec<Txid> = channel
-			.splice_details
-			.iter()
-			.flat_map(|details| details.candidates.iter())
-			.filter_map(|candidate| match &candidate.status {
-				SpliceCandidateStatus::Negotiated { txid, .. } => Some(*txid),
-				_ => None,
-			})
-			.collect();
-		if !is_splice_out && !self.splice_watch.follows_any(&spent, &pending) {
-			return Ok(());
-		}
-		self.splice_watch.watch(
-			spent,
-			redeem_script.to_p2wsh(),
-			txid,
-			self.channel_manager.current_best_block(),
-		)
+		self.splice_watch
+			.watch(spent, spent_script_pubkey, txid, self.channel_manager.current_best_block())
+			.map_err(WatchSpliceOutError::Persist)
 	}
 
 	pub fn new(
@@ -4009,18 +3989,33 @@ where
 							self.cancel_splice(counterparty_node_id, channel_id);
 							return Ok(());
 						}
-						if let Err(e) = self.watch_splice_out(
+						match self.watch_splice_out(
 							counterparty_node_id,
 							channel_id,
 							&partially_signed_tx,
 						) {
-							log_error!(
-								self.logger,
-								"Failed to persist the watch of the splice round of channel {}: {}",
-								channel_id,
-								e,
-							);
-							return Err(ReplayEvent());
+							Ok(()) => {},
+							Err(WatchSpliceOutError::Persist(e)) => {
+								log_error!(
+									self.logger,
+									"Failed to persist the watch of the splice round of channel {}: {}",
+									channel_id,
+									e,
+								);
+								return Err(ReplayEvent());
+							},
+							Err(WatchSpliceOutError::UnknownFunding) => {
+								// Cancelled rather than replayed: a replay would meet the same refusal
+								// and hold back every event queued behind it.
+								log_error!(
+									self.logger,
+									"Not signing the funding transaction for channel {}, aborting the splice: splice-out {} does not spend the channel's funding",
+									channel_id,
+									partially_signed_tx.compute_txid(),
+								);
+								self.cancel_splice(counterparty_node_id, channel_id);
+								return Ok(());
+							},
 						}
 						match self.channel_manager.funding_transaction_signed(
 							&channel_id,
