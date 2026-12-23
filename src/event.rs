@@ -1134,6 +1134,28 @@ where
 	processor_stop: tokio::sync::watch::Receiver<()>,
 }
 
+/// Runs both lookups at once. Returns what `first` finds as soon as it does, dropping `second`, and
+/// what `second` finds otherwise.
+async fn first_found<T, E>(
+	first: impl Future<Output = Result<Option<T>, E>>,
+	second: impl Future<Output = Result<Option<T>, E>>,
+) -> Result<Option<T>, E> {
+	tokio::pin!(first, second);
+	let mut second_result = None;
+	let first_result = loop {
+		tokio::select! {
+			biased;
+			result = &mut first => break result,
+			result = &mut second, if second_result.is_none() => second_result = Some(result),
+		}
+	};
+	match (first_result?, second_result) {
+		(Some(found), _) => Ok(Some(found)),
+		(None, Some(result)) => result,
+		(None, None) => second.await,
+	}
+}
+
 /// Why a splice round this node must follow on chain is not followed.
 enum WatchSpliceOutError {
 	/// The watch could not be written.
@@ -1474,26 +1496,38 @@ where
 		let legacy_id = PaymentId(payment_hash.0);
 		let payment_id = event_payment_id.unwrap_or(legacy_id);
 
-		let payment_info = self.payment_store.get_stored(&payment_id).await.map_err(|e| {
+		let lookup = |id: PaymentId| async move {
+			Ok(self.payment_store.get_stored(&id).await?.map(|info| (id, info)))
+		};
+		let found = if legacy_id == payment_id {
+			lookup(payment_id).await
+		} else {
+			first_found(lookup(payment_id), lookup(legacy_id)).await
+		}
+		.map_err(|e: Error| {
 			log_error!(self.logger, "Failed to access payment store: {}", e);
 			ReplayEvent()
 		})?;
-		if let Some(info) = payment_info {
-			return Ok((payment_id, Some(info)));
-		}
 
-		if legacy_id != payment_id {
-			let legacy_payment_info =
-				self.payment_store.get_stored(&legacy_id).await.map_err(|e| {
-					log_error!(self.logger, "Failed to access payment store: {}", e);
-					ReplayEvent()
-				})?;
-			if let Some(info) = legacy_payment_info {
-				return Ok((legacy_id, Some(info)));
-			}
-		}
+		Ok(match found {
+			Some((id, info)) => (id, Some(info)),
+			None => (payment_id, None),
+		})
+	}
 
-		Ok((payment_id, None))
+	/// Inserts the record of an inbound payment that [`Self::resolve_inbound_payment_id`], given
+	/// `event_payment_id`, has just found none for.
+	async fn insert_unrecorded_payment(
+		&self, event_payment_id: Option<PaymentId>, payment: PaymentDetails,
+	) -> Result<(), Error> {
+		if event_payment_id == Some(payment.id) {
+			// LDK derives this id from the payment's HTLCs with a secret key, so only this handler,
+			// which handles one event at a time, creates a record under it.
+			self.payment_store.insert_stored(StoredPaymentDetails::new_unemitted(payment)).await
+		} else {
+			// `PaymentId(hash)` is also the key of a send, which may have been recorded since.
+			self.payment_store.insert(payment).await
+		}
 	}
 
 	async fn claim_inbound_funds(
@@ -1881,8 +1915,9 @@ where
 				counterparty_skimmed_fee_msat,
 				..
 			} => {
+				let event_payment_id = payment_id;
 				let (payment_id, mut payment_info) =
-					self.resolve_inbound_payment_id(payment_id, &payment_hash).await?;
+					self.resolve_inbound_payment_id(event_payment_id, &payment_hash).await?;
 
 				if let Some((tlv_type, _)) = onion_fields
 					.as_ref()
@@ -2084,7 +2119,9 @@ where
 							PaymentStatus::Pending,
 						);
 
-						if let Err(e) = self.payment_store.insert(payment.clone()).await {
+						if let Err(e) =
+							self.insert_unrecorded_payment(event_payment_id, payment.clone()).await
+						{
 							log_error!(
 								self.logger,
 								"Failed to insert payment with ID {}: {}",
@@ -2173,7 +2210,9 @@ where
 								PaymentStatus::Pending,
 							);
 
-							if let Err(e) = self.payment_store.insert(payment).await {
+							if let Err(e) =
+								self.insert_unrecorded_payment(event_payment_id, payment).await
+							{
 								log_error!(
 									self.logger,
 									"Failed to insert payment with ID {}: {}",
@@ -2216,7 +2255,9 @@ where
 								PaymentStatus::Pending,
 							);
 
-							if let Err(e) = self.payment_store.insert(payment).await {
+							if let Err(e) =
+								self.insert_unrecorded_payment(event_payment_id, payment).await
+							{
 								log_error!(
 									self.logger,
 									"Failed to insert payment with ID {}: {}",
@@ -2254,7 +2295,9 @@ where
 								PaymentStatus::Pending,
 							);
 
-							if let Err(e) = self.payment_store.insert(payment).await {
+							if let Err(e) =
+								self.insert_unrecorded_payment(event_payment_id, payment).await
+							{
 								log_error!(
 									self.logger,
 									"Failed to insert payment with ID {}: {}",
@@ -2282,7 +2325,9 @@ where
 								PaymentStatus::Pending,
 							);
 
-							if let Err(e) = self.payment_store.insert(payment).await {
+							if let Err(e) =
+								self.insert_unrecorded_payment(event_payment_id, payment).await
+							{
 								log_error!(
 									self.logger,
 									"Failed to insert payment with ID {}: {}",
@@ -6228,6 +6273,107 @@ pub(crate) mod tests {
 			))
 			.unwrap_err();
 		assert_eq!(err.kind(), lightning::io::ErrorKind::NotFound);
+	}
+
+	#[tokio::test]
+	async fn the_first_lookup_wins_without_waiting_for_the_second() {
+		use std::future::{pending, ready};
+
+		type Found = Result<Option<u8>, &'static str>;
+		let some = |value| ready(Found::Ok(Some(value)));
+		let alone = tokio::time::timeout(Duration::from_secs(10), first_found(some(1), pending()));
+		assert_eq!(alone.await.expect("the first answer is enough"), Ok(Some(1)));
+		assert_eq!(first_found(some(1), ready(Err("second"))).await, Ok(Some(1)));
+		assert_eq!(first_found(ready(Ok(None)), some(2)).await, Ok(Some(2)));
+		assert_eq!(first_found(ready(Ok(None)), ready(Found::Ok(None))).await, Ok(None));
+		assert_eq!(first_found(ready(Err("first")), some(2)).await, Err("first"));
+		assert_eq!(first_found(ready(Found::Ok(None)), ready(Err("second"))).await, Err("second"));
+	}
+
+	#[tokio::test]
+	async fn a_second_lookup_that_fails_early_does_not_hide_the_first() {
+		let second_failed = tokio::sync::Notify::new();
+		let first = async {
+			second_failed.notified().await;
+			Ok(Some(1))
+		};
+		let second = async {
+			second_failed.notify_one();
+			Err("second")
+		};
+		assert_eq!(first_found(first, second).await, Ok(Some(1)));
+	}
+
+	#[tokio::test]
+	async fn the_second_lookup_runs_while_the_first_waits() {
+		// Each side finishes only once the other has started, so one after the other would hang.
+		let (first_started, second_started) =
+			(tokio::sync::Notify::new(), tokio::sync::Notify::new());
+		let first = async {
+			first_started.notify_one();
+			second_started.notified().await;
+			Ok::<_, ()>(None)
+		};
+		let second = async {
+			second_started.notify_one();
+			first_started.notified().await;
+			Ok(Some(2))
+		};
+		let found = tokio::time::timeout(Duration::from_secs(10), first_found(first, second));
+		assert_eq!(found.await.expect("the lookups run together"), Ok(Some(2)));
+	}
+
+	#[test]
+	fn a_first_seen_claimable_payment_reads_each_possible_id_once() {
+		use bitcoin::hashes::sha256::Hash as Sha256;
+		use bitcoin::hashes::Hash;
+
+		let store = SharedBarrierTestStore::new();
+		let (node, event_handler) = node_and_event_handler_with_store(store.clone());
+		let payment_reads = |event: LdkEvent| {
+			let before = store.reads.lock().unwrap().len();
+			node.runtime.block_on(event_handler.handle_event(event)).unwrap();
+			store.reads.lock().unwrap()[before..]
+				.iter()
+				.filter(|(namespace, _)| {
+					namespace == crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE
+				})
+				.map(|(_, key)| key.clone())
+				.collect::<Vec<_>>()
+		};
+		let claimable = |seed: u8, payment_id: Option<PaymentId>| {
+			let preimage = PaymentPreimage([seed; 32]);
+			let hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
+			let secret = PaymentSecret([seed; 32]);
+			let mut event = bolt11_claimable_event(
+				PaymentId([0; 32]),
+				hash,
+				Some(preimage),
+				secret,
+				1_000,
+				None,
+				0,
+			);
+			if let LdkEvent::PaymentClaimable { payment_id: id, .. } = &mut event {
+				*id = payment_id;
+			}
+			(hash, event)
+		};
+
+		let id = PaymentId([0x71; 32]);
+		let (hash, event) = claimable(0x61, Some(id));
+		assert_eq!(
+			payment_reads(event),
+			vec![hex_utils::to_string(&id.0), hex_utils::to_string(&hash.0)]
+		);
+		assert_eq!(node.payment(&id).unwrap().unwrap().status, PaymentStatus::Pending);
+
+		// Without an id of LDK's, the record's key is one a send can use, so the insert reads it
+		// again.
+		let (hash, event) = claimable(0x62, None);
+		assert_eq!(payment_reads(event), vec![hex_utils::to_string(&hash.0); 2]);
+		let recorded = node.payment(&PaymentId(hash.0)).unwrap().unwrap();
+		assert_eq!(recorded.status, PaymentStatus::Pending);
 	}
 
 	#[test]
