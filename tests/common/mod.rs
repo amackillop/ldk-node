@@ -2004,15 +2004,13 @@ impl KVStore for TestSyncStore {
 	}
 
 	fn remove(
-		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, _lazy: bool,
 	) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
 		let primary_namespace = primary_namespace.to_string();
 		let secondary_namespace = secondary_namespace.to_string();
 		let key = key.to_string();
 		let inner = Arc::clone(&self.inner);
-		async move {
-			inner.remove_internal_async(&primary_namespace, &secondary_namespace, &key, lazy).await
-		}
+		async move { inner.remove_internal_async(&primary_namespace, &secondary_namespace, &key).await }
 	}
 
 	fn list(
@@ -2239,19 +2237,20 @@ impl TestSyncStoreInner {
 		}
 	}
 
+	// Never lazy: the stores are compared after every call, and a removal still to come would differ.
 	async fn remove_internal_async(
-		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
 	) -> lightning::io::Result<()> {
 		let _guard = self.serializer.write().await;
 		let fs_res =
-			KVStore::remove(&self.fs_store, primary_namespace, secondary_namespace, key, lazy)
+			KVStore::remove(&self.fs_store, primary_namespace, secondary_namespace, key, false)
 				.await;
 		#[cfg(feature = "storage-sqlite")]
 		let sqlite_res =
-			KVStore::remove(&self.sqlite_store, primary_namespace, secondary_namespace, key, lazy)
+			KVStore::remove(&self.sqlite_store, primary_namespace, secondary_namespace, key, false)
 				.await;
 		let test_res =
-			KVStore::remove(&self.test_store, primary_namespace, secondary_namespace, key, lazy)
+			KVStore::remove(&self.test_store, primary_namespace, secondary_namespace, key, false)
 				.await;
 
 		assert!(!self
