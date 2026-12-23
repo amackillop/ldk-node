@@ -4616,7 +4616,17 @@ async fn do_splice_out_max(is_funder: bool, fee_rate: Option<FeeRate>, bump_fee:
 				None,
 				UserSpliceId(0)
 			),
-			Err(NodeError::ChannelSplicingFailed)
+			Err(NodeError::InsufficientFunds)
+		);
+		assert_eq!(
+			node.max_splice_out_amount(
+				&initial.user_channel_id,
+				peer.node_id(),
+				&address,
+				None,
+				None
+			),
+			Err(NodeError::InsufficientFunds)
 		);
 	}
 
@@ -4652,7 +4662,7 @@ async fn do_splice_out_max(is_funder: bool, fee_rate: Option<FeeRate>, bump_fee:
 			None,
 			UserSpliceId(0)
 		),
-		Err(NodeError::ChannelSplicingFailed)
+		Err(NodeError::InsufficientFunds)
 	);
 	node.splice_out_max(
 		&before.user_channel_id,
@@ -4673,6 +4683,16 @@ async fn do_splice_out_max(is_funder: bool, fee_rate: Option<FeeRate>, bump_fee:
 			fee_rate.map(Into::into),
 			None,
 			UserSpliceId(0)
+		),
+		Err(NodeError::ChannelSplicingFailed)
+	);
+	assert_eq!(
+		node.max_splice_out_amount(
+			&before.user_channel_id,
+			peer.node_id(),
+			&address,
+			fee_rate.map(Into::into),
+			None
 		),
 		Err(NodeError::ChannelSplicingFailed)
 	);

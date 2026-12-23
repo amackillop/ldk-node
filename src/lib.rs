@@ -2621,8 +2621,8 @@ impl Node {
 	/// This is similar to [`Node::splice_out`], but calculates the destination output value by
 	/// subtracting splice transaction fees from [`ChannelDetails::next_splice_out_maximum_sat`].
 	/// The channel stays open and retains its required reserve and commitment fee budget.
-	/// Returns [`NodeError::ChannelSplicingFailed`] if the available amount cannot cover fees and
-	/// a non-dust output.
+	/// Returns [`NodeError::InsufficientFunds`] if the available amount cannot cover fees and a
+	/// non-dust output.
 	///
 	/// `min_fee_rate` and `max_fee_rate` have the same meaning as in [`Node::splice_out`]. The
 	/// output is calculated using `min_fee_rate`, or the chain source estimate if unset, raised to
@@ -2838,7 +2838,10 @@ impl Node {
 			)
 			.map_err(|e| {
 				log_error!(self.logger, "Failed to calculate maximum splice output: {}", e);
-				Error::ChannelSplicingFailed
+				match e {
+					FundingContributionError::InvalidSpliceValue => Error::InsufficientFunds,
+					_ => Error::ChannelSplicingFailed,
+				}
 			})?,
 		};
 		Ok(SpliceOut { funding_template, output, feerate, max_feerate })
@@ -2849,10 +2852,10 @@ impl Node {
 	///
 	/// `min_fee_rate` and `max_fee_rate` have the same meaning as in [`Node::splice_out`]. Like
 	/// [`Node::splice_out_max`], this fails with [`NodeError::ChannelSplicingFailed`] if the channel
-	/// is not found or cannot be spliced now, while a splice contribution of ours can still be
-	/// replaced, or if the channel cannot cover the fee and a non-dust output; with
-	/// [`NodeError::InvalidAddress`] if `address` is for another network; and with
-	/// [`NodeError::InvalidFeeRate`] if `max_fee_rate` is below the minimum.
+	/// is not found or cannot be spliced now, or while a splice contribution of ours can still be
+	/// replaced; with [`NodeError::InsufficientFunds`] if the channel cannot cover the fee and a
+	/// non-dust output; with [`NodeError::InvalidAddress`] if `address` is for another network; and
+	/// with [`NodeError::InvalidFeeRate`] if `max_fee_rate` is below the minimum.
 	///
 	/// The amount is read from the channel's current state and feerates; a later change to either
 	/// can make a splice-out of it fail.
