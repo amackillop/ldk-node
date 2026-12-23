@@ -1985,6 +1985,9 @@ pub(crate) async fn do_channel_full_cycle<E: ElectrumApi>(
 }
 
 // A `KVStore` impl for testing purposes that wraps all our `KVStore`s and asserts their synchronicity.
+//
+// A write or removal that has begun ends in all of them even if its future is dropped, as when a node
+// stops its background tasks. It runs on a runtime of its own, which outlives every node's.
 #[derive(Clone)]
 pub(crate) struct TestSyncStore {
 	inner: Arc<TestSyncStoreInner>,
@@ -1995,6 +1998,17 @@ impl TestSyncStore {
 		let inner = Arc::new(TestSyncStoreInner::new(dest_dir));
 		Self { inner }
 	}
+
+	/// Holds back every change from now on, those that have begun included.
+	pub(crate) async fn hold_changes(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+		Arc::clone(&self.inner.gate).write_owned().await
+	}
+}
+
+/// Runs what changes a [`TestSyncStore`], for as long as the test process lives.
+fn change_runtime() -> &'static tokio::runtime::Runtime {
+	static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+	RUNTIME.get_or_init(|| tokio::runtime::Runtime::new().unwrap())
 }
 
 impl KVStore for TestSyncStore {
@@ -2016,7 +2030,14 @@ impl KVStore for TestSyncStore {
 		let key = key.to_string();
 		let inner = Arc::clone(&self.inner);
 		async move {
-			inner.write_internal_async(&primary_namespace, &secondary_namespace, &key, buf).await
+			let guard = Arc::clone(&inner.serializer).write_owned().await;
+			let write = async move {
+				let _guard = guard;
+				inner
+					.write_internal_async(&primary_namespace, &secondary_namespace, &key, buf)
+					.await
+			};
+			change_runtime().spawn(write).await.expect("a write should not panic")
 		}
 	}
 
@@ -2027,7 +2048,14 @@ impl KVStore for TestSyncStore {
 		let secondary_namespace = secondary_namespace.to_string();
 		let key = key.to_string();
 		let inner = Arc::clone(&self.inner);
-		async move { inner.remove_internal_async(&primary_namespace, &secondary_namespace, &key).await }
+		async move {
+			let guard = Arc::clone(&inner.serializer).write_owned().await;
+			let remove = async move {
+				let _guard = guard;
+				inner.remove_internal_async(&primary_namespace, &secondary_namespace, &key).await
+			};
+			change_runtime().spawn(remove).await.expect("a removal should not panic")
+		}
 	}
 
 	fn list(
@@ -2056,7 +2084,9 @@ impl PaginatedKVStore for TestSyncStore {
 }
 
 struct TestSyncStoreInner {
-	serializer: tokio::sync::RwLock<()>,
+	serializer: Arc<tokio::sync::RwLock<()>>,
+	/// Holds back every change that has begun, before it reaches the first store.
+	gate: Arc<tokio::sync::RwLock<()>>,
 	test_store: InMemoryStore,
 	fs_store: FilesystemStore,
 	#[cfg(feature = "storage-sqlite")]
@@ -2065,7 +2095,7 @@ struct TestSyncStoreInner {
 
 impl TestSyncStoreInner {
 	fn new(dest_dir: PathBuf) -> Self {
-		let serializer = tokio::sync::RwLock::new(());
+		let serializer = Arc::new(tokio::sync::RwLock::new(()));
 		let mut fs_dir = dest_dir.clone();
 		fs_dir.push("fs_store");
 		let fs_store = FilesystemStore::new(fs_dir);
@@ -2083,6 +2113,7 @@ impl TestSyncStoreInner {
 		let test_store = InMemoryStore::new();
 		Self {
 			serializer,
+			gate: Arc::new(tokio::sync::RwLock::new(())),
 			fs_store,
 			#[cfg(feature = "storage-sqlite")]
 			sqlite_store,
@@ -2202,10 +2233,11 @@ impl TestSyncStoreInner {
 		}
 	}
 
+	// The caller holds the `serializer` write lock.
 	async fn write_internal_async(
 		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
 	) -> lightning::io::Result<()> {
-		let _guard = self.serializer.write().await;
+		drop(self.gate.read().await);
 		let fs_res = KVStore::write(
 			&self.fs_store,
 			primary_namespace,
@@ -2254,11 +2286,12 @@ impl TestSyncStoreInner {
 		}
 	}
 
-	// Never lazy: the stores are compared after every call, and a removal still to come would differ.
+	// The caller holds the `serializer` write lock. Never lazy: the stores are compared after every
+	// call, and a removal still to come would differ.
 	async fn remove_internal_async(
 		&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
 	) -> lightning::io::Result<()> {
-		let _guard = self.serializer.write().await;
+		drop(self.gate.read().await);
 		let fs_res =
 			KVStore::remove(&self.fs_store, primary_namespace, secondary_namespace, key, false)
 				.await;

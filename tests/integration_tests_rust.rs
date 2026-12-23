@@ -395,6 +395,32 @@ impl PaginatedKVStore for ContendedStore {
 	}
 }
 
+/// A node that stops drops the writes of its background tasks midway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_dropped_store_change_still_ends_in_every_store() {
+	async fn begin_and_drop<F: Future>(store: &TestSyncStore, change: F) {
+		let held = store.hold_changes().await;
+		{
+			let mut change = std::pin::pin!(change);
+			std::future::poll_fn(|cx| {
+				assert!(change.as_mut().poll(cx).is_pending());
+				std::task::Poll::Ready(())
+			})
+			.await;
+		}
+		drop(held);
+	}
+
+	let store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
+	// Every call compares the stores.
+	begin_and_drop(&store, KVStore::write(&store, "a", "", "key", vec![1])).await;
+	assert_eq!(KVStore::read(&store, "a", "", "key").await.unwrap(), vec![1]);
+	begin_and_drop(&store, KVStore::write(&store, "a", "", "key", vec![2])).await;
+	assert_eq!(KVStore::read(&store, "a", "", "key").await.unwrap(), vec![2]);
+	begin_and_drop(&store, KVStore::remove(&store, "a", "", "key", false)).await;
+	assert_eq!(KVStore::list(&store, "a", "").await.unwrap(), Vec::<String>::new());
+}
+
 #[test]
 fn wallet_store_contention_does_not_stall_runtime() {
 	let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
