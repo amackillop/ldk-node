@@ -1288,12 +1288,11 @@ async fn a_claim_is_classified_at_broadcast() {
 	let (payment_id, claimable_amount_msat) =
 		expect_payment_claimable_event!(node_b, payment_hash, amount_msat);
 
+	// A connected node A reconnects once after a force close, which makes node B broadcast its own
+	// commitment, and either could confirm.
+	node_a.disconnect(node_b.node_id()).unwrap();
 	node_a.force_close_channel(&user_channel_id_a, node_b.node_id(), None).unwrap();
 	expect_event!(node_a, ChannelClosed);
-	expect_event!(node_b, ChannelClosed);
-
-	node_b.bolt11_payment().claim_for_id(payment_id, preimage).unwrap();
-	expect_payment_received_event!(node_b, claimable_amount_msat);
 
 	let onchain_payments = |node: &TestNode| -> Vec<PaymentDetails> {
 		node.list_all_payments()
@@ -1315,6 +1314,22 @@ async fn a_claim_is_classified_at_broadcast() {
 	// immediately, before SpendableOutputs matures at ANTI_REORG_DELAY.
 	let before: Vec<PaymentId> = onchain_payments(&node_b).iter().map(|p| p.id).collect();
 	wait_for_outpoint_spend(&electrsd.client, funding_txo).await;
+	let inputs_of = |txid: &Txid| electrsd.client.transaction_get(txid).unwrap().input;
+	let mempool = bitcoind.client.get_raw_mempool().unwrap().into_model().unwrap();
+	let commitment_txid = *mempool
+		.0
+		.iter()
+		.find(|txid| inputs_of(txid).iter().any(|input| input.previous_output == funding_txo))
+		.unwrap();
+	assert_eq!(node_b.list_channels().len(), 1, "the commitment must be node A's");
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_event!(node_b, ChannelClosed);
+
+	node_b.bolt11_payment().claim_for_id(payment_id, preimage).unwrap();
+	expect_payment_received_event!(node_b, claimable_amount_msat);
+
 	let expected_type =
 		TransactionType::Claim { counterparty_node_id: node_a.node_id(), channel_id };
 	let mut claim_txid = None;
@@ -1340,6 +1355,10 @@ async fn a_claim_is_classified_at_broadcast() {
 		}
 	}
 	let claim_txid = claim_txid.expect("node_b never recorded its claim");
+	assert!(
+		inputs_of(&claim_txid).iter().any(|input| input.previous_output.txid == commitment_txid),
+		"the claim must spend node A's commitment"
+	);
 
 	for _ in 0..6 {
 		if payment_of(&node_b, claim_txid).status == PaymentStatus::Succeeded {
