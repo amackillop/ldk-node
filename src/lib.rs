@@ -3063,13 +3063,17 @@ impl Node {
 		self.splice_watch.status(txid, self.channel_manager.current_best_block().height)
 	}
 
-	/// Returns every round of the splice-outs made under any of `user_splice_ids`, and whether each
-	/// can still confirm. A round is a transaction this node was asked to sign for the splice-out:
-	/// its first version, a fee bump, or a version the counterparty started.
+	/// Returns every round that belongs to any of `user_splice_ids`, and whether each can still
+	/// confirm. A round is a transaction this node was asked to sign for the splice-out: its first
+	/// version, a fee bump, or a version the counterparty started.
 	///
 	/// Pass the ids of all attempts at one payment together, so that their rounds are read as one
 	/// state: if a round is [`SpliceTxStatus::Conflicted`] by another round under one of these ids,
 	/// the answer has both.
+	///
+	/// A round belongs to the last splice-out this node was asked to sign it for. If LDK drops one
+	/// and a later one builds the same transaction, only the later one's id returns it, as it can pay
+	/// for that one alone.
 	///
 	/// A round is recorded under its id before LDK gets this node's signatures, so none can have
 	/// left the node for a splice-out without rounds. LDK may still be negotiating it, which

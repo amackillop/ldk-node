@@ -135,14 +135,26 @@ impl WatchedRound {
 /// Reads the rounds the watch follows, then LDK's channels, then its monitors, and tells each
 /// round's state. In any other order a round recorded, or signed and closed, between two reads
 /// would look dead.
+///
+/// The watch is read once more at the end, and decides which rounds are returned: one that moved to
+/// another splice-out meanwhile can be signed for that one by now. LDK's view tells the state only
+/// of the rounds the first read had too, as it may be older than the others.
 pub(crate) fn read_rounds(
-	watched: impl FnOnce() -> Vec<WatchedRound>, channels: impl FnOnce() -> Vec<LdkChannel>,
+	watched: impl Fn() -> Vec<WatchedRound>, channels: impl FnOnce() -> Vec<LdkChannel>,
 	monitors: impl FnOnce() -> HashMap<ChannelId, LdkMonitor>,
 ) -> Vec<SpliceOutRound> {
-	let watched = watched();
+	let mut before: HashMap<Txid, WatchedRound> =
+		watched().into_iter().map(|round| (round.txid, round)).collect();
 	let channels = channels();
 	let ldk = LdkView { channels, monitors: monitors() };
-	watched.into_iter().map(|round| round.with_ldk_view(&ldk)).collect()
+	let nothing_known = LdkView::default();
+	watched()
+		.into_iter()
+		.map(|round| match before.remove(&round.txid) {
+			Some(before) => before.with_ldk_view(&ldk),
+			None => round.with_ldk_view(&nothing_known),
+		})
+		.collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,8 +177,8 @@ struct Watch {
 	spent_script_pubkey: ScriptBuf,
 	versions: Vec<Txid>,
 	spend: Option<Spend>,
-	/// The ids of the splice requests that made each version. A version can have several, if two
-	/// requests build the same transaction, or none.
+	/// The id of the splice request each version was last built for, or none. A record from before a
+	/// version had only one id can hold more, of which the last counts.
 	user_splice_ids: Vec<(Txid, UserSpliceId)>,
 }
 
@@ -179,18 +191,20 @@ impl_writeable_tlv_based!(Watch, {
 });
 
 impl Watch {
-	/// The versions made under any of `user_splice_ids`, with confirmations counted at
+	/// The id of the splice request `version` belongs to, if it has one.
+	fn owner(&self, version: &Txid) -> Option<UserSpliceId> {
+		let mut newest_first = self.user_splice_ids.iter().rev();
+		newest_first.find(|(txid, _)| txid == version).map(|(_, id)| *id)
+	}
+
+	/// The versions that belong to any of `user_splice_ids`, with confirmations counted at
 	/// `best_height`.
 	fn rounds<'a>(
 		&'a self, user_splice_ids: &'a [UserSpliceId], best_height: u32, settled: bool,
 	) -> impl Iterator<Item = WatchedRound> + 'a {
 		self.versions
 			.iter()
-			.filter(|version| {
-				self.user_splice_ids
-					.iter()
-					.any(|(txid, id)| txid == *version && user_splice_ids.contains(id))
-			})
+			.filter(|version| self.owner(version).is_some_and(|id| user_splice_ids.contains(&id)))
 			.map(move |txid| WatchedRound {
 				txid: *txid,
 				spent: self.spent,
@@ -275,15 +289,15 @@ impl Live {
 	}
 
 	/// Adds `round` to the watch of the splice spending the same funding, or starts one. Returns
-	/// whether the version is new. The id of a known version is added too, unless it has it.
+	/// whether the version is new. A known version belongs to the id of `round` from then on, and to
+	/// no other.
 	fn add(&mut self, round: FollowedRound) -> bool {
 		let FollowedRound { txid, spent, spent_script_pubkey, user_splice_id } = round;
 		let id = (txid, user_splice_id);
 		match self.watches.iter_mut().find(|watch| watch.spent == spent) {
 			Some(watch) => {
-				if !watch.user_splice_ids.contains(&id) {
-					watch.user_splice_ids.push(id);
-				}
+				watch.user_splice_ids.retain(|(version, _)| *version != txid);
+				watch.user_splice_ids.push(id);
 				let is_new = !watch.versions.contains(&txid);
 				if is_new {
 					watch.versions.push(txid);
@@ -584,7 +598,7 @@ impl SpliceWatch {
 			.map(|watch| watch.status(txid, best_height))
 	}
 
-	/// Every version made under any of `user_splice_ids`, read under one lock. Confirmations are
+	/// Every version that belongs to any of `user_splice_ids`, read under one lock. Confirmations are
 	/// counted as in [`Self::status`]; whether a spend is final goes by the last block the watch
 	/// saw.
 	pub(crate) fn rounds(
@@ -1207,7 +1221,7 @@ mod tests {
 	}
 
 	#[test]
-	fn rounds_are_found_by_every_id_they_were_made_under() {
+	fn a_round_is_found_by_the_last_id_it_was_made_under() {
 		use SpliceOutRoundState::Undecided;
 
 		let (first, bump) = (spending(funding(), 1), spending(funding(), 2));
@@ -1220,13 +1234,59 @@ mod tests {
 		assert_eq!(found(&state, &[3]), vec![]);
 		assert_eq!(found(&state, &[]), vec![]);
 
-		// A later request can build the transaction of an earlier one.
+		// A later request can build the transaction of an earlier one, which then has it no more.
 		assert!(!state.live.add(round(&first, 3)));
 		assert!(!state.live.add(round(&first, 3)));
 		assert_eq!(found(&state, &[3]), vec![(first_txid, Undecided)]);
-		assert_eq!(found(&state, &[1]), vec![(first_txid, Undecided)]);
+		assert_eq!(found(&state, &[1]), vec![]);
 		assert_eq!(found(&state, &[1, 3]), vec![(first_txid, Undecided)]);
-		assert_eq!(state.live.watches[0].user_splice_ids.len(), 4);
+		assert_eq!(found(&state, &[2]), vec![(bump_txid, Undecided)]);
+
+		// A crash can take LDK back to the earlier request.
+		assert!(!state.live.add(round(&first, 1)));
+		assert_eq!(found(&state, &[1]), vec![(first_txid, Undecided)]);
+		assert_eq!(found(&state, &[3]), vec![]);
+		assert_eq!(state.live.watches[0].user_splice_ids.len(), 3);
+	}
+
+	#[test]
+	fn a_record_with_two_ids_for_a_round_reads_as_the_last() {
+		use SpliceOutRoundState::Undecided;
+
+		let splice = spending(funding(), 1);
+		let txid = splice.compute_txid();
+		let mut watch = watching_ids(&[(&splice, 1)]).watches.remove(0);
+		watch.user_splice_ids.push((txid, UserSpliceId(2)));
+		let watch = Watch::read(&mut &watch.encode()[..]).unwrap();
+		let state = state(Live { watches: vec![watch], ..Default::default() });
+		assert_eq!(found(&state, &[2]), vec![(txid, Undecided)]);
+		assert_eq!(found(&state, &[1]), vec![]);
+	}
+
+	#[test]
+	fn a_round_that_moves_during_a_read_is_not_reported_for_the_id_it_left() {
+		let splice = spending(funding(), 1);
+		let txid = splice.compute_txid();
+		let state = RefCell::new(state(watching_ids(&[(&splice, 1)])));
+		// The round is built for another request and signed after the watch was read.
+		let signed_for_another = || {
+			state.borrow_mut().live.add(round(&splice, 2));
+			let watched = [funding().txid, txid].into_iter().collect();
+			[(ChannelId([1; 32]), LdkMonitor { funding: funding(), watched })].into_iter().collect()
+		};
+		let read = |id| {
+			let watched = || state.borrow().rounds(&[UserSpliceId(id)], 0);
+			read_rounds(watched, Vec::new, signed_for_another)
+		};
+		assert_eq!(read(1), vec![]);
+		let found = |state| SpliceOutRound { txid, status: SpliceTxStatus::Unconfirmed, state };
+		assert_eq!(read(2), vec![found(SpliceOutRoundState::Signed)]);
+
+		// Read for the id it moves to, it is there, and undecided until a read that saw it from the
+		// start. That holds however often it moves, as nothing is read a third time.
+		state.borrow_mut().live.add(round(&splice, 1));
+		assert_eq!(read(2), vec![found(SpliceOutRoundState::Undecided)]);
+		assert_eq!(read(2), vec![found(SpliceOutRoundState::Signed)]);
 	}
 
 	#[test]
