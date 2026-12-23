@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use bitcoin::address::NetworkUnchecked;
@@ -53,17 +53,20 @@ use ldk_node::payment::{
 	TransactionType, UnifiedPaymentResult, UnspentOutput,
 };
 use ldk_node::{
-	BuildError, Builder, Event, ExpectedSpliceInContribution, InputOwnersReport, LostRecord, Node,
-	NodeError, OnchainSyncedTx, ReserveType, SpliceCandidateStatus, SpliceDiscardReason,
-	SpliceFailureReason, SpliceOutput, SpliceParameters, SpliceTxStatus, UserChannelId,
-	UserSpliceId,
+	BuildError, Builder, ChannelDetails, Event, ExpectedSpliceInContribution, InputOwnersReport,
+	LostRecord, Node, NodeError, OnchainSyncedTx, ReserveType, SpliceCandidateStatus,
+	SpliceDiscardReason, SpliceFailureReason, SpliceOutRound, SpliceOutRoundState, SpliceOutput,
+	SpliceParameters, SpliceTxStatus, UserChannelId, UserSpliceId,
 };
 use lightning::chain::channelmonitor::ANTI_REORG_DELAY;
 use lightning::ln::channelmanager::{PaymentId, BREAKDOWN_TIMEOUT};
 use lightning::ln::msgs::SocketAddress;
 use lightning::routing::gossip::{NodeAlias, NodeId};
 use lightning::routing::router::RouteParametersConfig;
-use lightning::util::persist::{KVStore, PageToken, PaginatedKVStore, PaginatedListResponse};
+use lightning::util::persist::{
+	KVStore, PageToken, PaginatedKVStore, PaginatedListResponse, CHANNEL_MANAGER_PERSISTENCE_KEY,
+	CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE,
+};
 use lightning_invoice::{Bolt11InvoiceDescription, Description};
 use lightning_types::payment::{PaymentHash, PaymentPreimage};
 use log::LevelFilter;
@@ -158,9 +161,100 @@ struct ContendedStore {
 	serialized: Option<(String, Option<String>)>,
 	/// The writes going through `serializer` that have not returned yet, those held back included.
 	serialized_in_flight: Arc<AtomicUsize>,
+	hold: Arc<Mutex<Hold>>,
+	/// Whether the node crashed, see [`Self::crash`].
+	crashed: Arc<AtomicBool>,
+}
+
+/// Whether the next write to a primary namespace takes a [`ContendedStore`]'s `serializer` write
+/// lock, which places a hold between two writes of the node.
+enum Hold {
+	Off,
+	/// On the next write to this primary namespace, which must not itself be serialized.
+	Armed(String),
+	Held {
+		_guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+	},
 }
 
 impl ContendedStore {
+	fn new(serialized: Option<(&str, Option<&str>)>) -> Self {
+		Self::over(Arc::new(InMemoryStore::new()), serialized)
+	}
+
+	fn over(inner: Arc<InMemoryStore>, serialized: Option<(&str, Option<&str>)>) -> Self {
+		Self {
+			inner,
+			serializer: Arc::new(tokio::sync::RwLock::new(())),
+			block_writes: Arc::new(AtomicBool::new(false)),
+			wallet_write_started: Arc::new(tokio::sync::Notify::new()),
+			serialized: serialized
+				.map(|(namespace, key)| (namespace.to_string(), key.map(str::to_string))),
+			serialized_in_flight: Arc::new(AtomicUsize::new(0)),
+			hold: Arc::new(Mutex::new(Hold::Off)),
+			crashed: Arc::new(AtomicBool::new(false)),
+		}
+	}
+
+	/// Holds back the serialized writes from the next write to `namespace` on.
+	fn hold_from_next_write_to(&self, namespace: &str) {
+		*self.hold.lock().unwrap() = Hold::Armed(namespace.to_string());
+	}
+
+	/// Waits until the write a hold was armed for has started, which holds back every serialized
+	/// write from then on.
+	async fn wait_until_held(&self) {
+		let poll = async {
+			while !matches!(*self.hold.lock().unwrap(), Hold::Held { .. }) {
+				tokio::time::sleep(Duration::from_millis(50)).await;
+			}
+		};
+		tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), poll)
+			.await
+			.expect("timed out waiting for the write the hold was armed for");
+	}
+
+	fn release_hold(&self) {
+		*self.hold.lock().unwrap() = Hold::Off;
+	}
+
+	/// Leaves the store as a crash of its node at this point would: no write reaches it any more,
+	/// those held back included, though the node is told they did. Returns the store a restarted
+	/// node reads.
+	fn crash(&self) -> Self {
+		self.crashed.store(true, Ordering::Release);
+		Self::over(Arc::clone(&self.inner), None)
+	}
+
+	/// Waits until a channel monitor on disk, or an update to one, holds `txid`.
+	async fn wait_for_monitor_with(&self, txid: Txid) {
+		let needle = txid.to_byte_array();
+		let holds = |bytes: Vec<u8>| bytes.windows(needle.len()).any(|window| window == needle);
+		let poll = async {
+			loop {
+				for monitor in KVStore::list(&*self.inner, "monitors", "").await.unwrap() {
+					let full = KVStore::read(&*self.inner, "monitors", "", &monitor).await;
+					if full.is_ok_and(&holds) {
+						return;
+					}
+					let updates =
+						KVStore::list(&*self.inner, "monitor_updates", &monitor).await.unwrap();
+					for update in updates {
+						let update =
+							KVStore::read(&*self.inner, "monitor_updates", &monitor, &update).await;
+						if update.is_ok_and(&holds) {
+							return;
+						}
+					}
+				}
+				tokio::time::sleep(Duration::from_millis(50)).await;
+			}
+		};
+		tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), poll)
+			.await
+			.expect("timed out waiting for a monitor holding the transaction");
+	}
+
 	/// Waits for a write going through `serializer` to start — one a test holds back by holding
 	/// the write lock, or one on its way through.
 	async fn wait_for_serialized_write(&self) {
@@ -190,6 +284,8 @@ impl KVStore for ContendedStore {
 		let block_writes = Arc::clone(&self.block_writes);
 		let wallet_write_started = Arc::clone(&self.wallet_write_started);
 		let serialized_in_flight = Arc::clone(&self.serialized_in_flight);
+		let hold = Arc::clone(&self.hold);
+		let crashed = Arc::clone(&self.crashed);
 		let serialized = self.serialized.as_ref().map_or(true, |(namespace, only_key)| {
 			namespace == primary_namespace && only_key.as_deref().map_or(true, |k| k == key)
 		});
@@ -200,14 +296,25 @@ impl KVStore for ContendedStore {
 			if block_writes.load(Ordering::Acquire) {
 				wallet_write_started.notify_one();
 			}
+			let is_armed = matches!(
+				&*hold.lock().unwrap(),
+				Hold::Armed(namespace) if *namespace == primary_namespace
+			);
+			if is_armed {
+				let guard = Arc::clone(&serializer).write_owned().await;
+				*hold.lock().unwrap() = Hold::Held { _guard: guard };
+			}
 			let _guard = if serialized {
 				serialized_in_flight.fetch_add(1, Ordering::AcqRel);
 				Some(serializer.read().await)
 			} else {
 				None
 			};
-			let result =
-				KVStore::write(&*inner, &primary_namespace, &secondary_namespace, &key, buf).await;
+			let result = if crashed.load(Ordering::Acquire) {
+				Ok(())
+			} else {
+				KVStore::write(&*inner, &primary_namespace, &secondary_namespace, &key, buf).await
+			};
 			if serialized {
 				serialized_in_flight.fetch_sub(1, Ordering::AcqRel);
 			}
@@ -218,7 +325,15 @@ impl KVStore for ContendedStore {
 	fn remove(
 		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
 	) -> impl Future<Output = Result<(), lightning::io::Error>> + 'static + Send {
-		KVStore::remove(&*self.inner, primary_namespace, secondary_namespace, key, lazy)
+		let removed = (!self.crashed.load(Ordering::Acquire)).then(|| {
+			KVStore::remove(&*self.inner, primary_namespace, secondary_namespace, key, lazy)
+		});
+		async move {
+			match removed {
+				Some(removed) => removed.await,
+				None => Ok(()),
+			}
+		}
 	}
 
 	fn list(
@@ -255,14 +370,7 @@ fn wallet_store_contention_does_not_stall_runtime() {
 		let result = runtime.block_on(async move {
 			let test_config = random_config();
 			let builder = Builder::from_config(test_config.node_config.clone());
-			let store = ContendedStore {
-				inner: Arc::new(InMemoryStore::new()),
-				serializer: Arc::new(tokio::sync::RwLock::new(())),
-				block_writes: Arc::new(AtomicBool::new(false)),
-				wallet_write_started: Arc::new(tokio::sync::Notify::new()),
-				serialized: None,
-				serialized_in_flight: Arc::new(AtomicUsize::new(0)),
-			};
+			let store = ContendedStore::new(None);
 			let node = builder
 				.build_with_store(test_config.node_entropy.into(), store.clone())
 				.map_err(|e| format!("failed to build node: {e:?}"))?;
@@ -7289,28 +7397,26 @@ async fn splice_in_rbf_joins_counterparty_splice() {
 /// to the primary namespace in `serialized` and, when it has one, its key — a test holds back
 /// by taking the store's `serializer` write lock, logging into a [`CollectingLogWriter`].
 fn setup_contended_node(
-	chain_source: &TestChainSource, mut config: TestConfig,
-	serialized: Option<(&str, Option<&str>)>,
+	chain_source: &TestChainSource, config: TestConfig, serialized: Option<(&str, Option<&str>)>,
 ) -> (TestNode, ContendedStore, Arc<CollectingLogWriter>) {
+	let store = ContendedStore::new(serialized);
+	let (node, logs) = build_contended_node(chain_source, config, &store);
+	node.start().unwrap();
+	(node, store, logs)
+}
+
+/// Builds a node over `store` without starting it, logging into a [`CollectingLogWriter`].
+fn build_contended_node(
+	chain_source: &TestChainSource, mut config: TestConfig, store: &ContendedStore,
+) -> (TestNode, Arc<CollectingLogWriter>) {
 	let logs = Arc::new(CollectingLogWriter::new());
 	config.log_writer = TestLogWriter::Custom(logs.clone());
-	let store = ContendedStore {
-		inner: Arc::new(InMemoryStore::new()),
-		serializer: Arc::new(tokio::sync::RwLock::new(())),
-		block_writes: Arc::new(AtomicBool::new(false)),
-		wallet_write_started: Arc::new(tokio::sync::Notify::new()),
-		serialized: serialized
-			.map(|(namespace, key)| (namespace.to_string(), key.map(str::to_string))),
-		serialized_in_flight: Arc::new(AtomicUsize::new(0)),
-	};
 	setup_builder!(builder, config.node_config);
 	common::configure_chain_source(chain_source, &mut builder, &config);
 	if let TestLogWriter::Custom(writer) = &config.log_writer {
 		builder.set_custom_logger(Arc::clone(writer));
 	}
-	let node = builder.build_with_store(config.node_entropy.into(), store.clone()).unwrap();
-	node.start().unwrap();
-	(node, store, logs)
+	(builder.build_with_store(config.node_entropy.into(), store.clone()).unwrap(), logs)
 }
 
 /// Has `node_b` fund a channel to `node_a` and a splice into it, leaving `node_a` to join that
@@ -7318,9 +7424,11 @@ fn setup_contended_node(
 /// channel and splices in from its change. A `splice_in` by `node_a` then joins the pending splice
 /// as an RBF round it initiates, whose contributed input value — the shared funding, which the
 /// initiator counts as its own, plus `node_a`'s UTXO — is the smaller, so `node_a` sends its
-/// `tx_signatures` first. Returns `node_a`'s id for the channel and the txid of `node_b`'s round.
+/// `tx_signatures` first. The same holds for a `splice_out` by `node_a`, which needs `push_msat` to
+/// leave it a balance. Returns `node_a`'s id for the channel and the txid of `node_b`'s round.
 async fn open_and_splice_from_counterparty(
 	bitcoind: &BitcoinD, electrsd: &ElectrsD, node_a: &TestNode, node_b: &TestNode,
+	push_msat: Option<u64>,
 ) -> (UserChannelId, Txid) {
 	let address_a = node_a.onchain_payment().new_address().unwrap();
 	premine_and_distribute_funds(
@@ -7342,7 +7450,7 @@ async fn open_and_splice_from_counterparty(
 	node_a.sync_wallets().unwrap();
 	node_b.sync_wallets().unwrap();
 
-	open_channel(node_b, node_a, 500_000, false, electrsd).await;
+	open_channel_push_amt(node_b, node_a, 500_000, push_msat, false, electrsd).await;
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
 	node_a.sync_wallets().unwrap();
 	node_b.sync_wallets().unwrap();
@@ -7357,6 +7465,31 @@ async fn open_and_splice_from_counterparty(
 	node_a.sync_wallets().unwrap();
 	node_b.sync_wallets().unwrap();
 	(user_channel_id_a, counterparty_txo.txid)
+}
+
+/// Reconnects `node_b` to `node_a` without persisting `node_a` as a peer, so that `node_b` stays
+/// disconnected once `node_a` disconnects it. A node persists a peer it opens a channel to, and
+/// reconnects to a persisted peer on its own every `PEER_RECONNECTION_INTERVAL`.
+async fn reconnect_unpersisted(node_a: &TestNode, node_b: &TestNode) {
+	node_b.disconnect(node_a.node_id()).unwrap();
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+	while node_a
+		.list_peers()
+		.iter()
+		.any(|peer| peer.node_id == node_b.node_id() && peer.is_connected)
+	{
+		assert!(tokio::time::Instant::now() < deadline, "node A still lists node B as connected");
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+	let node_addr_a = node_a.listening_addresses().unwrap().first().unwrap().clone();
+	node_b.connect(node_a.node_id(), node_addr_a, false).unwrap();
+	assert!(
+		node_b
+			.list_peers()
+			.iter()
+			.all(|peer| peer.node_id != node_a.node_id() || !peer.is_persisted),
+		"node B would reconnect to node A on its own"
+	);
 }
 
 /// The transaction of the only splice round `logs` show the node having recorded at signing. A
@@ -7648,31 +7781,11 @@ async fn signed_splice_round_the_monitor_watches_is_kept_at_close() {
 		setup_contended_node(&chain_source, random_config(), Some(("channel_tx_facts", None)));
 	let (node_b, store_b, logs_b) = setup_contended_node(&chain_source, random_config(), None);
 	let (user_channel_id_a, counterparty_round) =
-		open_and_splice_from_counterparty(&bitcoind, &electrsd, &node_a, &node_b).await;
-	// Node B persisted node A as a peer when it opened the channel, and reconnects to a persisted
-	// peer on its own every `PEER_RECONNECTION_INTERVAL`. Node A disconnects node B and closes the
-	// channel below; reconnected after that, node B would be made to close its side of the channel
-	// before its held writes resume and it broadcasts the round. Reconnect without persisting
-	// node A instead, so that node B stays disconnected once node A disconnects it.
-	node_b.disconnect(node_a.node_id()).unwrap();
-	let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-	while node_a
-		.list_peers()
-		.iter()
-		.any(|peer| peer.node_id == node_b.node_id() && peer.is_connected)
-	{
-		assert!(tokio::time::Instant::now() < deadline, "node A still lists node B as connected");
-		tokio::time::sleep(Duration::from_millis(50)).await;
-	}
-	let node_addr_a = node_a.listening_addresses().unwrap().first().unwrap().clone();
-	node_b.connect(node_a.node_id(), node_addr_a, false).unwrap();
-	assert!(
-		node_b
-			.list_peers()
-			.iter()
-			.all(|peer| peer.node_id != node_a.node_id() || !peer.is_persisted),
-		"node B would reconnect to node A on its own"
-	);
+		open_and_splice_from_counterparty(&bitcoind, &electrsd, &node_a, &node_b, None).await;
+	// Node B must stay disconnected once node A disconnects it to close the channel below:
+	// reconnected after that, node B would be made to close its side of the channel before its held
+	// writes resume and it broadcasts the round.
+	reconnect_unpersisted(&node_a, &node_b).await;
 	wait_for_channel_ready_to_send(&node_a, &node_b, 0).await;
 	wait_for_channel_ready_to_send(&node_b, &node_a, 0).await;
 
@@ -7971,7 +8084,7 @@ async fn signed_splice_round_the_monitor_does_not_watch_is_dropped_at_close() {
 	let (node_a, _store_a, logs_a) = setup_contended_node(&chain_source, random_config(), None);
 	let (node_b, store_b, logs_b) = setup_contended_node(&chain_source, random_config(), None);
 	let (user_channel_id_a, _) =
-		open_and_splice_from_counterparty(&bitcoind, &electrsd, &node_a, &node_b).await;
+		open_and_splice_from_counterparty(&bitcoind, &electrsd, &node_a, &node_b, None).await;
 
 	let signed_a = logs_a.count(SIGNED_FUNDING);
 	let signed_b = logs_b.count(SIGNED_FUNDING);
@@ -8019,6 +8132,736 @@ async fn signed_splice_round_the_monitor_does_not_watch_is_dropped_at_close() {
 
 	drop(hold_b);
 	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+/// The primary namespace a node writes a splice-out's round to before it signs it.
+const SPLICE_WATCH_NAMESPACE: &str = "splice_watch";
+
+/// The primary namespace of the updates to a channel's monitor.
+const MONITOR_UPDATES_NAMESPACE: &str = "monitor_updates";
+
+/// Selects the writes of the channel manager in [`setup_contended_node`].
+const MANAGER_WRITES: Option<(&str, Option<&str>)> =
+	Some((CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE, Some(CHANNEL_MANAGER_PERSISTENCE_KEY)));
+
+const RECEIVED_CHANNEL_REESTABLISH: &str = "Received message ChannelReestablish";
+
+fn round_states(node: &TestNode, ids: &[u128]) -> Vec<SpliceOutRoundState> {
+	let ids = ids.iter().copied().map(UserSpliceId).collect();
+	node.splice_out_rounds(ids).into_iter().map(|round| round.state).collect()
+}
+
+/// `node`'s rounds of the splice-outs under `ids` once their states are `expected`.
+async fn wait_for_rounds(
+	node: &TestNode, ids: &[u128], expected: &[SpliceOutRoundState],
+) -> Vec<SpliceOutRound> {
+	let ids: Vec<UserSpliceId> = ids.iter().copied().map(UserSpliceId).collect();
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(common::INTEROP_TIMEOUT_SECS);
+	loop {
+		let rounds = node.splice_out_rounds(ids.clone());
+		if rounds.iter().map(|round| &round.state).eq(expected) {
+			return rounds;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"rounds {rounds:?} never reached {expected:?}"
+		);
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+}
+
+/// Handles `node`'s queued events, which must all be status changes of `txid`, and returns how many
+/// there were.
+fn handle_status_changes(node: &TestNode, txid: Txid) -> usize {
+	std::iter::from_fn(|| {
+		let event = node.next_event()?;
+		assert_eq!(event, Event::SpliceTxStatusChanged { txid });
+		node.event_handled().unwrap();
+		Some(())
+	})
+	.count()
+}
+
+fn is_splice_pending(node: &TestNode, channel: &ChannelDetails, id: u128) -> bool {
+	node.splice_request_pending(&channel.channel_id, channel.counterparty.node_id, UserSpliceId(id))
+}
+
+/// Force-closes `node`'s `channel` and expects LDK to report the splice-out negotiated on it as
+/// failed.
+async fn close_failing_the_splice_out(node: &TestNode, channel: &ChannelDetails) {
+	let counterparty_node_id = channel.counterparty.node_id;
+	node.force_close_channel(&channel.user_channel_id, counterparty_node_id, None).unwrap();
+	expect_event!(node, ChannelClosed);
+	let (reason, parameters) = expect_splice_negotiation_failed_event!(node, counterparty_node_id);
+	assert_eq!(reason, Some(SpliceFailureReason::ChannelClosing));
+	assert!(matches!(parameters, Some(SpliceParameters::Out { .. })), "got {parameters:?}");
+}
+
+/// Mines the commitment `node` broadcast for `channel`, which beats the splice-out `round` under id
+/// 1 to the channel's funding, and expects the round to be [`SpliceOutRoundState::Dead`] only once
+/// the commitment is [`ANTI_REORG_DELAY`] deep, and an event then.
+async fn expect_round_dead_once_the_close_settles(
+	bitcoind: &BitcoinD, electrsd: &ElectrsD, node: &TestNode, channel: &ChannelDetails,
+	round: Txid,
+) {
+	let commitment = wait_for_commitment(bitcoind, channel.funding_txo.unwrap()).await;
+	let height = bitcoind.client.get_blockchain_info().unwrap().blocks as u32 + 1;
+	mine_transaction(bitcoind, &commitment);
+	wait_for_block(&bitcoind.client, &electrsd.client, height as usize).await;
+	node.sync_wallets().unwrap();
+	let status = SpliceTxStatus::Conflicted { by: commitment.compute_txid(), height };
+	let expected = |state| vec![SpliceOutRound { txid: round, status: status.clone(), state }];
+	assert_eq!(
+		node.splice_out_rounds(vec![UserSpliceId(1)]),
+		expected(SpliceOutRoundState::Signed)
+	);
+	assert_eq!(handle_status_changes(node, round), 1);
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, ANTI_REORG_DELAY as usize - 2)
+		.await;
+	node.sync_wallets().unwrap();
+	assert_eq!(
+		node.splice_out_rounds(vec![UserSpliceId(1)]),
+		expected(SpliceOutRoundState::Signed)
+	);
+	assert_eq!(handle_status_changes(node, round), 0);
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node.sync_wallets().unwrap();
+	assert_eq!(node.splice_out_rounds(vec![UserSpliceId(1)]), expected(SpliceOutRoundState::Dead));
+	assert_eq!(handle_status_changes(node, round), 1);
+}
+
+/// Has node A crash right after its signatures for a splice-out under id 1 and node B's crossed,
+/// with a channel manager on disk from before node B's arrived, and close the channel after the
+/// restart. LDK then reports a failure for a splice-out that node B broadcast. Returns node A, its
+/// channel as it was and the round.
+///
+/// Node A initiates, so its contributed input value counts the channel's funding and node B signs
+/// first. Node B's writes are held until node A's monitor holds the round, which keeps node B's
+/// signatures back, and node A's channel manager from that monitor write on.
+#[cfg(feature = "chain-esplora")]
+async fn fail_a_broadcast_splice_out(
+	bitcoind: &BitcoinD, electrsd: &ElectrsD, round_wins: bool,
+) -> (TestNode, ChannelDetails, Txid) {
+	let chain_source = TestChainSource::Esplora(electrsd);
+	let mut config_a = random_config();
+	config_a.node_config.emit_splice_tx_status_changed_events = true;
+	let (node_a, store_a, _logs_a) =
+		setup_contended_node(&chain_source, config_a.clone(), MANAGER_WRITES);
+	let (node_b, store_b, logs_b) = setup_contended_node(&chain_source, random_config(), None);
+	let user_channel_id_a = open_channel_keeping_a_coin(bitcoind, electrsd, &node_a, &node_b).await;
+	let channel = node_a.list_channels().remove(0);
+
+	let hold_b = Arc::clone(&store_b.serializer).write_owned().await;
+	store_a.hold_from_next_write_to(MONITOR_UPDATES_NAMESPACE);
+	let address = bitcoind.client.new_address().unwrap();
+	node_a
+		.splice_out(
+			&user_channel_id_a,
+			node_b.node_id(),
+			&address,
+			100_000,
+			None,
+			None,
+			UserSpliceId(1),
+		)
+		.unwrap();
+	store_a.wait_until_held().await;
+	let round = wait_for_rounds(&node_a, &[1], &[SpliceOutRoundState::Signed]).await[0].txid;
+	store_a.wait_for_monitor_with(round).await;
+	assert_eq!(handle_status_changes(&node_a, round), 1);
+	// Any change makes node A write its channel manager, and its event handler wait for that write.
+	node_a.update_channel_config(&user_channel_id_a, node_b.node_id(), channel.config).unwrap();
+	store_a.wait_for_serialized_write().await;
+
+	assert_eq!(logs_b.count(RECEIVED_TX_SIGNATURES), 0, "node A signed before node B");
+	drop(hold_b);
+	assert!(
+		logs_b.wait_for(RECEIVED_TX_SIGNATURES).await,
+		"node A's signatures never reached node B"
+	);
+	wait_for_tx(&electrsd.client, round).await;
+	assert_eq!(node_a.next_event(), None, "node A handled an event while its writes were held");
+
+	let store_a_on_disk = store_a.crash();
+	node_b.stop().unwrap();
+	store_a.release_hold();
+	node_a.stop().unwrap();
+	drop(node_a);
+
+	let (node_a, _logs_a) = build_contended_node(&chain_source, config_a, &store_a_on_disk);
+	assert_eq!(round_states(&node_a, &[1]), vec![SpliceOutRoundState::Signed]);
+	assert!(is_splice_pending(&node_a, &channel, 1));
+	node_a.start().unwrap();
+	if !round_wins {
+		// Let the commitment replace the round in the mempool rather than be refused.
+		deprioritise_transaction(bitcoind, round);
+	}
+	close_failing_the_splice_out(&node_a, &channel).await;
+	assert_eq!(
+		node_a.splice_out_rounds(vec![UserSpliceId(1)]),
+		vec![SpliceOutRound {
+			txid: round,
+			status: SpliceTxStatus::Unconfirmed,
+			state: SpliceOutRoundState::Signed,
+		}]
+	);
+	assert!(!is_splice_pending(&node_a, &channel, 1));
+	(node_a, channel, round)
+}
+
+/// A splice-out LDK reports as failed can still pay. Pinned to Esplora so node A's wallet syncs only
+/// on demand.
+#[cfg(feature = "chain-esplora")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_out_reported_failed_after_a_crash_confirms() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let (node_a, _channel, round) = fail_a_broadcast_splice_out(&bitcoind, &electrsd, true).await;
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, ANTI_REORG_DELAY as usize).await;
+	node_a.sync_wallets().unwrap();
+	let rounds = node_a.splice_out_rounds(vec![UserSpliceId(1)]);
+	assert!(
+		matches!(
+			rounds[..],
+			[SpliceOutRound {
+				txid,
+				status: SpliceTxStatus::Confirmed { confirmations: ANTI_REORG_DELAY, .. },
+				state: SpliceOutRoundState::Signed,
+			}] if txid == round
+		),
+		"got {rounds:?}"
+	);
+	node_a.stop().unwrap();
+}
+
+/// The same splice-out as in [`splice_out_reported_failed_after_a_crash_confirms`], when the close
+/// confirms instead.
+#[cfg(feature = "chain-esplora")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_out_reported_failed_after_a_crash_dies_once_the_close_settles() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let (node_a, channel, round) = fail_a_broadcast_splice_out(&bitcoind, &electrsd, false).await;
+	expect_round_dead_once_the_close_settles(&bitcoind, &electrsd, &node_a, &channel, round).await;
+	node_a.stop().unwrap();
+}
+
+/// A splice-out signed before a force-close is still reported as signed at the next start, when LDK
+/// has nothing pending for it and the application has yet to see its events.
+#[cfg(feature = "chain-esplora")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_out_signed_before_a_close_is_known_before_the_node_starts() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let config_a = random_config();
+	let (node_a, store_a, _logs_a) = setup_contended_node(&chain_source, config_a.clone(), None);
+	let (node_b, _store_b, logs_b) = setup_contended_node(&chain_source, random_config(), None);
+	let user_channel_id_a =
+		open_channel_keeping_a_coin(&bitcoind, &electrsd, &node_a, &node_b).await;
+	let channel = node_a.list_channels().remove(0);
+	let address = bitcoind.client.new_address().unwrap();
+	node_a
+		.splice_out(
+			&user_channel_id_a,
+			node_b.node_id(),
+			&address,
+			100_000,
+			None,
+			None,
+			UserSpliceId(1),
+		)
+		.unwrap();
+	let round = wait_for_rounds(&node_a, &[1], &[SpliceOutRoundState::Signed]).await[0].txid;
+	assert!(
+		logs_b.wait_for(RECEIVED_TX_SIGNATURES).await,
+		"node A's signatures never reached node B"
+	);
+	node_a.force_close_channel(&user_channel_id_a, node_b.node_id(), None).unwrap();
+	node_a.stop().unwrap();
+	drop(node_a);
+
+	let (node_a, _logs_a) = build_contended_node(&chain_source, config_a, &store_a);
+	assert!(!is_splice_pending(&node_a, &channel, 1));
+	assert_eq!(
+		node_a.splice_out_rounds(vec![UserSpliceId(1)]),
+		vec![SpliceOutRound {
+			txid: round,
+			status: SpliceTxStatus::Unconfirmed,
+			state: SpliceOutRoundState::Signed,
+		}]
+	);
+	node_b.stop().unwrap();
+}
+
+/// A splice-out whose counterparty keeps its own signatures back and broadcasts the round is
+/// reported by its id, though LDK never reports it as negotiated. Node B's writes are held from its
+/// `commitment_signed` on, as in [`signed_splice_round_the_monitor_watches_is_kept_at_close`].
+#[cfg(feature = "chain-esplora")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_out_round_broadcast_by_a_withholding_peer_is_found_by_its_id() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let (node_a, store_a, logs_a) =
+		setup_contended_node(&chain_source, random_config(), Some((SPLICE_WATCH_NAMESPACE, None)));
+	let (node_b, store_b, logs_b) = setup_contended_node(&chain_source, random_config(), None);
+	let (user_channel_id_a, counterparty_round) = open_and_splice_from_counterparty(
+		&bitcoind,
+		&electrsd,
+		&node_a,
+		&node_b,
+		Some(200_000_000),
+	)
+	.await;
+	// Reconnected, node B would complete the exchange instead of only broadcasting.
+	reconnect_unpersisted(&node_a, &node_b).await;
+	wait_for_channel_ready_to_send(&node_a, &node_b, 0).await;
+	wait_for_channel_ready_to_send(&node_b, &node_a, 0).await;
+
+	let signed_b = logs_b.count(SIGNED_FUNDING);
+	let received_a = logs_a.count(RECEIVED_TX_SIGNATURES);
+	let received_b = logs_b.count(RECEIVED_TX_SIGNATURES);
+	let hold_a = Arc::clone(&store_a.serializer).write_owned().await;
+	let address = bitcoind.client.new_address().unwrap();
+	node_a
+		.splice_out(
+			&user_channel_id_a,
+			node_b.node_id(),
+			&address,
+			100_000,
+			None,
+			None,
+			UserSpliceId(1),
+		)
+		.unwrap();
+	assert!(logs_b.wait_for_count(SIGNED_FUNDING, signed_b + 1).await, "node B never signed");
+	let hold_b = Arc::clone(&store_b.serializer).write_owned().await;
+	drop(hold_a);
+	assert!(
+		logs_b.wait_for_count(RECEIVED_TX_SIGNATURES, received_b + 1).await,
+		"node A's signatures never reached node B"
+	);
+	let round = wait_for_rounds(&node_a, &[1], &[SpliceOutRoundState::Signed]).await[0].txid;
+
+	node_a.disconnect(node_b.node_id()).unwrap();
+	deprioritise_transaction(&bitcoind, counterparty_round);
+	drop(hold_b);
+	wait_for_tx(&electrsd.client, round).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_a.sync_wallets().unwrap();
+	let rounds = node_a.splice_out_rounds(vec![UserSpliceId(1)]);
+	assert!(
+		matches!(
+			rounds[..],
+			[SpliceOutRound {
+				txid,
+				status: SpliceTxStatus::Confirmed { confirmations: 1, .. },
+				state: SpliceOutRoundState::Signed,
+			}] if txid == round
+		),
+		"got {rounds:?}"
+	);
+	assert_eq!(logs_a.count(RECEIVED_TX_SIGNATURES), received_a);
+	assert_eq!(node_a.next_event(), None, "LDK reported the splice-out");
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+/// This node's signatures for a splice-out leave only once the channel manager that holds the
+/// counterparty's commitment is on disk, and until then the round is undecided. Node A's channel
+/// manager is held from the write that records the round on.
+#[cfg(feature = "chain-esplora")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_out_round_is_undecided_until_the_channel_manager_is_written() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let (node_a, store_a, logs_a) =
+		setup_contended_node(&chain_source, random_config(), MANAGER_WRITES);
+	let (node_b, _store_b, logs_b) = setup_contended_node(&chain_source, random_config(), None);
+	let user_channel_id_a =
+		open_channel_keeping_a_coin(&bitcoind, &electrsd, &node_a, &node_b).await;
+	let channel = node_a.list_channels().remove(0);
+
+	store_a.hold_from_next_write_to(SPLICE_WATCH_NAMESPACE);
+	let address = bitcoind.client.new_address().unwrap();
+	node_a
+		.splice_out(
+			&user_channel_id_a,
+			node_b.node_id(),
+			&address,
+			100_000,
+			None,
+			None,
+			UserSpliceId(1),
+		)
+		.unwrap();
+	store_a.wait_until_held().await;
+	assert!(
+		logs_a.wait_for(RECEIVED_TX_SIGNATURES).await,
+		"node B never sent the signatures that follow its commitment"
+	);
+	assert!(logs_a.contains(RECEIVED_COMMITMENT_SIGNED));
+	// Long enough for signatures that wrongly left to arrive.
+	tokio::time::sleep(Duration::from_secs(2)).await;
+	assert_eq!(logs_b.count(RECEIVED_TX_SIGNATURES), 0, "node A's signatures left early");
+	assert_eq!(round_states(&node_a, &[1]), vec![SpliceOutRoundState::Undecided]);
+	assert!(is_splice_pending(&node_a, &channel, 1));
+
+	store_a.release_hold();
+	assert!(logs_b.wait_for(RECEIVED_TX_SIGNATURES).await, "node A's signatures never left");
+	assert_eq!(round_states(&node_a, &[1]), vec![SpliceOutRoundState::Signed]);
+	expect_splice_negotiated_event!(node_a, node_b.node_id());
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+/// Disconnects `node_b` from `node_a` and connects it again, both by `node_a`, as `node_b`'s writes
+/// may be held and it persists its peers.
+async fn reconnect_from(node_a: &TestNode, node_b: &TestNode) {
+	node_a.disconnect(node_b.node_id()).unwrap();
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+	while node_b
+		.list_peers()
+		.iter()
+		.any(|peer| peer.node_id == node_a.node_id() && peer.is_connected)
+	{
+		assert!(tokio::time::Instant::now() < deadline, "node B still lists node A as connected");
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+	let node_addr_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
+	node_a.connect(node_b.node_id(), node_addr_b, false).unwrap();
+}
+
+/// A bump of a splice-out that outlives the versions it replaces is followed. Node A joins node B's
+/// splice with a withdrawal of all it can, and bumps it, which the on-chain wallet then funds, with
+/// a surplus too small for change that goes to the channel, so the bump reads as a splice-in. Node
+/// B's own round confirms and locks before the bump is negotiated, which node A's being
+/// disconnected puts off. LDK drops the withdrawal's first version with that lock and carries the
+/// bump over to the new funding, where it still pays the recipient.
+#[cfg(feature = "chain-esplora")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_out_bump_carried_over_to_a_new_funding_is_found_by_its_id() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let node_a = setup_node(&chain_source, random_config());
+	let node_b = setup_node(&chain_source, random_config());
+	let (user_channel_id_a, counterparty_round) = open_and_splice_from_counterparty(
+		&bitcoind,
+		&electrsd,
+		&node_a,
+		&node_b,
+		Some(200_000_000),
+	)
+	.await;
+	let counterparty_tx = raw_transaction_hex(&bitcoind, counterparty_round);
+
+	// Leave node A the anchor reserve alone, so that only the coin below can fund the bump.
+	let elsewhere = bitcoind.client.new_address().unwrap();
+	let sent = node_a.onchain_payment().send_all_to_address(&elsewhere, true, None, None).unwrap();
+	wait_for_tx(&electrsd.client, sent).await;
+	let sent = raw_transaction_hex(&bitcoind, sent);
+	mine_block_with(&bitcoind, &electrsd, &[sent]).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	let recipient = bitcoind.client.new_address().unwrap();
+	node_a
+		.splice_out_max(
+			&user_channel_id_a,
+			node_b.node_id(),
+			&recipient,
+			None,
+			None,
+			UserSpliceId(1),
+		)
+		.unwrap();
+	let first = expect_splice_negotiated_event!(node_a, node_b.node_id()).txid;
+	let first_tx = wait_for_transaction(&bitcoind, &electrsd, first).await;
+	let withdrawal = first_tx
+		.output
+		.iter()
+		.find(|output| output.script_pubkey == recipient.script_pubkey())
+		.expect("the splice-out pays the recipient");
+
+	// A little over what the bump weighs with one wallet input and no change, and a surplus that
+	// change would cost more than it returns.
+	const BUMP_WEIGHT: u64 = 1_000;
+	const SURPLUS_SAT: u64 = 1_000;
+	let bump_fee_rate = FeeRate::from_sat_per_kwu(20_000);
+	let bump_fee_sat = (BUMP_WEIGHT * bump_fee_rate.to_sat_per_kwu()).div_ceil(1_000);
+	let coin = distribute_funds_unconfirmed(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![node_a.onchain_payment().new_address().unwrap()],
+		withdrawal.value + Amount::from_sat(bump_fee_sat + SURPLUS_SAT),
+	)
+	.await;
+	let coin = raw_transaction_hex(&bitcoind, coin);
+	mine_block_with(&bitcoind, &electrsd, &[coin]).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	reconnect_unpersisted(&node_a, &node_b).await;
+	wait_for_channel_ready_to_send(&node_a, &node_b, 0).await;
+	node_a.disconnect(node_b.node_id()).unwrap();
+	let bump = node_a
+		.bump_channel_funding_fee(
+			&user_channel_id_a,
+			node_b.node_id(),
+			Some(bump_fee_rate.into()),
+			None,
+			None,
+		)
+		.unwrap();
+	assert!(
+		matches!(bump.parameters, SpliceParameters::In { amount_sats } if amount_sats > 0),
+		"the bump leaves no surplus: {bump:?}"
+	);
+
+	mine_block_with(&bitcoind, &electrsd, &[counterparty_tx]).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, ANTI_REORG_DELAY as usize - 1)
+		.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	let node_addr_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
+	node_a.connect(node_b.node_id(), node_addr_b, false).unwrap();
+	let carried_over = loop {
+		let event = tokio::time::timeout(
+			Duration::from_secs(common::INTEROP_TIMEOUT_SECS),
+			node_a.next_event_async(),
+		)
+		.await
+		.expect("the bump was not negotiated");
+		node_a.event_handled().unwrap();
+		match event {
+			Event::SpliceNegotiated { new_funding_txo, user_splice_id, .. } => {
+				assert_eq!(user_splice_id, Some(UserSpliceId(1)));
+				break new_funding_txo.txid;
+			},
+			Event::ChannelReady { .. } | Event::SpliceDiscarded { .. } => {},
+			event => panic!("unexpected event {event:?}"),
+		}
+	};
+	let carried_over_tx = wait_for_transaction(&bitcoind, &electrsd, carried_over).await;
+	assert!(carried_over_tx.output.contains(withdrawal), "the bump pays the recipient");
+	assert!(carried_over_tx
+		.input
+		.iter()
+		.any(|input| { input.previous_output.txid == counterparty_round }));
+
+	let rounds: Vec<_> = node_a
+		.splice_out_rounds(vec![UserSpliceId(1)])
+		.into_iter()
+		.map(|round| (round.txid, round.state))
+		.collect();
+	assert_eq!(rounds.len(), 2, "got {rounds:?}");
+	assert!(rounds.contains(&(first, SpliceOutRoundState::Dead)), "got {rounds:?}");
+	assert!(rounds.contains(&(carried_over, SpliceOutRoundState::Signed)), "got {rounds:?}");
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+/// Sets up a splice-out by node A under id 1 that node B never commits to: node B contributed to
+/// the splice it joins, so node B records the round before it signs, and its writes are held.
+/// Returns node A's channel, the round and the hold.
+async fn splice_out_without_a_commitment(
+	bitcoind: &BitcoinD, electrsd: &ElectrsD, node_a: &TestNode, logs_a: &CollectingLogWriter,
+	node_b: &TestNode, store_b: &ContendedStore,
+) -> (ChannelDetails, Txid, tokio::sync::OwnedRwLockWriteGuard<()>) {
+	let (user_channel_id_a, _) =
+		open_and_splice_from_counterparty(bitcoind, electrsd, node_a, node_b, Some(200_000_000))
+			.await;
+	let channel = node_a.list_channels().remove(0);
+	let committed_a = logs_a.count(RECEIVED_COMMITMENT_SIGNED);
+	let signed_a = logs_a.count(SIGNED_FUNDING);
+	let hold_b = Arc::clone(&store_b.serializer).write_owned().await;
+	let address = bitcoind.client.new_address().unwrap();
+	node_a
+		.splice_out(
+			&user_channel_id_a,
+			node_b.node_id(),
+			&address,
+			100_000,
+			None,
+			None,
+			UserSpliceId(1),
+		)
+		.unwrap();
+	assert!(logs_a.wait_for_count(SIGNED_FUNDING, signed_a + 1).await, "node A never signed");
+	assert_eq!(logs_a.count(RECEIVED_COMMITMENT_SIGNED), committed_a, "node B committed");
+	let rounds = node_a.splice_out_rounds(vec![UserSpliceId(1)]);
+	assert_eq!(rounds.len(), 1);
+	assert_eq!(rounds[0].state, SpliceOutRoundState::Undecided);
+	assert!(is_splice_pending(node_a, &channel, 1));
+	(channel, rounds[0].txid, hold_b)
+}
+
+/// A splice-out the counterparty drops before it commits, here by a crash, is dead at once, and
+/// another splice-out goes through.
+#[cfg(feature = "chain-esplora")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_out_aborted_before_the_peer_commits_is_dead_and_can_be_retried() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let (node_a, _store_a, logs_a) = setup_contended_node(&chain_source, random_config(), None);
+	let config_b = random_config();
+	let (node_b, store_b, _logs_b) = setup_contended_node(&chain_source, config_b.clone(), None);
+	let (channel, first, hold_b) =
+		splice_out_without_a_commitment(&bitcoind, &electrsd, &node_a, &logs_a, &node_b, &store_b)
+			.await;
+
+	let store_b_on_disk = store_b.crash();
+	node_a.disconnect(node_b.node_id()).unwrap();
+	drop(hold_b);
+	node_b.stop().unwrap();
+	drop(node_b);
+	let (node_b, _logs_b) = build_contended_node(&chain_source, config_b, &store_b_on_disk);
+	node_b.start().unwrap();
+	let node_addr_a = node_a.listening_addresses().unwrap().first().unwrap().clone();
+	node_b.connect(node_a.node_id(), node_addr_a, false).unwrap();
+	expect_splice_negotiation_failed_event!(node_a, node_b.node_id());
+	assert_eq!(
+		node_a.splice_out_rounds(vec![UserSpliceId(1)]),
+		vec![SpliceOutRound {
+			txid: first,
+			status: SpliceTxStatus::Unconfirmed,
+			state: SpliceOutRoundState::Dead,
+		}]
+	);
+	assert!(!is_splice_pending(&node_a, &channel, 1));
+
+	wait_for_channel_ready_to_send(&node_a, &node_b, 0).await;
+	let address = bitcoind.client.new_address().unwrap();
+	node_a
+		.splice_out(
+			&channel.user_channel_id,
+			node_b.node_id(),
+			&address,
+			90_000,
+			None,
+			None,
+			UserSpliceId(2),
+		)
+		.unwrap();
+	let second = expect_splice_negotiated_event!(node_a, node_b.node_id()).txid;
+	let rounds: Vec<_> = node_a
+		.splice_out_rounds(vec![UserSpliceId(2), UserSpliceId(1)])
+		.into_iter()
+		.map(|round| (round.txid, round.state))
+		.collect();
+	assert_eq!(
+		rounds,
+		vec![(first, SpliceOutRoundState::Dead), (second, SpliceOutRoundState::Signed)]
+	);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+/// A splice-out the counterparty never commits to stays undecided across a reconnect and a restart,
+/// and a force-close ends it at once.
+#[cfg(feature = "chain-esplora")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_out_stalled_before_the_commitment_is_dead_once_the_channel_is_closed() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let config_a = random_config();
+	let (node_a, store_a, logs_a) = setup_contended_node(&chain_source, config_a.clone(), None);
+	let (node_b, store_b, _logs_b) = setup_contended_node(&chain_source, random_config(), None);
+	let (channel, round, hold_b) =
+		splice_out_without_a_commitment(&bitcoind, &electrsd, &node_a, &logs_a, &node_b, &store_b)
+			.await;
+
+	let reestablished_a = logs_a.count(RECEIVED_CHANNEL_REESTABLISH);
+	reconnect_from(&node_a, &node_b).await;
+	assert!(
+		logs_a.wait_for_count(RECEIVED_CHANNEL_REESTABLISH, reestablished_a + 1).await,
+		"the channel was not reestablished"
+	);
+	assert_eq!(round_states(&node_a, &[1]), vec![SpliceOutRoundState::Undecided]);
+	assert!(is_splice_pending(&node_a, &channel, 1));
+
+	node_a.stop().unwrap();
+	drop(node_a);
+	let (node_a, _logs_a) = build_contended_node(&chain_source, config_a, &store_a);
+	assert_eq!(round_states(&node_a, &[1]), vec![SpliceOutRoundState::Undecided]);
+	assert!(is_splice_pending(&node_a, &channel, 1));
+
+	node_a.start().unwrap();
+	close_failing_the_splice_out(&node_a, &channel).await;
+	assert_eq!(
+		node_a.splice_out_rounds(vec![UserSpliceId(1)]),
+		vec![SpliceOutRound {
+			txid: round,
+			status: SpliceTxStatus::Unconfirmed,
+			state: SpliceOutRoundState::Dead,
+		}]
+	);
+
+	node_a.stop().unwrap();
+	drop(hold_b);
+	node_b.stop().unwrap();
+}
+
+/// A splice-out the counterparty commits to but never signs stays signed across a reconnect, a
+/// restart and a force-close, as node B may have what it needs to broadcast it, until the close
+/// settles. Node B's held writes keep its signatures back.
+#[cfg(feature = "chain-esplora")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn splice_out_stalled_after_the_commitment_is_dead_once_the_close_settles() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let mut config_a = random_config();
+	config_a.node_config.emit_splice_tx_status_changed_events = true;
+	let (node_a, store_a, logs_a) = setup_contended_node(&chain_source, config_a.clone(), None);
+	let (node_b, store_b, _logs_b) = setup_contended_node(&chain_source, random_config(), None);
+	let user_channel_id_a =
+		open_channel_keeping_a_coin(&bitcoind, &electrsd, &node_a, &node_b).await;
+	let channel = node_a.list_channels().remove(0);
+
+	let hold_b = Arc::clone(&store_b.serializer).write_owned().await;
+	let address = bitcoind.client.new_address().unwrap();
+	node_a
+		.splice_out(
+			&user_channel_id_a,
+			node_b.node_id(),
+			&address,
+			100_000,
+			None,
+			None,
+			UserSpliceId(1),
+		)
+		.unwrap();
+	let round = wait_for_rounds(&node_a, &[1], &[SpliceOutRoundState::Signed]).await[0].txid;
+	assert_eq!(handle_status_changes(&node_a, round), 1);
+
+	let reestablished_a = logs_a.count(RECEIVED_CHANNEL_REESTABLISH);
+	reconnect_from(&node_a, &node_b).await;
+	assert!(
+		logs_a.wait_for_count(RECEIVED_CHANNEL_REESTABLISH, reestablished_a + 1).await,
+		"the channel was not reestablished"
+	);
+	assert_eq!(round_states(&node_a, &[1]), vec![SpliceOutRoundState::Signed]);
+	assert!(is_splice_pending(&node_a, &channel, 1));
+
+	store_a.wait_for_monitor_with(round).await;
+	node_a.stop().unwrap();
+	drop(node_a);
+	let (node_a, _logs_a) = build_contended_node(&chain_source, config_a, &store_a);
+	assert_eq!(round_states(&node_a, &[1]), vec![SpliceOutRoundState::Signed]);
+	assert!(is_splice_pending(&node_a, &channel, 1));
+
+	node_a.start().unwrap();
+	close_failing_the_splice_out(&node_a, &channel).await;
+	assert_eq!(logs_a.count(RECEIVED_TX_SIGNATURES), 0, "node B signed");
+	expect_round_dead_once_the_close_settles(&bitcoind, &electrsd, &node_a, &channel, round).await;
+
+	node_a.stop().unwrap();
+	drop(hold_b);
 	node_b.stop().unwrap();
 }
 
@@ -12847,14 +13690,7 @@ async fn lsps2_service_queues_buy_behind_client_splice_and_executes_automaticall
 	// Client uses a `ContendedStore` gating `channel_tx_facts` so we can pause its
 	// `FundingTransactionReadyForSigning` before signing while queueing an LSPS2 buy behind the
 	// client's counterparty-only splice.
-	let client_store = ContendedStore {
-		inner: Arc::new(InMemoryStore::new()),
-		serializer: Arc::new(tokio::sync::RwLock::new(())),
-		block_writes: Arc::new(AtomicBool::new(false)),
-		wallet_write_started: Arc::new(tokio::sync::Notify::new()),
-		serialized: Some(("channel_tx_facts".to_string(), None)),
-		serialized_in_flight: Arc::new(AtomicUsize::new(0)),
-	};
+	let client_store = ContendedStore::new(Some(("channel_tx_facts", None)));
 	let service_addr = service_node.listening_addresses().unwrap().first().unwrap().clone();
 	let mut client_config = random_config();
 	client_config.node_config.anchor_channels_config.enable_zero_fee_commitments = true;
@@ -15889,10 +16725,7 @@ async fn inbound_payment_by_hash_tracks_bolt11_receive_across_restart_and_remova
 #[cfg(feature = "chain-bitcoind")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn inbound_htlc_claim_consistent_across_holding_cell_and_async_monitor_write() {
-	use ldk_node::lightning::util::persist::{
-		CHANNEL_MANAGER_PERSISTENCE_KEY, CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE,
-	};
-	use ldk_node::{ChannelDetails, InboundHTLCStateDetails, LightningBalance};
+	use ldk_node::{InboundHTLCStateDetails, LightningBalance};
 
 	let pending_inbound_msat = |chan: &ChannelDetails| -> u64 {
 		chan.pending_inbound_htlcs
@@ -15922,17 +16755,10 @@ async fn inbound_htlc_claim_consistent_across_holding_cell_and_async_monitor_wri
 
 	let mut config_b = random_config();
 	config_b.node_config.manually_handle_unknown_bolt11_payments = true;
-	let store_b = ContendedStore {
-		inner: Arc::new(InMemoryStore::new()),
-		serializer: Arc::new(tokio::sync::RwLock::new(())),
-		block_writes: Arc::new(AtomicBool::new(false)),
-		wallet_write_started: Arc::new(tokio::sync::Notify::new()),
-		serialized: Some((
-			CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
-			Some(CHANNEL_MANAGER_PERSISTENCE_KEY.to_string()),
-		)),
-		serialized_in_flight: Arc::new(AtomicUsize::new(0)),
-	};
+	let store_b = ContendedStore::new(Some((
+		CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE,
+		Some(CHANNEL_MANAGER_PERSISTENCE_KEY),
+	)));
 	setup_builder!(builder_b, config_b.node_config);
 	configure_chain_source(&chain_source, &mut builder_b, &config_b);
 	let node_b = builder_b.build_with_store(config_b.node_entropy.into(), store_b.clone()).unwrap();
