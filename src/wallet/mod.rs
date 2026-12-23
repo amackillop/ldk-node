@@ -5803,8 +5803,10 @@ mod tests {
 	use crate::io::{
 		BDK_WALLET_DESCRIPTOR_PRIMARY_NAMESPACE, INPUT_OWNERS_PERSISTENCE_KEY,
 		INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE, INPUT_OWNERS_PERSISTENCE_SECONDARY_NAMESPACE,
+		INPUT_OWNERS_WRITTEN_PERSISTENCE_KEY,
 	};
 	use crate::types::{DynStore, DynStoreWrapper, UserChannelId};
+	use crate::wallet::input_owners::tests::with_owner_tag;
 	use crate::wallet::input_owners::{
 		FundingView, InputOwners, LdkCandidate, LdkChannel, LdkMonitor, LdkView, Owner, SignRefusal,
 	};
@@ -5817,7 +5819,7 @@ mod tests {
 	use crate::{FailStopOperation, FailStopRecord};
 	use crate::{NodeMetrics, PersistedNodeMetrics};
 	use lightning::chain::chaininterface::TransactionType as LdkTransactionType;
-	use lightning::util::ser::Writeable;
+	use lightning::util::ser::{Readable, Writeable};
 
 	const EXTERNAL_DESCRIPTOR: &str = "wpkh(tprv8ZgxMBicQKsPdy6LMhUtFHAgpocR8GC6QmwMSFpZs7h6Eziw3SpThFfczTDh5rW2krkqffa11UpX3XkeTTB2FvzZKWXqPY54Y6Rq4AQ5R8L/84'/1'/0'/0/*)";
 	const INTERNAL_DESCRIPTOR: &str = "wpkh(tprv8ZgxMBicQKsPdy6LMhUtFHAgpocR8GC6QmwMSFpZs7h6Eziw3SpThFfczTDh5rW2krkqffa11UpX3XkeTTB2FvzZKWXqPY54Y6Rq4AQ5R8L/84'/1'/0'/1/*)";
@@ -5906,6 +5908,8 @@ mod tests {
 		failing_namespace: Option<String>,
 		/// When set, only writes of this key within `failing_namespace` fail.
 		failing_key: Option<String>,
+		/// The keys whose reads fail whatever the switches say, with the error each gives.
+		failing_reads_of: Arc<Mutex<HashMap<String, io::ErrorKind>>>,
 	}
 
 	impl FailSwitchStore {
@@ -5918,6 +5922,7 @@ mod tests {
 				fail_reads: Arc::new(AtomicBool::new(false)),
 				failing_namespace: None,
 				failing_key: None,
+				failing_reads_of: Arc::new(Mutex::new(HashMap::new())),
 			}
 		}
 
@@ -5938,12 +5943,16 @@ mod tests {
 		) -> impl Future<Output = Result<Vec<u8>, io::Error>> + 'static + Send {
 			let inner = Arc::clone(&self.inner);
 			let fail_reads = Arc::clone(&self.fail_reads);
+			let key_error = self.failing_reads_of.lock().unwrap().get(key).copied();
 			let may_fail =
 				self.failing_namespace.as_deref().map_or(true, |ns| ns == primary_namespace);
 			let primary_namespace = primary_namespace.to_string();
 			let secondary_namespace = secondary_namespace.to_string();
 			let key = key.to_string();
 			async move {
+				if let Some(kind) = key_error {
+					return Err(io::Error::new(kind, "this key does not read"));
+				}
 				if may_fail && fail_reads.load(Ordering::Acquire) {
 					return Err(io::Error::new(io::ErrorKind::Other, "reads disabled"));
 				}
@@ -6187,7 +6196,8 @@ mod tests {
 		let unreported_rounds =
 			Wallet::unreported_rounds_at_start(&bdk_wallet, &channel_tx_facts_store).await.unwrap();
 		let owners_store = input_owners::InputOwnersStore::new(Arc::clone(&store));
-		let owners = owners_store.read().await.map_err(|_| ());
+		let locked: Vec<OutPoint> = bdk_wallet.list_locked_outpoints().collect();
+		let owners = owners_store.read(locked).await.map(|read| read.owners).map_err(|_| ());
 
 		Arc::new(Wallet::new(
 			bdk_wallet,
@@ -16779,32 +16789,548 @@ mod tests {
 		assert!(all_locked(&wallet, &[x]));
 	}
 
-	/// A record holding an owner of a kind this version does not know keeps every lock.
+	/// The value under `key`, or `None` if the store holds none.
+	async fn read_owners_key(store: &Arc<DynStore>, key: &str) -> Option<Vec<u8>> {
+		let read = KVStore::read(
+			&**store,
+			INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE,
+			INPUT_OWNERS_PERSISTENCE_SECONDARY_NAMESPACE,
+			key,
+		)
+		.await;
+		match read {
+			Ok(value) => Some(value),
+			Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+			Err(e) => panic!("reading {key}: {e}"),
+		}
+	}
+
+	async fn write_owners_key(store: &Arc<DynStore>, key: &str, value: Vec<u8>) {
+		KVStore::write(
+			&**store,
+			INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE,
+			INPUT_OWNERS_PERSISTENCE_SECONDARY_NAMESPACE,
+			key,
+			value,
+		)
+		.await
+		.unwrap();
+	}
+
+	async fn remove_owners_key(store: &Arc<DynStore>, key: &str) {
+		KVStore::remove(
+			&**store,
+			INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE,
+			INPUT_OWNERS_PERSISTENCE_SECONDARY_NAMESPACE,
+			key,
+			false,
+		)
+		.await
+		.unwrap();
+	}
+
+	/// The owners `store` holds, which must decode.
+	async fn owners_on_record(store: &Arc<DynStore>) -> InputOwners {
+		let bytes = read_owners_key(store, INPUT_OWNERS_PERSISTENCE_KEY).await.unwrap();
+		InputOwners::read(&mut &bytes[..]).unwrap()
+	}
+
+	fn sorted(mut outpoints: Vec<OutPoint>) -> Vec<OutPoint> {
+		outpoints.sort();
+		outpoints
+	}
+
+	/// Moves the wallet's tip to `height`.
+	fn extend_chain(wallet: &Wallet, height: u32) {
+		let mut locked = wallet.inner.lock().unwrap();
+		let tip = locked.latest_checkpoint();
+		let chain =
+			(tip.height() + 1..=height).fold(tip, |tip, height| tip.insert(block_id_at(height)));
+		locked.apply_update(Update { chain: Some(chain), ..Default::default() }).unwrap();
+	}
+
+	/// A record holding an owner of a kind this version does not know is rebuilt at the next
+	/// start: every lock stays, and splices can reserve coins again.
 	#[tokio::test]
-	async fn an_owner_of_an_unknown_kind_keeps_every_lock() {
+	async fn a_record_with_an_owner_of_an_unknown_kind_is_rebuilt() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(Arc::clone(&store), false).await;
 		let (x, leftover) = (owner_coin(&wallet, 1, 1), owner_coin(&wallet, 2, 2));
+		let fresh = owner_coin(&wallet, 3, 3);
 		wallet.lock_outpoints(vec![x, leftover]).await.unwrap();
 		let mut bytes = InputOwners::default().reserve(owner_chan(1), &[x]).encode();
 		let variant = Owner::Reservation { channel_id: owner_chan(1), inputs: vec![x] }.encode();
 		let at = bytes.windows(variant.len()).position(|window| window == variant).unwrap();
 		bytes[at] = 251;
-		KVStore::write(
-			&*store,
+		write_owners_key(&store, INPUT_OWNERS_PERSISTENCE_KEY, bytes).await;
+
+		drop(wallet);
+		let wallet = new_test_wallet(Arc::clone(&store), true).await;
+		stub_funding_view(&wallet, LdkView::default());
+		wallet.sweep_locks_at_start().await.unwrap();
+		assert_eq!(owners_on_record(&store).await.held(), sorted(vec![x, leftover]));
+		assert!(all_locked(&wallet, &[x, leftover]));
+
+		reserve(&wallet, 1, &[fresh]).await;
+		drop(wallet);
+		let wallet = new_test_wallet(store, true).await;
+		assert_eq!(wallet.owned_outpoints(), Some([x, leftover, fresh].into()));
+	}
+
+	/// A coin whose holder is unknown and that LDK names nowhere stays locked over restarts, syncs
+	/// and a spend that is only shallow. A deep spend frees it, and no other.
+	#[tokio::test]
+	async fn an_unattributed_coin_stays_locked_until_its_spend_is_deep() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let (x, y) = (owner_coin(&wallet, 1, 1), owner_coin(&wallet, 2, 2));
+		wallet.lock_outpoints(vec![x, y]).await.unwrap();
+		write_owners_key(&store, INPUT_OWNERS_PERSISTENCE_KEY, Vec::new()).await;
+		drop(wallet);
+
+		let at_rest = {
+			let mut view = view_of(1, Some(foreign_funding(9)), vec![], &[]);
+			view.channels[0].funding_confirmations = ANTI_REORG_DELAY;
+			view
+		};
+		let mut wallet = new_test_wallet(Arc::clone(&store), true).await;
+		for view in [at_rest.clone(), LdkView::default(), at_rest] {
+			stub_funding_view(&wallet, view);
+			wallet.sweep_locks_at_start().await.unwrap();
+			wallet.apply_update(Update::default()).await.unwrap();
+			wallet.retire_owners().await.unwrap();
+			assert!(all_locked(&wallet, &[x, y]));
+			drop(wallet);
+			wallet = new_test_wallet(Arc::clone(&store), true).await;
+		}
+
+		stub_funding_view(&wallet, LdkView::default());
+		insert_confirmed_tx(&wallet, tx_spending(&wallet, x), 3);
+		extend_chain(&wallet, 3 + ANTI_REORG_DELAY - 2);
+		wallet.apply_update(Update::default()).await.unwrap();
+		// Before retirement, which locks every owned output again.
+		assert!(all_locked(&wallet, &[x, y]));
+		drop(wallet);
+		let wallet = new_test_wallet(Arc::clone(&store), true).await;
+		assert!(all_locked(&wallet, &[x, y]));
+		stub_funding_view(&wallet, LdkView::default());
+		wallet.retire_owners().await.unwrap();
+		assert!(all_locked(&wallet, &[x, y]));
+		extend_chain(&wallet, 3 + ANTI_REORG_DELAY - 1);
+		wallet.retire_owners().await.unwrap();
+		assert!(none_locked(&wallet, &[x]));
+		assert!(all_locked(&wallet, &[y]));
+		assert_eq!(owners_on_record(&store).await.held(), vec![y]);
+	}
+
+	/// A record deleted after it was written keeps every lock.
+	#[tokio::test]
+	async fn a_deleted_record_is_rebuilt() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		stub_funding_view(&wallet, LdkView::default());
+		wallet.sweep_locks_at_start().await.unwrap();
+		let x = owner_coin(&wallet, 1, 1);
+		reserve(&wallet, 1, &[x]).await;
+
+		drop(wallet);
+		remove_owners_key(&store, INPUT_OWNERS_PERSISTENCE_KEY).await;
+		let wallet = new_test_wallet(Arc::clone(&store), true).await;
+		stub_funding_view(&wallet, LdkView::default());
+		wallet.sweep_locks_at_start().await.unwrap();
+		assert!(all_locked(&wallet, &[x]));
+		assert_eq!(owners_on_record(&store).await.held(), vec![x]);
+	}
+
+	/// The first start on a store from a version that kept no record frees what nothing refers to,
+	/// and a discard frees what it names, as they did then.
+	#[tokio::test]
+	async fn an_upgrade_from_a_store_without_the_record_frees_leftovers_as_before() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let (listed, leftover) = (owner_coin(&wallet, 1, 1), owner_coin(&wallet, 2, 2));
+		wallet.lock_outpoints(vec![listed, leftover]).await.unwrap();
+		drop(wallet);
+
+		let wallet = new_test_wallet(Arc::clone(&store), true).await;
+		let funding = Some(foreign_funding(9));
+		let stub = stub_funding_view(&wallet, view_of(1, funding, vec![(None, vec![listed])], &[]));
+		wallet.sweep_locks_at_start().await.unwrap();
+		assert!(all_locked(&wallet, &[listed]));
+		assert!(none_locked(&wallet, &[leftover]));
+		assert!(owners_on_record(&store).await.is_empty());
+
+		set_view(&stub, view_of(1, funding, vec![], &[]));
+		wallet.discard_funding(owner_chan(1), contribution_discard(&[listed])).await.unwrap();
+		assert!(none_locked(&wallet, &[listed]));
+	}
+
+	/// The marker follows the record, so a stop between the two leaves a store that was never
+	/// written looking like one, and not like one that lost its record.
+	#[tokio::test]
+	async fn the_first_start_writes_an_empty_record_and_then_its_marker() {
+		let failing = FailSwitchStore::failing_only_key(
 			INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE,
-			INPUT_OWNERS_PERSISTENCE_SECONDARY_NAMESPACE,
-			INPUT_OWNERS_PERSISTENCE_KEY,
-			bytes,
-		)
-		.await
-		.unwrap();
+			INPUT_OWNERS_WRITTEN_PERSISTENCE_KEY,
+		);
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(failing.clone()));
+		let (cell, _woken) = FailStopCell::new(None);
+		let wallet =
+			new_test_wallet_stopping_on(Arc::clone(&store), false, Arc::clone(&cell)).await;
+		let leftover = owner_coin(&wallet, 1, 1);
+		wallet.lock_outpoints(vec![leftover]).await.unwrap();
+		stub_funding_view(&wallet, LdkView::default());
+		failing.fail_writes.store(true, Ordering::Release);
+		assert_eq!(wallet.sweep_locks_at_start().await, Err(OwnerError::FailStopped));
+		assert_eq!(
+			cell.get().map(|stop| (stop.operation, stop.record)),
+			Some((FailStopOperation::InputOwnersWrite, FailStopRecord::InputOwners))
+		);
+		assert!(owners_on_record(&store).await.is_empty());
+		assert!(read_owners_key(&store, INPUT_OWNERS_WRITTEN_PERSISTENCE_KEY).await.is_none());
+
+		drop(wallet);
+		failing.fail_writes.store(false, Ordering::Release);
+		let wallet = new_test_wallet(Arc::clone(&store), true).await;
+		stub_funding_view(&wallet, LdkView::default());
+		wallet.sweep_locks_at_start().await.unwrap();
+		assert!(read_owners_key(&store, INPUT_OWNERS_WRITTEN_PERSISTENCE_KEY).await.is_some());
+		assert!(none_locked(&wallet, &[leftover]));
+	}
+
+	/// Losing the marker alone changes no owner, and the next start writes it again.
+	#[tokio::test]
+	async fn a_lost_marker_is_written_again() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let x = owner_coin(&wallet, 1, 1);
+		let listing_x = view_of(1, Some(foreign_funding(9)), vec![(None, vec![x])], &[]);
+		stub_funding_view(&wallet, listing_x.clone());
+		wallet.sweep_locks_at_start().await.unwrap();
+		reserve(&wallet, 1, &[x]).await;
+		let before = owners_on_record(&store).await;
+
+		drop(wallet);
+		remove_owners_key(&store, INPUT_OWNERS_WRITTEN_PERSISTENCE_KEY).await;
+		let wallet = new_test_wallet(Arc::clone(&store), true).await;
+		stub_funding_view(&wallet, listing_x);
+		wallet.sweep_locks_at_start().await.unwrap();
+		assert!(all_locked(&wallet, &[x]));
+		assert_eq!(owners_on_record(&store).await, before);
+		assert!(read_owners_key(&store, INPUT_OWNERS_WRITTEN_PERSISTENCE_KEY).await.is_some());
+	}
+
+	/// A marker the store cannot decode still says that a record was written: beside a record it
+	/// changes nothing, and beside none it keeps every lock.
+	#[tokio::test]
+	async fn a_marker_that_does_not_decode_counts_as_present() {
+		let failing = FailSwitchStore::new();
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(failing.clone()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let x = owner_coin(&wallet, 1, 1);
+		let listing_x = view_of(1, Some(foreign_funding(9)), vec![(None, vec![x])], &[]);
+		stub_funding_view(&wallet, listing_x.clone());
+		wallet.sweep_locks_at_start().await.unwrap();
+		reserve(&wallet, 1, &[x]).await;
+		let before = owners_on_record(&store).await;
+
+		drop(wallet);
+		failing
+			.failing_reads_of
+			.lock()
+			.unwrap()
+			.insert(INPUT_OWNERS_WRITTEN_PERSISTENCE_KEY.to_string(), io::ErrorKind::InvalidData);
+		let wallet = new_test_wallet(Arc::clone(&store), true).await;
+		stub_funding_view(&wallet, listing_x.clone());
+		wallet.sweep_locks_at_start().await.unwrap();
+		assert_eq!(owners_on_record(&store).await, before);
+
+		drop(wallet);
+		remove_owners_key(&store, INPUT_OWNERS_PERSISTENCE_KEY).await;
+		let wallet = new_test_wallet(Arc::clone(&store), true).await;
+		stub_funding_view(&wallet, listing_x);
+		wallet.sweep_locks_at_start().await.unwrap();
+		assert!(all_locked(&wallet, &[x]));
+		assert_eq!(owners_on_record(&store).await.held(), vec![x]);
+	}
+
+	/// A record the store fails to decrypt or decode is as lost as one whose bytes do not decode.
+	#[tokio::test]
+	async fn a_record_the_store_cannot_decode_is_rebuilt() {
+		let failing = FailSwitchStore::new();
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(failing.clone()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let x = owner_coin(&wallet, 1, 1);
+		reserve(&wallet, 1, &[x]).await;
+
+		drop(wallet);
+		failing
+			.failing_reads_of
+			.lock()
+			.unwrap()
+			.insert(INPUT_OWNERS_PERSISTENCE_KEY.to_string(), io::ErrorKind::InvalidData);
+		let wallet = new_test_wallet(Arc::clone(&store), true).await;
+		stub_funding_view(&wallet, LdkView::default());
+		wallet.sweep_locks_at_start().await.unwrap();
+		assert!(all_locked(&wallet, &[x]));
+		failing.failing_reads_of.lock().unwrap().clear();
+		assert_eq!(owners_on_record(&store).await.held(), vec![x]);
+	}
+
+	/// A discard naming a coin whose holder is unknown leaves it locked: LDK also discards signed
+	/// rounds that lost to a promotion.
+	#[tokio::test]
+	async fn a_discard_keeps_an_unattributed_coin() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let x = owner_coin(&wallet, 1, 1);
+		wallet.lock_outpoints(vec![x]).await.unwrap();
+		write_owners_key(&store, INPUT_OWNERS_PERSISTENCE_KEY, Vec::new()).await;
 
 		drop(wallet);
 		let wallet = new_test_wallet(store, true).await;
+		stub_funding_view(&wallet, view_of(1, Some(foreign_funding(9)), vec![], &[]));
+		wallet.sweep_locks_at_start().await.unwrap();
+		wallet.discard_funding(owner_chan(1), contribution_discard(&[x])).await.unwrap();
+		wallet.reconcile_owners(owner_chan(1)).await.unwrap();
+		assert!(all_locked(&wallet, &[x]));
+	}
+
+	/// After a rebuild the round LDK still tracks can be signed again, and so can its fee bump,
+	/// while a coin LDK does not name is refused. Once LDK drops both rounds, the coin the bump
+	/// added is freed, and the one locked at the rebuild is held.
+	#[tokio::test]
+	async fn a_tracked_round_and_its_bump_sign_after_a_rebuild() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let (x, held) = (owner_coin(&wallet, 1, 1), owner_coin(&wallet, 2, 2));
+		let added = owner_coin(&wallet, 3, 3);
+		let funding = foreign_funding(9);
+		wallet.lock_outpoints(vec![x, held]).await.unwrap();
+		write_owners_key(&store, INPUT_OWNERS_PERSISTENCE_KEY, Vec::new()).await;
+
+		drop(wallet);
+		let wallet = new_test_wallet(store, true).await;
+		let round = splice_round(funding, &[x], 1);
+		let txid = round.compute_txid();
+		let awaiting = view_of(1, Some(funding), vec![(Some(txid), vec![x])], &[txid]);
+		let stub = stub_funding_view(&wallet, awaiting);
+		wallet.sweep_locks_at_start().await.unwrap();
+		wallet.record_signed_round(owner_chan(1), &round, &[x], funding).await.unwrap();
+
+		let candidates = vec![(Some(txid), vec![x]), (None, vec![x, added])];
+		set_view(&stub, view_of(1, Some(funding), candidates, &[txid]));
+		reserve(&wallet, 1, &[x, added]).await;
+		let bump = splice_round(funding, &[x, added], 2);
+		wallet.record_signed_round(owner_chan(1), &bump, &[x, added], funding).await.unwrap();
+		let refused = wallet
+			.record_signed_round(
+				owner_chan(1),
+				&splice_round(funding, &[held], 3),
+				&[held],
+				funding,
+			)
+			.await;
+		assert!(matches!(
+			refused,
+			Err(SignedRoundError::Refused(SignRefusal::OwnedElsewhere { outpoint }))
+				if outpoint == held
+		));
+
+		set_view(&stub, view_of(1, Some(funding), vec![], &[]));
+		wallet.retire_owners().await.unwrap();
+		assert!(none_locked(&wallet, &[added]));
+		assert!(all_locked(&wallet, &[x, held]));
+	}
+
+	/// LDK can list a round whose coin an earlier round it forgot may still take. The peer splices
+	/// with A, our B replaces it with our coin X, and a further bump C with X is queued when A
+	/// confirms and becomes the funding. C then goes on as a splice of A. A rebuild sees C alone,
+	/// and C's abort must not free X: a reorg of A can still confirm B.
+	#[tokio::test]
+	async fn an_abandoned_round_keeps_a_coin_an_earlier_round_may_still_spend() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let x = owner_coin(&wallet, 1, 1);
+		let channel = owner_chan(1);
+		let funding = foreign_funding(9);
+		let a = splice_round(funding, &[foreign_funding(8)], 1);
+		let b = splice_round(funding, &[x], 2);
+		let (a_txid, b_txid) = (a.compute_txid(), b.compute_txid());
+		let first = (Some(a_txid), vec![]);
+		let joining = vec![first.clone(), (None, vec![x])];
+		let stub = stub_funding_view(&wallet, view_of(1, Some(funding), joining, &[a_txid]));
+		wallet.sweep_locks_at_start().await.unwrap();
+		reserve(&wallet, 1, &[x]).await;
+		let joined = vec![first, (Some(b_txid), vec![x])];
+		set_view(&stub, view_of(1, Some(funding), joined, &[a_txid, b_txid]));
+		wallet.record_signed_round(channel, &b, &[x], funding).await.unwrap();
+		reserve(&wallet, 1, &[x]).await;
+
+		let promoted = OutPoint::new(a_txid, 0);
+		let queued = vec![(None, vec![x])];
+		set_view(&stub, view_of(1, Some(promoted), queued, &[]));
+		wallet.promote_round(channel, a_txid).await.unwrap();
+		assert!(owners_on_record(&store).await.round_txids(channel).contains(&b_txid));
+		let c = splice_round(promoted, &[x], 3);
+		let c_txid = c.compute_txid();
+		let awaiting = view_of(1, Some(promoted), vec![(Some(c_txid), vec![x])], &[c_txid]);
+		set_view(&stub, awaiting.clone());
+
+		drop(wallet);
+		write_owners_key(&store, INPUT_OWNERS_PERSISTENCE_KEY, Vec::new()).await;
+		let wallet = new_test_wallet(Arc::clone(&store), true).await;
+		let stub = stub_funding_view(&wallet, awaiting);
+		wallet.sweep_locks_at_start().await.unwrap();
+		assert_eq!(owners_on_record(&store).await.round_txids(channel), [c_txid].into());
+		wallet.record_signed_round(channel, &c, &[x], promoted).await.unwrap();
+
+		let aborted = view_of(1, Some(promoted), vec![], &[]);
+		set_view(&stub, aborted.clone());
+		wallet.discard_funding(channel, contribution_discard(&[x])).await.unwrap();
+		wallet.retire_owners().await.unwrap();
+		assert!(owners_on_record(&store).await.round_txids(channel).is_empty());
+		assert!(all_locked(&wallet, &[x]));
+		assert_eq!(owners_on_record(&store).await.held(), vec![x]);
+
+		drop(wallet);
+		let wallet = new_test_wallet(Arc::clone(&store), true).await;
+		stub_funding_view(&wallet, aborted);
+		wallet.sweep_locks_at_start().await.unwrap();
+		assert!(all_locked(&wallet, &[x]));
+
+		// The reorg confirms B after all.
+		insert_confirmed_tx(&wallet, b, 2);
+		extend_chain(&wallet, 2 + ANTI_REORG_DELAY - 2);
+		wallet.retire_owners().await.unwrap();
+		assert!(all_locked(&wallet, &[x]));
+		extend_chain(&wallet, 2 + ANTI_REORG_DELAY - 1);
+		wallet.retire_owners().await.unwrap();
+		assert!(none_locked(&wallet, &[x]));
+	}
+
+	/// A rebuild that cannot write the block that makes a spend deep writes no owners either, so
+	/// the next start, which does not know that block, finds the coin locked and owned.
+	#[tokio::test]
+	async fn a_rebuild_frees_nothing_on_a_depth_it_failed_to_write() {
+		let failing = FailSwitchStore::failing_only(BDK_WALLET_DESCRIPTOR_PRIMARY_NAMESPACE);
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(failing.clone()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let x = owner_coin(&wallet, 1, 1);
+		reserve(&wallet, 1, &[x]).await;
+		insert_confirmed_tx(&wallet, tx_spending(&wallet, x), 2);
+		let deep_at = 2 + ANTI_REORG_DELAY - 1;
+		extend_chain(&wallet, deep_at - 1);
+		wallet.apply_update(Update::default()).await.unwrap();
+		drop(wallet);
+		let broken = with_owner_tag(251);
+		write_owners_key(&store, INPUT_OWNERS_PERSISTENCE_KEY, broken.clone()).await;
+
+		let wallet = new_test_wallet(Arc::clone(&store), true).await;
+		stub_funding_view(&wallet, LdkView::default());
+		extend_chain(&wallet, deep_at);
+		failing.fail_writes.store(true, Ordering::Release);
+		assert_eq!(wallet.sweep_locks_at_start().await, Err(OwnerError::FailStopped));
+		assert_eq!(read_owners_key(&store, INPUT_OWNERS_PERSISTENCE_KEY).await, Some(broken));
+
+		drop(wallet);
+		failing.fail_writes.store(false, Ordering::Release);
+		let wallet = new_test_wallet(Arc::clone(&store), true).await;
 		stub_funding_view(&wallet, LdkView::default());
 		wallet.sweep_locks_at_start().await.unwrap();
-		assert_eq!(wallet.owned_outpoints(), None);
-		assert!(all_locked(&wallet, &[x, leftover]));
+		assert!(all_locked(&wallet, &[x]));
+		assert_eq!(owners_on_record(&store).await.held(), vec![x]);
+		extend_chain(&wallet, deep_at);
+		wallet.retire_owners().await.unwrap();
+		assert!(none_locked(&wallet, &[x]));
+	}
+
+	/// A rebuild cut short at any of its writes ends the same after the next start, and so does
+	/// one run again after a second loss.
+	#[tokio::test]
+	async fn a_rebuild_ends_the_same_after_a_stop_at_any_write_and_when_repeated() {
+		let funding = foreign_funding(9);
+		let mut stopped_at = Vec::new();
+		for writes in 0.. {
+			let failing = FailSwitchStore::new();
+			let store: Arc<DynStore> = Arc::new(DynStoreWrapper(failing.clone()));
+			let wallet = new_test_wallet(Arc::clone(&store), false).await;
+			let live = owner_coin(&wallet, 1, 1);
+			let (held, spent) = (owner_coin(&wallet, 2, 2), owner_coin(&wallet, 3, 3));
+			reserve(&wallet, 1, &[live, held, spent]).await;
+			insert_confirmed_tx(&wallet, tx_spending(&wallet, spent), 4);
+			let deep_at = 4 + ANTI_REORG_DELAY - 1;
+			extend_chain(&wallet, deep_at - 1);
+			wallet.apply_update(Update::default()).await.unwrap();
+			drop(wallet);
+			let round = splice_round(funding, &[live], 1).compute_txid();
+			let view = view_of(1, Some(funding), vec![(Some(round), vec![live])], &[round]);
+
+			let break_record =
+				|| write_owners_key(&store, INPUT_OWNERS_PERSISTENCE_KEY, with_owner_tag(251));
+			break_record().await;
+			remove_owners_key(&store, INPUT_OWNERS_WRITTEN_PERSISTENCE_KEY).await;
+			let (cell, _woken) = FailStopCell::new(None);
+			let wallet =
+				new_test_wallet_stopping_on(Arc::clone(&store), true, Arc::clone(&cell)).await;
+			stub_funding_view(&wallet, view.clone());
+			// The block that makes the spend deep is left pending, so the sweep must write it first.
+			extend_chain(&wallet, deep_at);
+			failing.writes_before_failing.store(writes, Ordering::Release);
+			failing.fail_writes.store(true, Ordering::Release);
+			let swept = wallet.sweep_locks_at_start().await;
+			failing.fail_writes.store(false, Ordering::Release);
+			drop(wallet);
+
+			let stopped = cell.get().map(|stop| stop.operation);
+			if stopped == Some(FailStopOperation::WalletFlush) {
+				let wallet = new_test_wallet(Arc::clone(&store), true).await;
+				stub_funding_view(&wallet, view.clone());
+				wallet.sweep_locks_at_start().await.unwrap();
+				assert!(owners_on_record(&store).await.owned().contains(&spent));
+				assert!(all_locked(&wallet, &[live, held, spent]));
+				break_record().await;
+			}
+
+			for repeated in [false, true] {
+				if repeated {
+					break_record().await;
+				}
+				let wallet = new_test_wallet(Arc::clone(&store), true).await;
+				stub_funding_view(&wallet, view.clone());
+				extend_chain(&wallet, deep_at);
+				for _ in 0..2 {
+					wallet.sweep_locks_at_start().await.unwrap();
+					let owners = owners_on_record(&store).await;
+					assert_eq!(owners.held(), vec![held], "{writes} writes");
+					assert_eq!(owners.round_txids(owner_chan(1)), [round].into());
+					assert_eq!(owners.owned(), [live, held].into());
+					assert_eq!(wallet.owned_outpoints(), Some([live, held].into()));
+					assert!(all_locked(&wallet, &[live, held]));
+					assert!(none_locked(&wallet, &[spent]), "{writes} writes");
+				}
+				let marker = read_owners_key(&store, INPUT_OWNERS_WRITTEN_PERSISTENCE_KEY).await;
+				assert!(marker.is_some());
+			}
+			match stopped {
+				Some(operation) => {
+					assert_eq!(swept, Err(OwnerError::FailStopped));
+					stopped_at.push(operation);
+				},
+				None => {
+					assert_eq!(swept, Ok(()));
+					break;
+				},
+			}
+		}
+		assert_eq!(
+			stopped_at,
+			vec![
+				FailStopOperation::WalletFlush,
+				FailStopOperation::InputOwnersWrite,
+				FailStopOperation::InputOwnersWrite,
+				FailStopOperation::OwnedLockWrite,
+			]
+		);
 	}
 }

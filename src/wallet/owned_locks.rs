@@ -20,8 +20,8 @@ use lightning::chain::channelmonitor::ANTI_REORG_DELAY;
 use lightning::ln::types::ChannelId;
 
 use super::input_owners::{
-	plan_sweep, ChainDepth, FundingView, InputOwners, InputOwnersStore, LdkView, Retirement,
-	SignRefusal, SignedRound, SweepInput,
+	plan_sweep, ChainDepth, FundingView, InputOwners, InputOwnersStore, LdkView, ReadOwners,
+	Retirement, SignRefusal, SignedRound, SweepInput,
 };
 use super::persist::KVStoreWalletPersister;
 use super::Wallet;
@@ -250,6 +250,18 @@ impl Wallet {
 		}
 		memory.copy = OwnersCopy::Readable(after.clone());
 		Ok(())
+	}
+
+	/// Marks that the owners were written, after a write of them.
+	async fn mark_owners_written(&self) -> Result<(), OwnerError> {
+		let armed = self
+			.input_owners
+			.fail_stop
+			.arm_on(FailStopOperation::InputOwnersWrite, FailStopRecord::InputOwners);
+		armed.observe(self.input_owners.store.write_marker().await).map_err(|e| {
+			log_error!(self.logger, "Failed to mark the wallet's input owners as written: {}", e);
+			OwnerError::FailStopped
+		})
 	}
 
 	/// Persists what `persister` holds pending, stopping the node if the write fails or is
@@ -650,22 +662,26 @@ impl Wallet {
 		Ok(package.without(&dropped))
 	}
 
-	/// The start sweep: reads the owners again and settles them and the locks against LDK.
+	/// The start sweep: reads the owners again, rebuilding a lost record, and settles them and the
+	/// locks against LDK.
 	pub(crate) async fn sweep_locks_at_start(&self) -> Result<(), OwnerError> {
 		let _guard = self.lock_owners().await;
 		self.admit()?;
-		let owners = match self.input_owners.store.read().await {
-			Ok(owners) => owners,
-			Err(e) => {
-				log_error!(
-					self.logger,
-					"Keeping every wallet lock: the input owners could not be read: {}",
-					e
-				);
-				self.input_owners.memory.lock().expect("lock").copy = OwnersCopy::Unreadable;
-				return Ok(());
-			},
-		};
+		let locked: Vec<OutPoint> =
+			self.inner.lock().expect("lock").list_locked_outpoints().collect();
+		let ReadOwners { owners, rebuilt, settled } =
+			match self.input_owners.store.read(locked).await {
+				Ok(read) => read,
+				Err(e) => {
+					log_error!(
+						self.logger,
+						"Keeping every wallet lock: the input owners could not be read: {}",
+						e
+					);
+					self.input_owners.memory.lock().expect("lock").copy = OwnersCopy::Unreadable;
+					return Ok(());
+				},
+			};
 		self.input_owners.memory.lock().expect("lock").copy = OwnersCopy::Readable(owners.clone());
 		let Some(view) = self.snapshot() else {
 			log_error!(self.logger, "Keeping every wallet lock: the channel state is unavailable");
@@ -690,8 +706,20 @@ impl Wallet {
 			};
 			plan_sweep(input, &wallet_chain(&locked_wallet))
 		};
-		if let Some(after) = plan.owners.as_ref().filter(|after| **after != owners) {
+		if let Some(after) = plan.owners.as_ref().filter(|after| !settled || **after != owners) {
+			if let Some(lost) = rebuilt {
+				log_error!(
+					self.logger,
+					"Rebuilding the wallet's input owners from its locks: {}. {} outputs may stay locked, as each waits for a transaction spending it to be {} blocks deep",
+					lost,
+					after.held().len(),
+					ANTI_REORG_DELAY
+				);
+			}
 			self.write_owners(&owners, after).await?;
+		}
+		if !settled {
+			self.mark_owners_written().await?;
 		}
 		{
 			let mut locked_wallet = self.inner.lock().expect("lock");

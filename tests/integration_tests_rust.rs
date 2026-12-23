@@ -2229,6 +2229,209 @@ async fn inputs_of_a_splice_lost_across_restart_are_unlocked() {
 	node_b.stop().unwrap();
 }
 
+/// Overwrites the record of who holds the wallet's locks with bytes that do not decode, in the
+/// store of a stopped node.
+async fn break_input_owners_record(store: &TestSyncStore) {
+	KVStore::read(store, "input_owners", "", "input_owners").await.unwrap();
+	KVStore::write(store, "input_owners", "", "input_owners", vec![0xff; 40]).await.unwrap();
+}
+
+/// A node whose lock-owner record is damaged splices in and out again from its next start. The
+/// coin of a splice the restart dropped has no known owner then, and stays locked throughout.
+#[cfg(feature = "chain-esplora")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_node_with_a_broken_owners_record_splices_in_and_out() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let config_a = random_config();
+	let store_a = TestSyncStore::new(config_a.node_config.storage_dir_path.clone().into());
+	let node_a = setup_node_with_store(&chain_source, config_a.clone(), store_a.clone());
+	let node_b = setup_node(&chain_source, random_config());
+	let user_channel_id_a =
+		open_channel_keeping_a_coin(&bitcoind, &electrsd, &node_a, &node_b).await;
+	node_a.disconnect(node_b.node_id()).unwrap();
+	node_a
+		.splice_in(&user_channel_id_a, node_b.node_id(), 300_000, None, None, UserSpliceId(0))
+		.unwrap();
+	let locked = |node: &TestNode| {
+		let unspent = node.onchain_payment().list_unspent().into_iter();
+		unspent.filter(|u| u.is_locked).map(|u| u.outpoint).collect::<Vec<_>>()
+	};
+	let held = locked(&node_a);
+	assert!(!held.is_empty());
+
+	node_a.stop().unwrap();
+	drop(node_a);
+	break_input_owners_record(&store_a).await;
+	let node_a = setup_node_with_store(&chain_source, config_a, store_a);
+	assert_eq!(locked(&node_a), held);
+	let address_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
+	node_a.connect(node_b.node_id(), address_b, true).unwrap();
+
+	let before: Vec<_> =
+		node_a.onchain_payment().list_unspent().into_iter().map(|u| u.outpoint).collect();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![node_a.onchain_payment().new_address().unwrap()],
+		Amount::from_sat(5_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	let mut unspent = node_a.onchain_payment().list_unspent().into_iter().map(|u| u.outpoint);
+	let fresh = unspent.find(|outpoint| !before.contains(outpoint)).expect("the fresh deposit");
+
+	async fn lock_splice(
+		bitcoind: &BitcoinD, electrsd: &ElectrsD, nodes: [&TestNode; 2], splice_id: UserSpliceId,
+	) -> Transaction {
+		let splice_txo = loop {
+			let event = tokio::time::timeout(Duration::from_secs(60), nodes[0].next_event_async())
+				.await
+				.expect("SpliceNegotiated within 60s");
+			nodes[0].event_handled().unwrap();
+			match event {
+				Event::SpliceNegotiated { new_funding_txo, user_splice_id, .. }
+					if user_splice_id == Some(splice_id) =>
+				{
+					break new_funding_txo
+				},
+				Event::SpliceNegotiationFailed { user_splice_id, .. } => {
+					assert_eq!(user_splice_id, Some(UserSpliceId(0)))
+				},
+				Event::ChannelReady { .. } => {},
+				event => panic!("unexpected event {event:?}"),
+			}
+		};
+		let splice_tx = wait_for_transaction(bitcoind, electrsd, splice_txo.txid).await;
+		generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+		for node in nodes {
+			node.sync_wallets().unwrap();
+		}
+		let funding_txid =
+			|| nodes[0].list_channels().first().and_then(|c| c.funding_txo).map(|txo| txo.txid);
+		for _ in 0..60 {
+			if funding_txid() == Some(splice_txo.txid) {
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(500)).await;
+		}
+		assert_eq!(funding_txid(), Some(splice_txo.txid));
+		splice_tx
+	}
+
+	node_a
+		.splice_in(&user_channel_id_a, node_b.node_id(), 3_000_000, None, None, UserSpliceId(1))
+		.unwrap();
+	let splice_in = lock_splice(&bitcoind, &electrsd, [&node_a, &node_b], UserSpliceId(1)).await;
+	let spent: Vec<_> = splice_in.input.iter().map(|input| input.previous_output).collect();
+	assert!(spent.contains(&fresh));
+	assert!(held.iter().all(|outpoint| !spent.contains(outpoint)));
+	assert_eq!(locked(&node_a), held);
+
+	let address = node_b.onchain_payment().new_address().unwrap();
+	node_a
+		.splice_out(
+			&user_channel_id_a,
+			node_b.node_id(),
+			&address,
+			100_000,
+			None,
+			None,
+			UserSpliceId(2),
+		)
+		.unwrap();
+	lock_splice(&bitcoind, &electrsd, [&node_a, &node_b], UserSpliceId(2)).await;
+	assert_eq!(locked(&node_a), held);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+/// Whether the store of a node lists `outpoint` as held by an owner, and as locked.
+async fn owned_and_locked(store: &TestSyncStore, outpoint: bitcoin::OutPoint) -> (bool, bool) {
+	let encoded = lightning::util::ser::Writeable::encode(&outpoint);
+	let lists = |record: Vec<u8>| record.windows(encoded.len()).any(|window| window == encoded);
+	let owners = KVStore::read(store, "input_owners", "", "input_owners").await.unwrap();
+	let locks = KVStore::read(store, "bdk_wallet", "", "locked_outpoints").await.unwrap();
+	(lists(owners), lists(locks))
+}
+
+/// A pending splice whose owner was lost with the record bumps its fee after the rebuild, and
+/// nothing owns or locks its coins once the bump is deep.
+#[cfg(feature = "chain-esplora")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_pending_splice_bumps_its_fee_after_its_owners_record_broke() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd_for_splice_rbf();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let config_a = random_config();
+	let store_a = TestSyncStore::new(config_a.node_config.storage_dir_path.clone().into());
+	let node_a = setup_node_with_store(&chain_source, config_a.clone(), store_a.clone());
+	let node_b = setup_node(&chain_source, random_config());
+	let user_channel_id_a =
+		open_channel_keeping_a_coin(&bitcoind, &electrsd, &node_a, &node_b).await;
+	let funding_txo = node_a.list_channels().remove(0).funding_txo;
+	node_a
+		.splice_in(&user_channel_id_a, node_b.node_id(), 300_000, None, None, UserSpliceId(0))
+		.unwrap();
+	let splice_txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
+	let splice_tx = wait_for_transaction(&bitcoind, &electrsd, splice_txo.txid).await;
+	let coins: Vec<_> = splice_tx
+		.input
+		.iter()
+		.map(|input| input.previous_output)
+		.filter(|outpoint| Some(*outpoint) != funding_txo)
+		.collect();
+	assert!(!coins.is_empty());
+
+	node_a.stop().unwrap();
+	drop(node_a);
+	break_input_owners_record(&store_a).await;
+	let node_a = setup_node_with_store(&chain_source, config_a.clone(), store_a.clone());
+	for coin in &coins {
+		assert_eq!(owned_and_locked(&store_a, *coin).await, (true, true));
+	}
+	let peer_usable = || node_a.list_channels().first().is_some_and(|c| c.is_usable);
+	for _ in 0..60 {
+		if peer_usable() {
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(500)).await;
+	}
+	node_a
+		.bump_channel_funding_fee(&user_channel_id_a, node_b.node_id(), None, None, None)
+		.unwrap();
+	let bump_txo = expect_splice_negotiated_event!(node_a, node_b.node_id());
+	assert_ne!(bump_txo, splice_txo);
+	wait_for_tx(&electrsd.client, bump_txo.txid).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 5).await;
+	node_a.sync_wallets().unwrap();
+	for coin in &coins {
+		assert_eq!(owned_and_locked(&store_a, *coin).await, (true, true));
+	}
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+
+	let freed = async {
+		for coin in &coins {
+			while owned_and_locked(&store_a, *coin).await != (false, false) {
+				tokio::time::sleep(Duration::from_millis(100)).await;
+			}
+		}
+	};
+	tokio::time::timeout(Duration::from_secs(60), freed).await.expect("the coins are freed");
+	node_a.stop().unwrap();
+	drop(node_a);
+	let node_a = setup_node_with_store(&chain_source, config_a, store_a.clone());
+	for coin in &coins {
+		assert_eq!(owned_and_locked(&store_a, *coin).await, (false, false));
+	}
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
 /// A node with no owners on record and an outbound channel awaiting confirmation without a record
 /// of the inputs its funding spends cannot tell that channel's locks from leftovers, and keeps
 /// every lock when it starts, that of a splice LDK dropped across the restart included. Pinned to
@@ -2262,7 +2465,10 @@ async fn locks_are_kept_across_restart_while_a_pending_funding_has_no_recorded_i
 	for key in facts_keys {
 		KVStore::remove(&store_a, "channel_tx_facts", "", &key, false).await.unwrap();
 	}
-	KVStore::remove(&store_a, "input_owners", "", "input_owners", false).await.unwrap();
+	// Without its marker, a missing record reads as one that was never written.
+	for key in ["input_owners", "input_owners_written"] {
+		KVStore::remove(&store_a, "input_owners", "", key, false).await.unwrap();
+	}
 	let node_a = setup_node_with_store(&chain_source, config_a, store_a);
 
 	assert_eq!(
@@ -6086,6 +6292,17 @@ async fn a_send_cannot_spend_a_broadcast_rounds_change_before_a_sync_sees_the_ro
 /// A locked inbound splice a lagging sync evicted keeps its inputs locked across a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_restart_keeps_the_inputs_of_a_locked_splice_a_lagging_sync_evicted_locked() {
+	do_test_a_restart_keeps_an_evicted_locked_splices_inputs(false).await;
+}
+
+/// The same splice, when the restart also finds the record of who holds the locks broken: nothing
+/// LDK lists names its inputs any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_promoted_unconfirmed_splice_keeps_its_inputs_through_a_rebuild() {
+	do_test_a_restart_keeps_an_evicted_locked_splices_inputs(true).await;
+}
+
+async fn do_test_a_restart_keeps_an_evicted_locked_splices_inputs(break_record: bool) {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let esplora = SplitEsplora::start(&electrsd);
 	let mut config_a = random_config();
@@ -6146,6 +6363,9 @@ async fn a_restart_keeps_the_inputs_of_a_locked_splice_a_lagging_sync_evicted_lo
 
 	node_b.stop().unwrap();
 	drop(node_b);
+	if break_record {
+		break_input_owners_record(&store_b).await;
+	}
 	let node_b = setup_node_on_esplora_url(&electrsd, esplora.url.clone(), config_b, store_b);
 
 	assert!(listed(&node_b).expect("the evicted round's deposit").is_locked);

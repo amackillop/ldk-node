@@ -135,6 +135,8 @@ pub(crate) const BDK_WALLET_ADDRESS_POOL_KEY: &str = "address_pool";
 pub(crate) const INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE: &str = "input_owners";
 pub(crate) const INPUT_OWNERS_PERSISTENCE_SECONDARY_NAMESPACE: &str = "";
 pub(crate) const INPUT_OWNERS_PERSISTENCE_KEY: &str = "input_owners";
+/// Present once the record above was written, whatever its value.
+pub(crate) const INPUT_OWNERS_WRITTEN_PERSISTENCE_KEY: &str = "input_owners_written";
 
 /// [`StaticInvoice`]s will be persisted under this key.
 ///

@@ -2256,10 +2256,14 @@ fn build_with_store_internal(
 
 	let (fail_stop, fail_stop_woken) = FailStopCell::new(fail_stop_handler);
 	let input_owners_store = InputOwnersStore::new(Arc::clone(&kv_store));
-	let input_owners = runtime.block_on(input_owners_store.read()).map_err(|e| {
-		// Every lock is kept and no owner is written until a start reads the record.
-		log_error!(logger, "Failed to read the wallet's input owners: {}", e);
-	});
+	let locked_outputs: Vec<_> = bdk_wallet.list_locked_outpoints().collect();
+	let input_owners = runtime
+		.block_on(input_owners_store.read(locked_outputs))
+		.map(|read| read.owners)
+		.map_err(|e| {
+			// Every lock is kept and no owner is written until a start reads the record.
+			log_error!(logger, "Failed to read the wallet's input owners: {}", e);
+		});
 
 	let wallet = Arc::new(Wallet::new(
 		bdk_wallet,

@@ -8,7 +8,8 @@
 //! Who holds each lock the on-chain wallet takes on an output it hands to LDK.
 //!
 //! The wallet locks the outputs a channel funding transaction or a splice contribution spends, so
-//! that no other selection spends them while that transaction can still confirm. An output an
+//! that no other selection spends them while that transaction can still confirm, except the one
+//! that pays for a force-close: bumping an anchor may take a locked output. An output an
 //! owner lists stays locked, and is unlocked only once no owner lists it. An owner retires only on
 //! evidence that its transaction can no longer confirm or that its outputs are spent for good;
 //! when that is unclear, it stays.
@@ -29,29 +30,39 @@
 //! - 3, an open: unattempted, once LDK lists no channel for it; attempted, once its channel's
 //!   funding is another transaction LDK counts deep.
 //!
+//! A record that is lost, or that this version cannot decode, is rebuilt from the wallet's locks:
+//! each locked output gets an owner of its own, [`Owner::Unattributed`]. That owner retires by
+//! rule 1 alone. A round the start sweep adopts becomes a second owner of the output and may be
+//! signed or replaced, but its end frees nothing, as the lost record may have named an earlier
+//! round that can still confirm.
+//!
 //! The start sweep: (1) read the owners, (2) reconcile reservations and adopt as a round every
 //! candidate with a txid and inputs of this node, (3) retire by every rule, (4) lock what an owner
 //! lists, (5) unlock what no owner, unnegotiated candidate or recorded outbound funding holds,
 //! unless an unconfirmed outbound funding has no recorded inputs or a record cannot be read,
-//! (6) write the owners and then the locks.
+//! (6) write the owners, the marker that they were written if it is missing, and then the locks.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use bitcoin::{OutPoint, Txid};
 use lightning::chain::channelmonitor::ANTI_REORG_DELAY;
+use lightning::ln::msgs::DecodeError;
 use lightning::ln::types::ChannelId;
 use lightning::util::ser::{Readable, Writeable};
 use lightning::{impl_writeable_tlv_based, impl_writeable_tlv_based_enum};
 
 use crate::io::{
 	INPUT_OWNERS_PERSISTENCE_KEY, INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE,
-	INPUT_OWNERS_PERSISTENCE_SECONDARY_NAMESPACE,
+	INPUT_OWNERS_PERSISTENCE_SECONDARY_NAMESPACE, INPUT_OWNERS_WRITTEN_PERSISTENCE_KEY,
 };
 use crate::types::{ChainMonitor, ChannelManager, DynStore};
 use crate::wallet::tracked_splice_rounds;
 
 /// One holder of wallet output locks.
+///
+/// A version that does not know a variant rebuilds the record from the locks alone, so no variant
+/// may mean more than that its outputs are locked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Owner {
 	/// Outputs handed, or about to be handed, to LDK for a splice of the channel, not yet signed.
@@ -74,11 +85,17 @@ pub(crate) enum Owner {
 		/// Set before the node first hands the transaction to its chain source.
 		broadcast_attempted: bool,
 	},
+	/// An output found locked when the record was rebuilt. What locked it is unknown, so a signed
+	/// transaction may still spend it.
+	Unattributed { input: OutPoint },
 }
 
-// Fork-private numbers: the variants take 253 to 255 and every field 1_000_002 and up. The enum
+// Fork-private numbers: the variants take 252 to 255 and every field 1_000_002 and up. The enum
 // is not upgradable, so an unknown owner fails the read rather than being skipped.
 impl_writeable_tlv_based_enum!(Owner,
+	(252, Unattributed) => {
+		(1_000_002, input, required),
+	},
 	(253, Reservation) => {
 		(1_000_002, channel_id, required),
 		(1_000_004, inputs, required_vec),
@@ -104,6 +121,7 @@ impl Owner {
 			Owner::Open { inputs, .. }
 			| Owner::Reservation { inputs, .. }
 			| Owner::Round { inputs, .. } => inputs,
+			Owner::Unattributed { input } => std::slice::from_ref(input),
 		}
 	}
 
@@ -142,7 +160,8 @@ pub(crate) struct SignedRound {
 /// Why a round may not be signed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SignRefusal {
-	/// Another channel's splice or a channel open owns `outpoint`.
+	/// Another channel's splice or a channel open owns `outpoint`, or its holder is unknown and
+	/// the round neither is nor replaces one on record that spends it.
 	OwnedElsewhere { outpoint: OutPoint },
 	/// A transaction canonical in the wallet's view, other than a round of this channel, spends
 	/// `outpoint`.
@@ -156,6 +175,22 @@ pub(crate) enum SignRefusal {
 impl InputOwners {
 	pub(crate) fn owned(&self) -> HashSet<OutPoint> {
 		self.owners.iter().flat_map(|owner| owner.inputs().iter().copied()).collect()
+	}
+
+	/// One [`Owner::Unattributed`] for each of `locked`.
+	fn rebuilt(locked: impl IntoIterator<Item = OutPoint>) -> Self {
+		let mut locked: Vec<OutPoint> = locked.into_iter().collect();
+		locked.sort();
+		Self { owners: locked.into_iter().map(|input| Owner::Unattributed { input }).collect() }
+	}
+
+	/// The outputs with no owner but an [`Owner::Unattributed`].
+	pub(crate) fn held(&self) -> Vec<OutPoint> {
+		let (unattributed, known): (Vec<&Owner>, Vec<&Owner>) =
+			self.owners.iter().partition(|owner| matches!(owner, Owner::Unattributed { .. }));
+		let known: HashSet<&OutPoint> = known.into_iter().flat_map(Owner::inputs).collect();
+		let held = unattributed.into_iter().flat_map(Owner::inputs);
+		held.filter(|input| !known.contains(input)).copied().collect()
 	}
 
 	#[cfg(test)]
@@ -247,16 +282,26 @@ impl InputOwners {
 
 	/// S: records `round`, taking its inputs out of the channel's reservation. A round already on
 	/// record gains any of the inputs it lacks. Refused if another channel's splice or an open owns
-	/// an input, or if the round is on record for another channel or previous funding.
+	/// an input, if an input's holder is unknown and no round on record of the same previous
+	/// funding spends it, or if the round is on record for another channel or previous
+	/// funding.
 	pub(crate) fn sign(mut self, round: SignedRound) -> Result<Self, SignRefusal> {
 		if round.inputs.is_empty() {
 			return Ok(self);
 		}
+		// Only rounds of one channel share a previous funding, and at most one of them can confirm.
+		let spent_by_replaced = |input: &OutPoint| {
+			self.owners.iter().any(|owner| {
+				matches!(owner, Owner::Round { prev_funding, inputs, .. }
+					if *prev_funding == round.prev_funding && inputs.contains(input))
+			})
+		};
 		let foreign = |owner: &Owner| match owner {
 			Owner::Reservation { channel_id, .. } | Owner::Round { channel_id, .. } => {
 				*channel_id != round.channel_id
 			},
 			Owner::Open { .. } => true,
+			Owner::Unattributed { input } => !spent_by_replaced(input),
 		};
 		if let Some(outpoint) = round.inputs.iter().find(|input| {
 			self.owners.iter().any(|owner| foreign(owner) && owner.inputs().contains(input))
@@ -379,7 +424,9 @@ impl InputOwners {
 	}
 
 	/// Sweep step 2: makes every candidate LDK lists with a txid and with inputs of this node a
-	/// round on record, and adds to a round on record the candidate's inputs it lacks.
+	/// round on record, and adds to a round on record the candidate's inputs it lacks. An
+	/// [`Owner::Unattributed`] of such an input stays: LDK forgets a round that lost to a promotion,
+	/// though a reorg can revive it, and a later round LDK lists may reuse its inputs.
 	pub(crate) fn adopt_candidates(mut self, ldk: &LdkView) -> Self {
 		for channel in &ldk.channels {
 			let Some(funding) = channel.funding else { continue };
@@ -443,7 +490,9 @@ fn retires(
 ) -> bool {
 	match (scope, ldk, owner) {
 		(Retirement::None, ..) | (_, _, Owner::Reservation { .. }) => false,
-		(Retirement::All, None, _) => spent_for_good(owner, chain),
+		(Retirement::All, None, _) | (Retirement::All, Some(_), Owner::Unattributed { .. }) => {
+			spent_for_good(owner, chain)
+		},
 		(Retirement::All, Some(ldk), Owner::Round { .. }) => {
 			spent_for_good(owner, chain) || round_cannot_confirm(owner, ldk, chain)
 		},
@@ -483,7 +532,7 @@ fn open_absent(open: &Owner, ldk: &LdkView) -> bool {
 fn spent_for_good(owner: &Owner, chain: &impl ChainDepth) -> bool {
 	let own = match owner {
 		Owner::Open { txid, .. } | Owner::Round { txid, .. } => Some(txid),
-		Owner::Reservation { .. } => None,
+		Owner::Reservation { .. } | Owner::Unattributed { .. } => None,
 	};
 	own.is_some_and(|txid| chain.is_deep(txid))
 		|| owner.inputs().iter().any(|input| chain.spent_deep(input))
@@ -754,7 +803,74 @@ pub(crate) fn sample_monitor(monitor: &impl MonitorReads) -> Option<LdkMonitor> 
 	(monitor.funding() == funding).then_some(LdkMonitor { funding, watched })
 }
 
-/// The durable copy of [`InputOwners`], one key rewritten whole on every change.
+/// Why the record of the owners had to be rebuilt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LostRecord {
+	/// The store holds no record, but its marker says that one was written.
+	Deleted,
+	/// The record's `len` bytes are damaged or name an owner this version does not know.
+	Undecodable { error: DecodeError, len: usize },
+	/// The store holds a record it could not decrypt or decode.
+	Unreadable { message: String },
+}
+
+impl std::fmt::Display for LostRecord {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			LostRecord::Deleted => f.write_str("the record was deleted"),
+			LostRecord::Undecodable { error, len } => {
+				write!(f, "the record of {} bytes does not decode: {:?}", len, error)
+			},
+			LostRecord::Unreadable { message } => {
+				write!(f, "the store could not decode the record: {}", message)
+			},
+		}
+	}
+}
+
+/// What the store holds under a key.
+#[derive(Debug, PartialEq, Eq)]
+enum StoredValue {
+	Absent,
+	Bytes(Vec<u8>),
+	/// A value the store itself could not decrypt or decode.
+	Unreadable {
+		message: String,
+	},
+}
+
+/// The owners as a read of the store gives them.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ReadOwners {
+	pub owners: InputOwners,
+	/// Why `owners` is rebuilt from the locks, if it is.
+	pub rebuilt: Option<LostRecord>,
+	/// Whether the store holds `owners` and the marker that they were written.
+	pub settled: bool,
+}
+
+/// The owners `record` holds, or one per output of `locked` if it was lost. A record missing
+/// without its marker was never written: `locked` is then left unowned, as the versions that kept
+/// no record left it.
+fn resolve_read(
+	record: StoredValue, marked: bool, locked: impl IntoIterator<Item = OutPoint>,
+) -> ReadOwners {
+	let lost = match record {
+		StoredValue::Absent if !marked => {
+			return ReadOwners { owners: InputOwners::default(), rebuilt: None, settled: false };
+		},
+		StoredValue::Absent => LostRecord::Deleted,
+		StoredValue::Bytes(bytes) => match InputOwners::read(&mut &bytes[..]) {
+			Ok(owners) => return ReadOwners { owners, rebuilt: None, settled: marked },
+			Err(error) => LostRecord::Undecodable { error, len: bytes.len() },
+		},
+		StoredValue::Unreadable { message } => LostRecord::Unreadable { message },
+	};
+	ReadOwners { owners: InputOwners::rebuilt(locked), rebuilt: Some(lost), settled: false }
+}
+
+/// The durable copy of [`InputOwners`], one key rewritten whole on every change, and beside it a
+/// marker that the key was written, which tells a deleted record from one that never was.
 pub(crate) struct InputOwnersStore {
 	kv_store: Arc<DynStore>,
 }
@@ -764,38 +880,59 @@ impl InputOwnersStore {
 		Self { kv_store }
 	}
 
-	/// The owners on record, empty if none were ever written.
-	pub(crate) async fn read(&self) -> Result<InputOwners, lightning::io::Error> {
+	/// The owners on record, rebuilt from the outputs of `locked` if the record was lost.
+	pub(crate) async fn read(
+		&self, locked: impl IntoIterator<Item = OutPoint>,
+	) -> Result<ReadOwners, lightning::io::Error> {
+		let record = self.read_value(INPUT_OWNERS_PERSISTENCE_KEY).await?;
+		let marker = self.read_value(INPUT_OWNERS_WRITTEN_PERSISTENCE_KEY).await?;
+		Ok(resolve_read(record, marker != StoredValue::Absent, locked))
+	}
+
+	async fn read_value(&self, key: &str) -> Result<StoredValue, lightning::io::Error> {
 		match lightning::util::persist::KVStore::read(
 			&*self.kv_store,
 			INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE,
 			INPUT_OWNERS_PERSISTENCE_SECONDARY_NAMESPACE,
-			INPUT_OWNERS_PERSISTENCE_KEY,
+			key,
 		)
 		.await
 		{
-			Ok(bytes) => InputOwners::read(&mut &bytes[..]).map_err(|e| {
-				lightning::io::Error::new(lightning::io::ErrorKind::InvalidData, format!("{:?}", e))
-			}),
-			Err(e) if e.kind() == lightning::io::ErrorKind::NotFound => Ok(InputOwners::default()),
-			Err(e) => Err(e),
+			Ok(bytes) => Ok(StoredValue::Bytes(bytes)),
+			Err(e) => match e.kind() {
+				lightning::io::ErrorKind::NotFound => Ok(StoredValue::Absent),
+				lightning::io::ErrorKind::InvalidData => {
+					Ok(StoredValue::Unreadable { message: e.to_string() })
+				},
+				kind => Err(lightning::io::Error::new(kind, format!("reading {}: {}", key, e))),
+			},
 		}
 	}
 
 	pub(crate) async fn write(&self, owners: &InputOwners) -> Result<(), lightning::io::Error> {
+		self.write_value(INPUT_OWNERS_PERSISTENCE_KEY, owners.encode()).await
+	}
+
+	/// Marks the record as written. Only after a write of it, or a store that never held a record
+	/// would look like one that lost it.
+	pub(crate) async fn write_marker(&self) -> Result<(), lightning::io::Error> {
+		self.write_value(INPUT_OWNERS_WRITTEN_PERSISTENCE_KEY, vec![1]).await
+	}
+
+	async fn write_value(&self, key: &str, value: Vec<u8>) -> Result<(), lightning::io::Error> {
 		lightning::util::persist::KVStore::write(
 			&*self.kv_store,
 			INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE,
 			INPUT_OWNERS_PERSISTENCE_SECONDARY_NAMESPACE,
-			INPUT_OWNERS_PERSISTENCE_KEY,
-			owners.encode(),
+			key,
+			value,
 		)
 		.await
 	}
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use bitcoin::hashes::Hash;
 
 	use super::*;
@@ -880,15 +1017,16 @@ mod tests {
 			.promote(chan(2), txid(20))
 			.open(7, txid(30), vec![op(3)])
 			.mark_broadcast(&[txid(30)].into());
+		let owners = with_unattributed(owners, &[op(4)]);
 		let bytes = owners.encode();
 		assert_eq!(InputOwners::read(&mut &bytes[..]).unwrap(), owners);
 
 		// At 9eddac4ff an upgradable reader skips an unknown odd variant (ser_macros.rs 1477), and
 		// a skipped owner's coins would look unowned.
-		for tag in [251, 252] {
+		for tag in [250, 251] {
 			assert_eq!(
 				InputOwners::read(&mut &with_owner_tag(tag)[..]),
-				Err(lightning::ln::msgs::DecodeError::UnknownRequiredFeature)
+				Err(DecodeError::UnknownRequiredFeature)
 			);
 		}
 	}
@@ -900,6 +1038,146 @@ mod tests {
 		let at = bytes.windows(variant.len()).position(|window| window == variant).unwrap();
 		bytes[at] = tag;
 		bytes
+	}
+
+	/// `owners` and an [`Owner::Unattributed`] for each of `inputs`.
+	fn with_unattributed(owners: InputOwners, inputs: &[OutPoint]) -> InputOwners {
+		let rebuilt = InputOwners::rebuilt(inputs.iter().copied());
+		InputOwners { owners: [owners.owners(), rebuilt.owners()].concat() }
+	}
+
+	/// Damage, truncation and an owner from a later version cost what the owners were, not the
+	/// locks, whether or not the marker is there.
+	#[test]
+	fn an_undecodable_record_leaves_every_locked_output_unattributed() {
+		let good = round_of(1, 10, &[op(1)], op(9)).encode();
+		let undecodable = [
+			(Vec::new(), DecodeError::ShortRead),
+			(good[..good.len() - 1].to_vec(), DecodeError::ShortRead),
+			(with_owner_tag(251), DecodeError::UnknownRequiredFeature),
+		];
+		for (bytes, error) in undecodable {
+			for marked in [false, true] {
+				let len = bytes.len();
+				let read = resolve_read(StoredValue::Bytes(bytes.clone()), marked, [op(2), op(1)]);
+				assert_eq!(
+					read,
+					ReadOwners {
+						owners: InputOwners {
+							owners: vec![
+								Owner::Unattributed { input: op(1) },
+								Owner::Unattributed { input: op(2) },
+							]
+						},
+						rebuilt: Some(LostRecord::Undecodable { error: error.clone(), len }),
+						settled: false,
+					}
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn a_missing_record_is_lost_only_beside_its_marker() {
+		let deleted = resolve_read(StoredValue::Absent, true, [op(1)]);
+		assert_eq!(deleted.owners.held(), vec![op(1)]);
+		assert_eq!(deleted.rebuilt, Some(LostRecord::Deleted));
+
+		let never_written = resolve_read(StoredValue::Absent, false, [op(1)]);
+		assert_eq!(
+			never_written,
+			ReadOwners { owners: InputOwners::default(), rebuilt: None, settled: false }
+		);
+	}
+
+	#[test]
+	fn a_record_decides_the_owners_whether_or_not_it_is_marked() {
+		let owners = round_of(1, 10, &[op(1)], op(9));
+		for marked in [false, true] {
+			let read = resolve_read(StoredValue::Bytes(owners.encode()), marked, [op(1), op(2)]);
+			assert_eq!(read, ReadOwners { owners: owners.clone(), rebuilt: None, settled: marked });
+		}
+	}
+
+	/// A coin of a round LDK lists, awaiting signatures, broadcast or bumped, belongs to that round
+	/// again beside its unknown holder. One LDK names in no transaction has only the latter.
+	#[test]
+	fn the_sweep_adds_a_candidates_round_to_its_unattributed_coins() {
+		let mut listed = channel(1, op(9), 6);
+		listed.tracked_rounds = [txid(9), txid(10), txid(11)].into();
+		listed.candidates = vec![
+			LdkCandidate { txid: Some(txid(10)), inputs: vec![op(1)] },
+			LdkCandidate { txid: Some(txid(11)), inputs: vec![op(1), op(2)] },
+			LdkCandidate { txid: None, inputs: vec![op(3)] },
+		];
+		let ldk = view(vec![listed], vec![(chan(1), op(9), vec![])]);
+		let locked = [op(1), op(2), op(3), op(4)];
+		let sweep = |owners| {
+			plan_sweep(sweep_input(Some(owners), &locked, &ldk, Some(&[])), &Chain::default())
+		};
+		let plan = sweep(InputOwners::rebuilt(locked));
+		let owners = plan.owners.unwrap();
+		assert_eq!(owners.held(), vec![op(3), op(4)]);
+		let bumped =
+			round_of(1, 10, &[op(1)], op(9)).sign(signed(1, 11, &[op(1), op(2)], op(9))).unwrap();
+		assert_eq!(owners.owners()[..4], *InputOwners::rebuilt(locked).owners());
+		assert_eq!(owners.owners()[4..], *bumped.owners());
+		assert!(plan.lock.is_empty() && plan.unlock.is_empty());
+
+		let again = sweep(owners.clone());
+		assert_eq!(again.owners, Some(owners));
+		assert!(again.lock.is_empty() && again.unlock.is_empty());
+	}
+
+	/// Whatever LDK no longer shows, only a deep spend frees a coin whose holder is unknown, and
+	/// only that coin.
+	#[test]
+	fn an_unattributed_output_is_held_until_its_own_spend_is_deep() {
+		let owners = InputOwners::rebuilt([op(1), op(2)]);
+		let at_rest = view(vec![channel(1, op(9), 6)], vec![(chan(1), op(9), vec![])]);
+		let unknown = Chain { deep: [txid(9), txid(10)].into(), ..Default::default() };
+		for ldk in [Some(&at_rest), Some(&LdkView::default()), None] {
+			for scope in [
+				Retirement::All,
+				Retirement::AbsentOpens,
+				Retirement::None,
+				Retirement::Unwatched(chan(1)),
+			] {
+				assert_eq!(owners.clone().retire(&scope, ldk, &unknown), owners);
+			}
+			let spent = Chain { spent: [op(1)].into(), ..Default::default() };
+			let left = owners.clone().retire(&Retirement::All, ldk, &spent);
+			assert_eq!(left.held(), vec![op(2)]);
+		}
+		let input = sweep_input(Some(owners.clone()), &[op(1), op(2)], &at_rest, Some(&[]));
+		let plan = plan_sweep(input, &unknown);
+		assert_eq!(plan, SweepPlan { owners: Some(owners), ..Default::default() });
+	}
+
+	/// A coin whose holder is unknown may go into the round on record that spends it and into that
+	/// round's replacements, and into nothing else.
+	#[test]
+	fn only_a_round_on_record_or_its_replacement_may_spend_an_unattributed_output() {
+		let owners = with_unattributed(round_of(1, 10, &[op(1)], op(9)), &[op(1), op(2)]);
+		for round in [10, 11] {
+			let after = owners.clone().sign(signed(1, round, &[op(1), op(3)], op(9))).unwrap();
+			assert!(after.owners().contains(&Owner::Unattributed { input: op(1) }));
+			assert!(after.round_txids(chan(1)).contains(&txid(round)));
+		}
+		let refused = |round, outpoint| {
+			let refusal = SignRefusal::OwnedElsewhere { outpoint };
+			assert_eq!(owners.clone().sign(round), Err(refusal));
+		};
+		// A coin the round on record does not spend.
+		refused(signed(1, 11, &[op(1), op(2)], op(9)), op(2));
+		// A splice of a later funding, and one of another channel.
+		refused(signed(1, 11, &[op(1)], op(8)), op(1));
+		refused(signed(2, 20, &[op(1)], op(9)), op(1));
+		let alone = with_unattributed(InputOwners::default(), &[op(1)]);
+		assert_eq!(
+			alone.sign(signed(1, 10, &[op(1)], op(9))),
+			Err(SignRefusal::OwnedElsewhere { outpoint: op(1) })
+		);
 	}
 
 	#[test]

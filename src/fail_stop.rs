@@ -29,7 +29,8 @@ pub enum FailStopOperation {
 	IndexRemoval,
 	/// The write of a reservation's index entry, before its record.
 	IndexWrite,
-	/// The write of the wallet's record of which owner holds each locked output.
+	/// The write of the wallet's record of which owner holds each locked output, or of the marker
+	/// that it was written.
 	InputOwnersWrite,
 	/// The write of the wallet's output locks that an owner change or a signed splice round moved.
 	OwnedLockWrite,
