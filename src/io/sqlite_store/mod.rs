@@ -15,8 +15,9 @@ use std::fs::OpenOptions;
 use std::future::Future;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+use std::panic::{catch_unwind, AssertUnwindSafe, RefUnwindSafe, UnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use lightning::io;
@@ -25,8 +26,10 @@ use lightning::util::persist::{
 };
 use lightning_types::string::PrintableString;
 use sqlite_thin::{named_params, Connection, DatabaseName};
+use tokio::task::JoinHandle;
 
 use crate::io::utils::{check_namespace_key_validity, create_dir_all_private};
+use crate::logger::{log_debug, log_error, LdkLogger, Logger};
 use crate::runtime::StoreRuntime;
 
 mod migrations;
@@ -176,6 +179,7 @@ pub struct SqliteStore {
 	// Version counter to ensure that writes are applied in the correct order. It is assumed that read and list
 	// operations aren't sensitive to the order of execution.
 	next_write_version: AtomicU64,
+	logger: Arc<Logger>,
 }
 
 impl SqliteStore {
@@ -198,7 +202,14 @@ impl SqliteStore {
 		let internal_runtime = Arc::new(StoreRuntime::new("ldk-node-sqlite-runtime", 2, "SQLite")?);
 
 		let next_write_version = AtomicU64::new(1);
-		Ok(Self { inner, internal_runtime, next_write_version })
+		let logger = Arc::new(Logger::new_log_facade());
+		Ok(Self { inner, internal_runtime, next_write_version, logger })
+	}
+
+	/// Has the store log to `logger` instead of the `log` facade.
+	pub(crate) fn with_logger(mut self, logger: Arc<Logger>) -> Self {
+		self.logger = logger;
+		self
 	}
 
 	fn build_locking_key(
@@ -220,9 +231,52 @@ impl SqliteStore {
 		(inner_lock_ref, version)
 	}
 
+	/// Queues a removal for the next batch, and starts a task to run it if there is none.
+	fn queue_lazy_removal(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+	) -> io::Result<()> {
+		check_namespace_key_validity(primary_namespace, secondary_namespace, Some(key), "remove")?;
+		let locking_key = self.build_locking_key(primary_namespace, secondary_namespace, key);
+
+		let mut lazy_removals = self.inner.lazy_removals.lock().expect("lock");
+		let is_idle = lazy_removals.is_none();
+		// The version is taken with the queue locked, so an entry replaced here is always an older one. Its lock
+		// reference must also go before the queue is unlocked, or the batch counts it and keeps the key's lock.
+		let (inner_lock_ref, version) = self.get_new_version_and_lock_ref(locking_key.clone());
+		let removal = LazyRemoval {
+			primary_namespace: primary_namespace.to_string(),
+			secondary_namespace: secondary_namespace.to_string(),
+			key: key.to_string(),
+			inner_lock_ref,
+			version,
+		};
+		drop(lazy_removals.get_or_insert_with(HashMap::new).insert(locking_key, removal));
+		drop(lazy_removals);
+
+		if is_idle {
+			let inner = Arc::clone(&self.inner);
+			let logger = Arc::clone(&self.logger);
+			self.internal_runtime.handle().spawn_blocking(move || inner.run_lazy_removals(logger));
+		}
+		Ok(())
+	}
+
 	/// Returns the data directory.
 	pub fn get_data_dir(&self) -> PathBuf {
 		self.inner.data_dir.clone()
+	}
+}
+
+// The logger may hold a caller's `LogWriter`, which opts out of both. Nothing in the store depends on its state.
+impl RefUnwindSafe for SqliteStore {}
+impl UnwindSafe for SqliteStore {}
+
+impl Drop for SqliteStore {
+	fn drop(&mut self) {
+		// A store opened next on the same file has versions of its own, so a removal of ours that ran after its
+		// writes could delete them. Once we had the connection, a batch has either ended or sees the flag.
+		self.inner.is_closed.store(true, Ordering::Relaxed);
+		drop(self.inner.connection.lock());
 	}
 }
 
@@ -278,31 +332,43 @@ impl KVStore for SqliteStore {
 	}
 
 	fn remove(
-		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, _lazy: bool,
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
 	) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
-		let locking_key = self.build_locking_key(primary_namespace, secondary_namespace, key);
-		let (inner_lock_ref, version) = self.get_new_version_and_lock_ref(locking_key.clone());
-		let primary_namespace = primary_namespace.to_string();
-		let secondary_namespace = secondary_namespace.to_string();
-		let key = key.to_string();
-		let inner = Arc::clone(&self.inner);
+		enum Removal {
+			Queued(io::Result<()>),
+			Running(JoinHandle<io::Result<()>>),
+		}
+
 		let runtime = Arc::clone(&self.internal_runtime);
-		let fut = runtime.handle().spawn_blocking(move || {
-			inner.remove_internal(
-				inner_lock_ref,
-				locking_key,
-				version,
-				&primary_namespace,
-				&secondary_namespace,
-				&key,
-			)
-		});
+		let removal = if lazy {
+			Removal::Queued(self.queue_lazy_removal(primary_namespace, secondary_namespace, key))
+		} else {
+			let locking_key = self.build_locking_key(primary_namespace, secondary_namespace, key);
+			let (inner_lock_ref, version) = self.get_new_version_and_lock_ref(locking_key.clone());
+			let primary_namespace = primary_namespace.to_string();
+			let secondary_namespace = secondary_namespace.to_string();
+			let key = key.to_string();
+			let inner = Arc::clone(&self.inner);
+			Removal::Running(runtime.handle().spawn_blocking(move || {
+				inner.remove_internal(
+					inner_lock_ref,
+					locking_key,
+					version,
+					&primary_namespace,
+					&secondary_namespace,
+					&key,
+				)
+			}))
+		};
 		async move {
 			let _runtime = runtime;
-			fut.await.unwrap_or_else(|e| {
-				let msg = format!("Failed to IO operation due join error: {}", e);
-				Err(io::Error::new(io::ErrorKind::Other, msg))
-			})
+			match removal {
+				Removal::Queued(res) => res,
+				Removal::Running(fut) => fut.await.unwrap_or_else(|e| {
+					let msg = format!("Failed to IO operation due join error: {}", e);
+					Err(io::Error::new(io::ErrorKind::Other, msg))
+				}),
+			}
 		}
 	}
 
@@ -365,12 +431,29 @@ impl MigratableKVStore for SqliteStore {
 	}
 }
 
+struct LazyRemoval {
+	primary_namespace: String,
+	secondary_namespace: String,
+	key: String,
+	inner_lock_ref: Arc<Mutex<u64>>,
+	version: u64,
+}
+
+enum BatchError {
+	Failed(io::Error),
+	StoreDropped,
+}
+
 struct SqliteStoreInner {
 	connection: Arc<Mutex<Connection>>,
 	data_dir: PathBuf,
 	kv_table_name: String,
 	write_version_locks: Mutex<HashMap<String, Arc<Mutex<u64>>>>,
 	next_sort_order: AtomicI64,
+	// The removals waiting for the next batch by their locking key, or `None` if no task is there to run one.
+	lazy_removals: Mutex<Option<HashMap<String, LazyRemoval>>>,
+	// Set when the store is dropped. Read with the connection locked, as a batch must not start after that.
+	is_closed: AtomicBool,
 }
 
 impl SqliteStoreInner {
@@ -487,7 +570,15 @@ impl SqliteStoreInner {
 
 		let connection = Arc::new(Mutex::new(connection));
 		let write_version_locks = Mutex::new(HashMap::new());
-		Ok(Self { connection, data_dir, kv_table_name, write_version_locks, next_sort_order })
+		Ok(Self {
+			connection,
+			data_dir,
+			kv_table_name,
+			write_version_locks,
+			next_sort_order,
+			lazy_removals: Mutex::new(None),
+			is_closed: AtomicBool::new(false),
+		})
 	}
 
 	fn get_inner_lock_ref(&self, locking_key: String) -> Arc<Mutex<u64>> {
@@ -608,31 +699,142 @@ impl SqliteStoreInner {
 
 		self.execute_locked_write(inner_lock_ref, locking_key, version, || {
 			let locked_conn = self.connection.lock().expect("lock");
+			self.delete_key(&locked_conn, primary_namespace, secondary_namespace, key)
+		})
+	}
 
-			let sql = format!("DELETE FROM {} WHERE primary_namespace=:primary_namespace AND secondary_namespace=:secondary_namespace AND key=:key;", self.kv_table_name);
+	/// Runs the waiting lazy removals as one batch, and starts another task if more came in since.
+	fn run_lazy_removals(self: Arc<Self>, logger: Arc<Logger>) {
+		let batch = self.lazy_removals.lock().expect("lock").as_mut().map(std::mem::take);
+		let batch = batch.unwrap_or_default();
+		let batch_len = batch.len();
+		// A panic poisons the locks that were held, so whatever they guard is not used again.
+		let res = catch_unwind(AssertUnwindSafe(|| self.remove_batch(batch)));
 
-			let mut stmt = locked_conn.prepare_cached(&sql).map_err(|e| {
-				let msg = format!("Failed to prepare statement: {}", e);
-				io::Error::new(io::ErrorKind::Other, msg)
-			})?;
+		let is_idle = {
+			let mut lazy_removals = self.lazy_removals.lock().expect("lock");
+			if lazy_removals.as_ref().is_some_and(HashMap::is_empty) {
+				*lazy_removals = None;
+			}
+			lazy_removals.is_none()
+		};
+		if !is_idle {
+			// A new task rather than a loop, so that it queues behind the operations waiting for a thread.
+			let next_logger = Arc::clone(&logger);
+			tokio::task::spawn_blocking(move || self.run_lazy_removals(next_logger));
+		}
 
-			stmt.execute(named_params! {
-				":primary_namespace": primary_namespace,
-				":secondary_namespace": secondary_namespace,
-				":key": key,
-			})
-			.map_err(|e| {
-				let msg = format!(
-					"Failed to delete key {}/{}/{}: {}",
-					PrintableString(primary_namespace),
-					PrintableString(secondary_namespace),
-					PrintableString(key),
+		match res {
+			Ok(Ok(())) => {},
+			Ok(Err(BatchError::Failed(e))) => {
+				log_error!(
+					logger,
+					"Gave up on {} lazy removals, their keys stay: {}",
+					batch_len,
 					e
 				);
-				io::Error::new(io::ErrorKind::Other, msg)
-			})?;
-			Ok(())
+			},
+			Ok(Err(BatchError::StoreDropped)) => {
+				log_debug!(logger, "Dropped {} lazy removals with the store", batch_len);
+			},
+			Err(panic) => {
+				let message = panic
+					.downcast_ref::<String>()
+					.map(String::as_str)
+					.or_else(|| panic.downcast_ref::<&str>().copied())
+					.unwrap_or("no message");
+				log_error!(logger, "A batch of {} lazy removals panicked: {}", batch_len, message);
+			},
+		}
+	}
+
+	/// Deletes the keys that were not written or removed since, all of them or none.
+	///
+	/// Must not run twice at once: it waits for a key's lock while it holds others. All other operations hold
+	/// one at most, and never wait for one while they hold the connection, so they cannot deadlock with it.
+	fn remove_batch(&self, batch: HashMap<String, LazyRemoval>) -> Result<(), BatchError> {
+		let res = {
+			let mut current = batch
+				.values()
+				.map(|removal| (removal, removal.inner_lock_ref.lock().expect("lock")))
+				.filter(|(removal, last_written_version)| removal.version > **last_written_version)
+				.collect::<Vec<_>>();
+			self.delete_in_transaction(current.iter().map(|(removal, _)| *removal)).map(|()| {
+				for (removal, last_written_version) in current.iter_mut() {
+					**last_written_version = removal.version;
+				}
+			})
+		};
+
+		for (locking_key, removal) in batch {
+			self.clean_locks(removal.inner_lock_ref, locking_key);
+		}
+
+		res
+	}
+
+	fn delete_in_transaction<'a>(
+		&self, removals: impl Iterator<Item = &'a LazyRemoval>,
+	) -> Result<(), BatchError> {
+		let mut locked_conn = self.connection.lock().expect("lock");
+		if self.is_closed.load(Ordering::Relaxed) {
+			return Err(BatchError::StoreDropped);
+		}
+		let res = self.delete_and_commit(&mut locked_conn, removals);
+		// A transaction left open would swallow every later write, each reported as done and none durable. The
+		// panic poisons the connection's lock, so they fail instead.
+		assert!(locked_conn.is_autocommit(), "Transaction left open after {:?}", res);
+		res.map_err(BatchError::Failed)
+	}
+
+	fn delete_and_commit<'a>(
+		&self, connection: &mut Connection, removals: impl Iterator<Item = &'a LazyRemoval>,
+	) -> io::Result<()> {
+		let transaction = connection.transaction().map_err(|e| {
+			let msg = format!("Failed to start transaction: {}", e);
+			io::Error::new(io::ErrorKind::Other, msg)
+		})?;
+		for removal in removals {
+			self.delete_key(
+				&transaction,
+				&removal.primary_namespace,
+				&removal.secondary_namespace,
+				&removal.key,
+			)?;
+		}
+		transaction.commit().map_err(|e| {
+			let msg = format!("Failed to commit transaction: {}", e);
+			io::Error::new(io::ErrorKind::Other, msg)
 		})
+	}
+
+	fn delete_key(
+		&self, connection: &Connection, primary_namespace: &str, secondary_namespace: &str,
+		key: &str,
+	) -> io::Result<()> {
+		let sql = format!("DELETE FROM {} WHERE primary_namespace=:primary_namespace AND secondary_namespace=:secondary_namespace AND key=:key;", self.kv_table_name);
+
+		let mut stmt = connection.prepare_cached(&sql).map_err(|e| {
+			let msg = format!("Failed to prepare statement: {}", e);
+			io::Error::new(io::ErrorKind::Other, msg)
+		})?;
+
+		stmt.execute(named_params! {
+			":primary_namespace": primary_namespace,
+			":secondary_namespace": secondary_namespace,
+			":key": key,
+		})
+		.map_err(|e| {
+			let msg = format!(
+				"Failed to delete key {}/{}/{}: {}",
+				PrintableString(primary_namespace),
+				PrintableString(secondary_namespace),
+				PrintableString(key),
+				e
+			);
+			io::Error::new(io::ErrorKind::Other, msg)
+		})?;
+		Ok(())
 	}
 
 	fn list_internal(
@@ -1835,6 +2037,563 @@ mod tests {
 		let displayed = err.to_string();
 		assert!(displayed.contains("FULL (2)"), "unexpected display: {}", displayed);
 		assert!(displayed.contains("NORMAL (1)"), "unexpected display: {}", displayed);
+	}
+}
+
+#[cfg(test)]
+mod lazy_removal_tests {
+	use std::path::Path;
+	use std::sync::mpsc;
+	use std::time::{Duration, Instant};
+
+	use lightning::ln::functional_test_utils::{
+		create_announced_chan_between_nodes, create_chanmon_cfgs, create_network, create_node_cfgs,
+		create_node_chanmgrs, send_payment,
+	};
+	use lightning::util::persist::{
+		KVStoreSync, MonitorUpdatingPersister, CHANNEL_MONITOR_UPDATE_PERSISTENCE_PRIMARY_NAMESPACE,
+	};
+	use lightning::util::test_utils::TestChainMonitor;
+
+	use super::*;
+	use crate::io::test_utils::random_storage_path;
+	use crate::logger::{LogRecord, LogWriter};
+
+	const DEADLINE: Duration = Duration::from_secs(10);
+
+	fn new_store() -> SqliteStore {
+		SqliteStore::new(random_storage_path(), None, None).unwrap()
+	}
+
+	/// Awaits a store call that must not wait for a batch.
+	async fn promptly<T>(call: impl Future<Output = io::Result<T>>) -> T {
+		let result = tokio::time::timeout(DEADLINE, call).await;
+		result.expect("the call waited for a batch").unwrap()
+	}
+
+	async fn write(store: &SqliteStore, key: &str, value: u8) {
+		promptly(KVStore::write(store, "test", "", key, vec![value])).await
+	}
+
+	async fn remove_lazily(store: &SqliteStore, key: &str) {
+		promptly(KVStore::remove(store, "test", "", key, true)).await
+	}
+
+	fn read(inner: &SqliteStoreInner, key: &str) -> Option<u8> {
+		match inner.read_internal("test", "", key) {
+			Ok(value) => Some(value[0]),
+			Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+			Err(e) => panic!("failed to read {key}: {e}"),
+		}
+	}
+
+	fn wait_until(what: &str, condition: impl Fn() -> bool) {
+		let deadline = Instant::now() + DEADLINE;
+		while !condition() {
+			assert!(Instant::now() < deadline, "timed out waiting until {what}");
+			std::thread::sleep(Duration::from_millis(1));
+		}
+	}
+
+	/// Waits for the last batch, and checks that no key's lock is left behind.
+	fn wait_until_idle(inner: &SqliteStoreInner) {
+		wait_until("no batch is left", || inner.lazy_removals.lock().unwrap().is_none());
+		assert_eq!(inner.write_version_locks.lock().unwrap().len(), 0);
+	}
+
+	/// Keeps threads of the store busy until dropped. With both busy, nothing it is asked for can start.
+	struct BusyThreads(#[allow(dead_code)] Vec<mpsc::Sender<()>>);
+
+	impl BusyThreads {
+		fn new(store: &SqliteStore) -> Self {
+			Self::some(store, 2)
+		}
+
+		fn some(store: &SqliteStore, threads: usize) -> Self {
+			let (started_tx, started_rx) = mpsc::channel();
+			let releases = (0..threads).map(|_| {
+				let started_tx = started_tx.clone();
+				let (release_tx, release_rx) = mpsc::channel::<()>();
+				store.internal_runtime.handle().spawn_blocking(move || {
+					started_tx.send(()).unwrap();
+					let _ = release_rx.recv();
+				});
+				started_rx.recv_timeout(DEADLINE).unwrap();
+				release_tx
+			});
+			Self(releases.collect())
+		}
+	}
+
+	/// Stops a batch that removes `held` halfway through taking its locks, until the sender is dropped.
+	async fn start_stuck_batch(store: &SqliteStore, others: &[&str]) -> mpsc::Sender<()> {
+		let held = store.inner.get_inner_lock_ref(store.build_locking_key("test", "", "held"));
+		let (locked_tx, locked_rx) = mpsc::channel();
+		let (release_tx, release_rx) = mpsc::channel::<()>();
+		std::thread::spawn(move || {
+			let guard = held.lock().unwrap();
+			locked_tx.send(()).unwrap();
+			let _ = release_rx.recv();
+			drop(guard);
+		});
+		locked_rx.recv_timeout(DEADLINE).unwrap();
+
+		let threads = BusyThreads::new(store);
+		remove_lazily(store, "held").await;
+		for key in others {
+			remove_lazily(store, key).await;
+		}
+		drop(threads);
+		wait_until("the batch has started", || {
+			store.inner.lazy_removals.lock().unwrap().as_ref().is_some_and(HashMap::is_empty)
+		});
+		release_tx
+	}
+
+	/// The offsets in the write-ahead log at which its commits end.
+	/// See https://www.sqlite.org/fileformat2.html#the_write_ahead_log.
+	fn commit_ends(wal: &[u8]) -> Vec<usize> {
+		let u32_at =
+			|offset: usize| u32::from_be_bytes(wal[offset..offset + 4].try_into().unwrap());
+		let frame_len = 24 + u32_at(8) as usize;
+		let frames = (32..wal.len()).step_by(frame_len);
+		// Only the last frame of a commit has the size of the database after it.
+		frames.filter(|frame| u32_at(frame + 4) != 0).map(|frame| frame + frame_len).collect()
+	}
+
+	fn read_wal(data_dir: &Path) -> Vec<u8> {
+		fs::read(data_dir.join(format!("{DEFAULT_SQLITE_DB_FILE_NAME}-wal"))).unwrap()
+	}
+
+	#[derive(Default)]
+	struct CollectingLogger(Mutex<Vec<String>>);
+
+	fn new_logged_store() -> (SqliteStore, Arc<CollectingLogger>) {
+		let logs = Arc::new(CollectingLogger::default());
+		let writer = Arc::clone(&logs) as Arc<dyn LogWriter>;
+		(new_store().with_logger(Arc::new(Logger::new_custom_writer(writer))), logs)
+	}
+
+	/// Waits for the next line, and returns all so far.
+	fn wait_for_logs(logs: &CollectingLogger, count: usize) -> Vec<String> {
+		wait_until("the batch is logged", || logs.0.lock().unwrap().len() >= count);
+		logs.0.lock().unwrap().clone()
+	}
+
+	impl LogWriter for CollectingLogger {
+		fn log(&self, record: LogRecord) {
+			self.0.lock().unwrap().push(format!("{} {}", record.level, record.args));
+		}
+	}
+
+	#[tokio::test]
+	async fn waiting_removals_run_in_one_commit_without_the_caller() {
+		let store = new_store();
+		let keys = (0..101).map(|i| format!("key_{i}")).collect::<Vec<_>>();
+		for key in &keys {
+			write(&store, key, 1).await;
+		}
+		let commits_before = commit_ends(&read_wal(&store.get_data_dir())).len();
+
+		let threads = BusyThreads::new(&store);
+		for key in &keys {
+			remove_lazily(&store, key).await;
+		}
+		assert_eq!(store.inner.list_internal("test", "").unwrap().len(), 101);
+		drop(threads);
+
+		wait_until_idle(&store.inner);
+		assert_eq!(store.inner.list_internal("test", "").unwrap(), Vec::<String>::new());
+		assert_eq!(commit_ends(&read_wal(&store.get_data_dir())).len(), commits_before + 1);
+	}
+
+	#[tokio::test]
+	async fn a_write_after_a_waiting_removal_survives() {
+		let store = new_store();
+		write(&store, "key", 1).await;
+
+		let threads = BusyThreads::new(&store);
+		remove_lazily(&store, "key").await;
+		let locking_key = store.build_locking_key("test", "", "key");
+		let (lock_ref, version) = store.get_new_version_and_lock_ref(locking_key.clone());
+		store
+			.inner
+			.write_internal(lock_ref, locking_key, version, "test", "", "key", vec![2])
+			.unwrap();
+		drop(threads);
+
+		wait_until_idle(&store.inner);
+		assert_eq!(read(&store.inner, "key"), Some(2));
+	}
+
+	#[tokio::test]
+	async fn writes_during_a_batch_survive() {
+		let store = new_store();
+		// The batch takes its locks in no fixed order, so it has some of these when it gets stuck.
+		let keys = (0..20).map(|i| format!("key_{i}")).collect::<Vec<_>>();
+		for key in &keys {
+			write(&store, key, 1).await;
+		}
+
+		let others = keys.iter().map(String::as_str).collect::<Vec<_>>();
+		let batch = start_stuck_batch(&store, &others).await;
+		let writes = keys
+			.iter()
+			.map(|key| KVStore::write(&store, "test", "", key, vec![2]))
+			.collect::<Vec<_>>();
+		// Gives the writes the time to land now if the batch does not keep them out.
+		tokio::time::sleep(Duration::from_millis(100)).await;
+		drop(batch);
+		for write in writes {
+			promptly(write).await;
+		}
+
+		wait_until_idle(&store.inner);
+		for key in &keys {
+			assert_eq!(read(&store.inner, key), Some(2), "{key}");
+		}
+	}
+
+	#[tokio::test]
+	async fn a_write_issued_before_a_removal_does_not_come_back() {
+		let store = new_store();
+		write(&store, "key", 1).await;
+
+		let locking_key = store.build_locking_key("test", "", "key");
+		let (lock_ref, version) = store.get_new_version_and_lock_ref(locking_key.clone());
+		remove_lazily(&store, "key").await;
+		wait_until("the batch has run", || store.inner.lazy_removals.lock().unwrap().is_none());
+		store
+			.inner
+			.write_internal(lock_ref, locking_key, version, "test", "", "key", vec![2])
+			.unwrap();
+
+		assert_eq!(read(&store.inner, "key"), None);
+		wait_until_idle(&store.inner);
+	}
+
+	#[tokio::test]
+	async fn the_last_of_two_waiting_removals_of_a_key_counts() {
+		let store = new_store();
+		write(&store, "key", 1).await;
+
+		let threads = BusyThreads::new(&store);
+		remove_lazily(&store, "key").await;
+		let rewrite = KVStore::write(&store, "test", "", "key", vec![2]);
+		remove_lazily(&store, "key").await;
+		drop(threads);
+		promptly(rewrite).await;
+
+		wait_until_idle(&store.inner);
+		assert_eq!(read(&store.inner, "key"), None);
+	}
+
+	#[tokio::test]
+	async fn nothing_else_waits_for_a_batch_that_waits_for_a_lock() {
+		let store = new_store();
+		for key in ["held", "removed", "removed_later"] {
+			write(&store, key, 1).await;
+		}
+
+		let batch = start_stuck_batch(&store, &[]).await;
+		write(&store, "other", 2).await;
+		assert_eq!(promptly(KVStore::read(&store, "test", "", "other")).await, vec![2]);
+		remove_lazily(&store, "removed_later").await;
+		promptly(KVStore::remove(&store, "test", "", "removed", false)).await;
+		assert_eq!(
+			read(&store.inner, "removed"),
+			None,
+			"a removal that is not lazy is done when it returns"
+		);
+		assert_eq!(read(&store.inner, "removed_later"), Some(1));
+		drop(batch);
+
+		wait_until_idle(&store.inner);
+		assert_eq!(read(&store.inner, "held"), None);
+		assert_eq!(read(&store.inner, "removed_later"), None);
+	}
+
+	#[tokio::test]
+	async fn a_failed_batch_removes_nothing_and_is_logged() {
+		let (store, logs) = new_logged_store();
+		let keys = (0..101).map(|i| format!("key_{i}")).collect::<Vec<_>>();
+		for key in &keys {
+			write(&store, key, 1).await;
+		}
+		let run_sql =
+			|sql: &str| store.inner.connection.lock().unwrap().execute_batch(sql).unwrap();
+		run_sql(&format!(
+			"CREATE TRIGGER refuse BEFORE DELETE ON {DEFAULT_KV_TABLE_NAME} WHEN OLD.key = 'key_50' \
+			 BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+		));
+
+		let remove_all = || async {
+			let _threads = BusyThreads::new(&store);
+			for key in &keys {
+				remove_lazily(&store, key).await;
+			}
+		};
+		let locking_key = store.build_locking_key("test", "", "key_1");
+		let (lock_ref, version) = store.get_new_version_and_lock_ref(locking_key.clone());
+		remove_all().await;
+		wait_until("the batch has run", || store.inner.lazy_removals.lock().unwrap().is_none());
+		// The batch did nothing, so a write issued before it must not count as overtaken.
+		store
+			.inner
+			.write_internal(lock_ref, locking_key, version, "test", "", "key_1", vec![2])
+			.unwrap();
+		assert_eq!(read(&store.inner, "key_1"), Some(2));
+		wait_until_idle(&store.inner);
+		assert_eq!(store.inner.list_internal("test", "").unwrap().len(), 101);
+		let lines = wait_for_logs(&logs, 1);
+		assert_eq!(lines.len(), 1, "{lines:?}");
+		assert!(
+			lines[0].starts_with("ERROR Gave up on 101 lazy removals")
+				&& lines[0].contains("Failed to delete key test//key_50: refused"),
+			"{lines:?}"
+		);
+
+		// Another connection sees a write only once it is committed.
+		write(&store, "key_0", 2).await;
+		let other_connection =
+			Connection::open(store.get_data_dir().join(DEFAULT_SQLITE_DB_FILE_NAME)).unwrap();
+		let sql = format!("SELECT value FROM {DEFAULT_KV_TABLE_NAME} WHERE key = 'key_0'");
+		let value: Vec<u8> = other_connection.query_row(&sql, [], |row| row.get(0)).unwrap();
+		assert_eq!(value, vec![2]);
+
+		run_sql("DROP TRIGGER refuse");
+		remove_all().await;
+		wait_until_idle(&store.inner);
+		assert_eq!(store.inner.list_internal("test", "").unwrap(), Vec::<String>::new());
+		assert_eq!(logs.0.lock().unwrap().len(), 1);
+	}
+
+	#[tokio::test]
+	async fn dropping_the_store_drops_waiting_removals_but_no_write() {
+		let store = new_store();
+		write(&store, "removed", 1).await;
+		write(&store, "rewritten", 1).await;
+
+		let inner = Arc::clone(&store.inner);
+		let threads = BusyThreads::new(&store);
+		remove_lazily(&store, "removed").await;
+		remove_lazily(&store, "rewritten").await;
+		let new_write = KVStore::write(&store, "test", "", "new", vec![2]);
+		let rewrite = KVStore::write(&store, "test", "", "rewritten", vec![2]);
+		drop(store);
+		drop(threads);
+
+		promptly(new_write).await;
+		promptly(rewrite).await;
+		assert_eq!(read(&inner, "new"), Some(2));
+		assert_eq!(read(&inner, "rewritten"), Some(2));
+		assert_eq!(read(&inner, "removed"), Some(1));
+	}
+
+	#[tokio::test]
+	async fn a_dropped_store_removes_nothing_the_next_one_wrote() {
+		let (store, logs) = new_logged_store();
+		write(&store, "key", 1).await;
+		let inner = Arc::clone(&store.inner);
+		let batch = start_stuck_batch(&store, &["key"]).await;
+		let data_dir = store.get_data_dir();
+		drop(store);
+
+		let next_store = SqliteStore::new(data_dir, None, None).unwrap();
+		write(&next_store, "key", 2).await;
+		drop(batch);
+
+		wait_until_idle(&inner);
+		assert_eq!(read(&next_store.inner, "key"), Some(2));
+		assert_eq!(wait_for_logs(&logs, 1), ["DEBUG Dropped 2 lazy removals with the store"]);
+	}
+
+	#[tokio::test]
+	async fn the_next_batch_queues_behind_waiting_operations() {
+		let store = new_store();
+		write(&store, "key", 1).await;
+
+		let batch = start_stuck_batch(&store, &[]).await;
+		let other_thread = BusyThreads::some(&store, 1);
+		let inner = Arc::clone(&store.inner);
+		let waiting = store.internal_runtime.handle().spawn_blocking(move || read(&inner, "key"));
+		remove_lazily(&store, "key").await;
+		drop(batch);
+
+		let found = tokio::time::timeout(DEADLINE, waiting).await.unwrap().unwrap();
+		assert_eq!(found, Some(1), "the next batch ran first");
+		wait_until_idle(&store.inner);
+		assert_eq!(read(&store.inner, "key"), None);
+		drop(other_thread);
+	}
+
+	#[tokio::test]
+	async fn a_batch_that_panics_is_logged_and_the_next_one_runs() {
+		let (store, logs) = new_logged_store();
+		write(&store, "key", 1).await;
+		let locking_key = store.build_locking_key("test", "", "poisoned");
+		let poisoned = store.inner.get_inner_lock_ref(locking_key);
+		let guard_of = Arc::clone(&poisoned);
+		std::thread::spawn(move || {
+			let _guard = guard_of.lock().unwrap();
+			panic!("poisons the lock");
+		})
+		.join()
+		.unwrap_err();
+
+		remove_lazily(&store, "poisoned").await;
+		let lines = wait_for_logs(&logs, 1);
+		assert!(
+			lines[0].starts_with("ERROR A batch of 1 lazy removals panicked: lock: PoisonError"),
+			"{lines:?}"
+		);
+
+		remove_lazily(&store, "key").await;
+		wait_until("the next batch has run", || read(&store.inner, "key").is_none());
+	}
+
+	#[tokio::test]
+	async fn nothing_is_written_into_a_transaction_a_batch_left_open() {
+		let (store, logs) = new_logged_store();
+		write(&store, "key", 1).await;
+		// Stands in for a failed ROLLBACK, which cannot be forced through sqlite-thin.
+		store.inner.connection.lock().unwrap().execute_batch("BEGIN").unwrap();
+
+		remove_lazily(&store, "key").await;
+		let lines = wait_for_logs(&logs, 1);
+		assert!(
+			lines[0]
+				.starts_with("ERROR A batch of 1 lazy removals panicked: Transaction left open")
+				&& lines[0].contains("Failed to start transaction"),
+			"{lines:?}"
+		);
+		let write = KVStore::write(&store, "test", "", "other", vec![2]);
+		let error = tokio::time::timeout(DEADLINE, write).await.unwrap().unwrap_err();
+		assert!(error.to_string().contains("panicked"), "{error}");
+	}
+
+	#[test]
+	fn dropping_the_store_waits_for_a_batch_that_has_the_connection() {
+		let store = new_store();
+		let inner = Arc::clone(&store.inner);
+		let connection = inner.connection.lock().unwrap();
+		let (dropped_tx, dropped_rx) = mpsc::channel();
+		std::thread::spawn(move || {
+			drop(store);
+			dropped_tx.send(()).unwrap();
+		});
+		assert_eq!(
+			dropped_rx.recv_timeout(Duration::from_millis(100)),
+			Err(mpsc::RecvTimeoutError::Timeout)
+		);
+		drop(connection);
+		dropped_rx.recv_timeout(DEADLINE).unwrap();
+	}
+
+	/// Lets LDK's synchronous persister use the store.
+	struct Blocking(SqliteStore);
+
+	impl Blocking {
+		fn wait_for<T>(&self, call: impl Future<Output = T>) -> T {
+			self.0.internal_runtime.handle().block_on(call)
+		}
+	}
+
+	impl KVStoreSync for Blocking {
+		fn read(&self, primary: &str, secondary: &str, key: &str) -> io::Result<Vec<u8>> {
+			self.wait_for(KVStore::read(&self.0, primary, secondary, key))
+		}
+		fn write(&self, primary: &str, secondary: &str, key: &str, buf: Vec<u8>) -> io::Result<()> {
+			self.wait_for(KVStore::write(&self.0, primary, secondary, key, buf))
+		}
+		fn remove(&self, primary: &str, secondary: &str, key: &str, lazy: bool) -> io::Result<()> {
+			self.wait_for(KVStore::remove(&self.0, primary, secondary, key, lazy))
+		}
+		fn list(&self, primary: &str, secondary: &str) -> io::Result<Vec<String>> {
+			self.wait_for(KVStore::list(&self.0, primary, secondary))
+		}
+	}
+
+	/// Opens the store as a crash would leave it at every commit and in the middle of each.
+	#[test]
+	fn a_crash_at_any_point_leaves_the_latest_monitor() {
+		const MAX_PENDING_UPDATES: u64 = 10;
+		const UPDATES: u64 = 15;
+
+		let chanmon_cfgs = create_chanmon_cfgs(2);
+		let blocking = Arc::new(Blocking(new_store()));
+		let store = &blocking.0;
+		// Has the log keep every commit.
+		let sql = "PRAGMA wal_autocheckpoint=0";
+		store.inner.connection.lock().unwrap().query_row(sql, [], |_| Ok(())).unwrap();
+		let new_persister = |store: &Arc<Blocking>| {
+			MonitorUpdatingPersister::new(
+				Arc::clone(store),
+				&chanmon_cfgs[0].logger,
+				MAX_PENDING_UPDATES,
+				&chanmon_cfgs[0].keys_manager,
+				&chanmon_cfgs[0].keys_manager,
+				&chanmon_cfgs[0].tx_broadcaster,
+				&chanmon_cfgs[0].fee_estimator,
+			)
+		};
+		let persister = new_persister(&blocking);
+		let mut node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+		node_cfgs[0].chain_monitor = TestChainMonitor::new(
+			Some(&chanmon_cfgs[0].chain_source),
+			&chanmon_cfgs[0].tx_broadcaster,
+			&chanmon_cfgs[0].logger,
+			&chanmon_cfgs[0].fee_estimator,
+			&persister,
+			&chanmon_cfgs[0].keys_manager,
+		);
+		let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+		let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+		create_announced_chan_between_nodes(&nodes, 0, 1);
+		for _ in 0..3 {
+			send_payment(&nodes[0], &[&nodes[1]], 1_000_000);
+		}
+		wait_until_idle(&store.inner);
+
+		let data_dir = store.get_data_dir();
+		let database = fs::read(data_dir.join(DEFAULT_SQLITE_DB_FILE_NAME)).unwrap();
+		let wal = read_wal(&data_dir);
+		let commits = commit_ends(&wal);
+		let crashes = commits
+			.windows(2)
+			.flat_map(|ends| [(ends[0] + ends[1]) / 2, ends[1]])
+			.collect::<Vec<_>>();
+		// The update that each crash leaves the monitor at, with the number of stale updates beside it.
+		let mut found = Vec::new();
+		for crash in crashes {
+			let crashed_dir = random_storage_path();
+			fs::create_dir_all(&crashed_dir).unwrap();
+			fs::write(crashed_dir.join(DEFAULT_SQLITE_DB_FILE_NAME), &database).unwrap();
+			let wal_name = format!("{DEFAULT_SQLITE_DB_FILE_NAME}-wal");
+			fs::write(crashed_dir.join(wal_name), &wal[..crash]).unwrap();
+
+			let crashed = Arc::new(Blocking(SqliteStore::new(crashed_dir, None, None).unwrap()));
+			let monitors =
+				new_persister(&crashed).read_all_channel_monitors_with_updates().unwrap();
+			let Some((_, monitor)) = monitors.first() else {
+				assert!(found.is_empty(), "the monitor is gone after {found:?}");
+				continue;
+			};
+			let latest_update = monitor.get_latest_update_id();
+			let updates = crashed
+				.list(
+					CHANNEL_MONITOR_UPDATE_PERSISTENCE_PRIMARY_NAMESPACE,
+					&monitor.persistence_key().to_string(),
+				)
+				.unwrap();
+			let needed = latest_update % MAX_PENDING_UPDATES;
+			found.push((latest_update, updates.len() as u64 - needed));
+		}
+
+		assert!(found.is_sorted_by_key(|(latest_update, _)| latest_update), "{found:?}");
+		// The full monitor is there before any update it replaces goes.
+		assert!(found.contains(&(MAX_PENDING_UPDATES, MAX_PENDING_UPDATES - 1)), "{found:?}");
+		assert_eq!(found.last(), Some(&(UPDATES, 0)), "{found:?}");
 	}
 }
 
