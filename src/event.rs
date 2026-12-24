@@ -1341,6 +1341,7 @@ where
 									&counterparty_node_id,
 									user_channel_id,
 									&channel.channel_id,
+									channel_value_satoshis,
 								)
 								.await
 							{
@@ -1452,6 +1453,13 @@ where
 					},
 					Err(err) => {
 						log_error!(self.logger, "Failed to create funding transaction: {}", err);
+						if matches!(err, Error::InsufficientFunds) {
+							self.liquidity_source.lsps2_service().log_buy_open_funding_failed(
+								&counterparty_node_id,
+								user_channel_id,
+								channel_value_satoshis,
+							);
+						}
 						self.channel_manager
 							.force_close_broadcasting_latest_txn(
 								&temporary_channel_id,

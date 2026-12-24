@@ -82,6 +82,15 @@ use crate::wallet::provenance::{
 };
 use crate::{ChainSource, Error};
 
+/// Snapshot of on-chain coins available to fund LSPS2 buys.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct FundingCoinsSummary {
+	pub(crate) confirmed_unlocked_sats: u64,
+	pub(crate) confirmed_unlocked_count: usize,
+	pub(crate) confirmed_unlocked_largest_sats: u64,
+	pub(crate) unconfirmed_change_sats: u64,
+}
+
 pub(crate) enum OnchainSendAmount {
 	ExactRetainingReserve { amount_sats: u64, cur_anchor_reserve_sats: u64 },
 	AllRetainingReserve { cur_anchor_reserve_sats: u64 },
@@ -2343,6 +2352,44 @@ impl Wallet {
 			})
 			.map(|utxo| utxo.txout.value.to_sat())
 			.sum()
+	}
+
+	/// Snapshot of unlocked confirmed coins (excluding immature coinbase outputs) and unlocked
+	/// unconfirmed change available for LSPS2 funding logs.
+	pub(crate) fn funding_coins_summary(&self) -> FundingCoinsSummary {
+		let locked_wallet = self.inner.lock().expect("lock");
+		let tip_height = locked_wallet.latest_checkpoint().height();
+		let mut summary = FundingCoinsSummary::default();
+		for utxo in locked_wallet.list_unspent() {
+			if locked_wallet.is_outpoint_locked(utxo.outpoint) {
+				continue;
+			}
+			let value_sats = utxo.txout.value.to_sat();
+			if utxo.chain_position.is_confirmed() {
+				let is_immature = utxo
+					.chain_position
+					.confirmation_height_upper_bound()
+					.is_some_and(|confirmation_height| {
+						locked_wallet.tx_details(utxo.outpoint.txid).is_some_and(|details| {
+							details.tx.is_coinbase()
+								&& tip_height.saturating_sub(confirmation_height) + 1
+									< COINBASE_MATURITY
+						})
+					});
+				if is_immature {
+					continue;
+				}
+				summary.confirmed_unlocked_sats =
+					summary.confirmed_unlocked_sats.saturating_add(value_sats);
+				summary.confirmed_unlocked_count += 1;
+				summary.confirmed_unlocked_largest_sats =
+					summary.confirmed_unlocked_largest_sats.max(value_sats);
+			} else if utxo.keychain == KeychainKind::Internal {
+				summary.unconfirmed_change_sats =
+					summary.unconfirmed_change_sats.saturating_add(value_sats);
+			}
+		}
+		summary
 	}
 
 	fn build_drain_psbt(
@@ -13756,6 +13803,147 @@ mod tests {
 		assert!(all_locked(&wallet, &inputs));
 		assert!(wallet.list_confirmed_funding_inputs().unwrap().is_empty());
 		assert!(test_funding_tx(&wallet, 50_000).await.is_err());
+	}
+
+	#[tokio::test]
+	async fn funding_coins_summary_tracks_confirmed_unlocked_and_unconfirmed_change() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+
+		let pay_to = |keychain, input_byte, value_sats| {
+			let script_pubkey = wallet
+				.inner
+				.lock()
+				.unwrap()
+				.reveal_next_address(keychain)
+				.address
+				.script_pubkey();
+			Transaction {
+				version: bitcoin::transaction::Version::TWO,
+				lock_time: LockTime::ZERO,
+				input: vec![bitcoin::TxIn {
+					previous_output: OutPoint {
+						txid: Txid::from_byte_array([input_byte; 32]),
+						vout: 0,
+					},
+					..Default::default()
+				}],
+				output: vec![TxOut { value: Amount::from_sat(value_sats), script_pubkey }],
+			}
+		};
+
+		insert_confirmed_tx(&wallet, pay_to(KeychainKind::External, 1, 70_000), 1);
+		insert_confirmed_tx(&wallet, pay_to(KeychainKind::External, 2, 130_000), 2);
+		insert_unconfirmed_tx(&wallet, pay_to(KeychainKind::External, 3, 40_000));
+		assert_eq!(
+			wallet.funding_coins_summary(),
+			FundingCoinsSummary {
+				confirmed_unlocked_sats: 200_000,
+				confirmed_unlocked_count: 2,
+				confirmed_unlocked_largest_sats: 130_000,
+				unconfirmed_change_sats: 0,
+			}
+		);
+
+		let payment = TxOut {
+			value: Amount::from_sat(50_000),
+			script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([1; 20])),
+		};
+		let selection = Wallet::select_confirmed_utxos(
+			&wallet,
+			Vec::new(),
+			&[payment.clone()],
+			FeeRate::from_sat_per_kwu(250),
+		)
+		.await
+		.unwrap();
+		let locked_sats: u64 =
+			selection.confirmed_utxos.iter().map(|utxo| utxo.output().value.to_sat()).sum();
+		let locked_count = selection.confirmed_utxos.len();
+		let remaining_sats = 200_000 - locked_sats;
+		let remaining_count = 2 - locked_count;
+		let expected_largest = if remaining_count == 0 { 0 } else { remaining_sats };
+		assert_eq!(
+			wallet.funding_coins_summary(),
+			FundingCoinsSummary {
+				confirmed_unlocked_sats: remaining_sats,
+				confirmed_unlocked_count: remaining_count,
+				confirmed_unlocked_largest_sats: expected_largest,
+				unconfirmed_change_sats: 0,
+			}
+		);
+
+		let change_output = selection.change_output.expect("selection has change");
+		let change_sats = change_output.value.to_sat();
+		let splice_tx = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: selection
+				.confirmed_utxos
+				.iter()
+				.map(|utxo| bitcoin::TxIn { previous_output: utxo.outpoint(), ..Default::default() })
+				.collect(),
+			output: vec![payment, change_output],
+		};
+		let change_outpoint = OutPoint { txid: splice_tx.compute_txid(), vout: 1 };
+		insert_unconfirmed_tx(&wallet, splice_tx);
+		assert_eq!(
+			wallet.funding_coins_summary(),
+			FundingCoinsSummary {
+				confirmed_unlocked_sats: remaining_sats,
+				confirmed_unlocked_count: remaining_count,
+				confirmed_unlocked_largest_sats: expected_largest,
+				unconfirmed_change_sats: change_sats,
+			}
+		);
+
+		wallet.lock_outpoints(vec![change_outpoint]).await.unwrap();
+		assert_eq!(wallet.funding_coins_summary().unconfirmed_change_sats, 0);
+	}
+
+	#[tokio::test]
+	async fn funding_coins_summary_excludes_immature_coinbase_until_mature() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+
+		let script_pubkey = wallet
+			.inner
+			.lock()
+			.unwrap()
+			.reveal_next_address(KeychainKind::External)
+			.address
+			.script_pubkey();
+		let coinbase_tx = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![bitcoin::TxIn {
+				previous_output: OutPoint::null(),
+				..Default::default()
+			}],
+			output: vec![TxOut { value: Amount::from_sat(500_000), script_pubkey }],
+		};
+		assert!(coinbase_tx.is_coinbase());
+		insert_confirmed_tx(&wallet, coinbase_tx, 1);
+
+		// At height 99, confirmations = 99 - 1 + 1 = 99 < COINBASE_MATURITY (100).
+		let immature_block = block_id_at(99);
+		let chain = wallet.inner.lock().unwrap().latest_checkpoint().insert(immature_block);
+		wallet.apply_update(Update { chain: Some(chain), ..Default::default() }).await.unwrap();
+		assert_eq!(wallet.funding_coins_summary(), FundingCoinsSummary::default());
+
+		// At height 100, confirmations = 100 - 1 + 1 = 100 == COINBASE_MATURITY.
+		let mature_block = block_id_at(100);
+		let chain = wallet.inner.lock().unwrap().latest_checkpoint().insert(mature_block);
+		wallet.apply_update(Update { chain: Some(chain), ..Default::default() }).await.unwrap();
+		assert_eq!(
+			wallet.funding_coins_summary(),
+			FundingCoinsSummary {
+				confirmed_unlocked_sats: 500_000,
+				confirmed_unlocked_count: 1,
+				confirmed_unlocked_largest_sats: 500_000,
+				unconfirmed_change_sats: 0,
+			}
+		);
 	}
 
 	/// A funding transaction that could not be persisted is not handed out, so nobody would ever

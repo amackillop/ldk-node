@@ -43,6 +43,7 @@ use crate::fee_estimator::{
 };
 use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger};
 use crate::types::{ChannelManager, KeysManager, LiquidityManager, PeerManager, Wallet};
+use crate::wallet::FundingCoinsSummary;
 use crate::{total_anchor_channels_reserve_sats, Config, Error};
 
 const LSPS2_GETINFO_REQUEST_EXPIRY: Duration = Duration::from_secs(60 * 60 * 48);
@@ -380,34 +381,69 @@ where
 
 	pub(crate) async fn handle_channel_open_initiated(
 		&self, counterparty_node_id: &PublicKey, user_channel_id: u128, channel_id: &ChannelId,
+		channel_value_satoshis: u64,
 	) -> Result<(), ReplayEvent> {
 		if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
-			if let Err(e) = lsps2_service_handler
+			match lsps2_service_handler
 				.channel_open_initiated(counterparty_node_id, user_channel_id, channel_id)
 				.await
 			{
-				match e {
-					LSPS2ServiceError::InvalidState(e) => {
-						log_trace!(
-							self.logger,
-							"LSPS2 service did not record channel_open_initiated for channel {}: {}",
-							channel_id,
-							e
-						);
-					},
-					LSPS2ServiceError::PersistenceFailed(e) => {
-						log_error!(
-							self.logger,
-							"LSPS2 service failed to persist channel_open_initiated for channel {}: {}",
-							channel_id,
-							e
-						);
-						return Err(ReplayEvent());
-					},
-				}
+				Ok(()) => {
+					log_info!(
+						self.logger,
+						"{}",
+						format_buy_served_log(
+							BuyAction::Open,
+							user_channel_id,
+							channel_value_satoshis,
+							self.wallet.funding_coins_summary(),
+						),
+					);
+				},
+				Err(LSPS2ServiceError::InvalidState(e)) => {
+					log_trace!(
+						self.logger,
+						"LSPS2 service did not record channel_open_initiated for channel {}: {}",
+						channel_id,
+						e
+					);
+				},
+				Err(LSPS2ServiceError::PersistenceFailed(e)) => {
+					log_error!(
+						self.logger,
+						"LSPS2 service failed to persist channel_open_initiated for channel {}: {}",
+						channel_id,
+						e
+					);
+					return Err(ReplayEvent());
+				},
 			}
 		}
 		Ok(())
+	}
+
+	pub(crate) fn log_buy_open_funding_failed(
+		&self, counterparty_node_id: &PublicKey, user_channel_id: u128, channel_value_satoshis: u64,
+	) {
+		let Some(handler) = self.liquidity_manager.lsps2_service_handler() else {
+			return;
+		};
+		if handler.channel_needs_manual_broadcast(user_channel_id, counterparty_node_id).is_err() {
+			return;
+		}
+		let anchor_reserve_sats =
+			total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
+		log_info!(
+			self.logger,
+			"{}",
+			format_buy_failed_for_coins_log(
+				BuyAction::Open,
+				user_channel_id,
+				channel_value_satoshis,
+				self.wallet.funding_coins_summary(),
+				anchor_reserve_sats,
+			),
+		);
 	}
 
 	pub(crate) async fn handle_channel_ready(
@@ -1290,11 +1326,24 @@ where
 			&their_network_key,
 			anchor_channel,
 		);
+		let total_anchor_reserve_sats =
+			cur_anchor_reserve_sats.saturating_add(additional_reserve_required);
 		let required_funds_sats = channel_amount_sats.saturating_add(additional_reserve_required);
 		if spendable_amount_sats < required_funds_sats {
 			log_error!(self.logger,
 				"Unable to create channel due to insufficient funds. Available: {}sats, Required: {}sats",
 				spendable_amount_sats, required_funds_sats,
+			);
+			log_info!(
+				self.logger,
+				"{}",
+				format_buy_failed_for_coins_log(
+					BuyAction::Open,
+					user_channel_id,
+					channel_amount_sats,
+					self.wallet.funding_coins_summary(),
+					total_anchor_reserve_sats,
+				),
 			);
 			// TODO: We fail the payment back here. Eventually we will need to remember
 			// the pending requests and regularly retry opening the channel until we
@@ -1305,8 +1354,6 @@ where
 
 		// The funding transaction's fee is paid from the same on-chain funds, so we can't
 		// fund more than we would when opening a channel with all of them.
-		let total_anchor_reserve_sats =
-			cur_anchor_reserve_sats.saturating_add(additional_reserve_required);
 		let funding_fee_rate =
 			self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
 		let max_amount =
@@ -1318,6 +1365,19 @@ where
 						"Unable to create channel as the maximum funding amount couldn't be determined: {:?}",
 						e,
 					);
+					if matches!(e, Error::InsufficientFunds) {
+						log_info!(
+							self.logger,
+							"{}",
+							format_buy_failed_for_coins_log(
+								BuyAction::Open,
+								user_channel_id,
+								channel_amount_sats,
+								self.wallet.funding_coins_summary(),
+								total_anchor_reserve_sats,
+							),
+						);
+					}
 					self.fail_channel_open(&their_network_key, user_channel_id).await;
 					return;
 				},
@@ -1326,6 +1386,17 @@ where
 			log_error!(self.logger,
 				"Unable to create channel due to insufficient funds. Requested: {}sats, Maximum: {}sats (fee rate: {} sat/kw, anchor reserve: {}sats)",
 				channel_amount_sats, max_amount, funding_fee_rate.to_sat_per_kwu(), total_anchor_reserve_sats,
+			);
+			log_info!(
+				self.logger,
+				"{}",
+				format_buy_failed_for_coins_log(
+					BuyAction::Open,
+					user_channel_id,
+					channel_amount_sats,
+					self.wallet.funding_coins_summary(),
+					total_anchor_reserve_sats,
+				),
 			);
 			self.fail_channel_open(&their_network_key, user_channel_id).await;
 			return;
@@ -1498,6 +1569,21 @@ where
 				buy.user_channel_id,
 				e,
 			);
+			if e.is_insufficient_coins() {
+				let cur_anchor_reserve_sats =
+					total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
+				log_info!(
+					self.logger,
+					"{}",
+					format_buy_failed_for_coins_log(
+						BuyAction::Splice,
+						buy.user_channel_id,
+						splice_amount_sats,
+						self.wallet.funding_coins_summary(),
+						cur_anchor_reserve_sats,
+					),
+				);
+			}
 			if let Err(err) = lsps2_service_handler
 				.splice_failed(
 					their_network_key,
@@ -1523,6 +1609,16 @@ where
 			channel_id,
 			buy.user_channel_id,
 			user_splice_id,
+		);
+		log_info!(
+			self.logger,
+			"{}",
+			format_buy_served_log(
+				BuyAction::Splice,
+				buy.user_channel_id,
+				splice_amount_sats,
+				self.wallet.funding_coins_summary(),
+			),
 		);
 		// If the peer disconnected while coin selection ran, cancel immediately rather than
 		// holding the buy until reconnection or CLTV expiry.
@@ -1637,6 +1733,61 @@ impl SpliceStartError {
 			| Self::Unfunded(_) => false,
 		}
 	}
+
+	/// Whether the failure was due to lacking on-chain coins to fund the splice.
+	pub(crate) fn is_insufficient_coins(&self) -> bool {
+		matches!(
+			self,
+			Self::InsufficientFunds { .. }
+				| Self::Unfunded(FundingContributionError::CoinSelectionFailed)
+		)
+	}
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BuyAction {
+	Open,
+	Splice,
+}
+
+impl std::fmt::Display for BuyAction {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Open => f.write_str("open"),
+			Self::Splice => f.write_str("splice"),
+		}
+	}
+}
+
+fn format_buy_served_log(
+	action: BuyAction, user_channel_id: u128, needed_sats: u64, coins: FundingCoinsSummary,
+) -> String {
+	format!(
+		"LSPS2 buy {} served ({}): needed={}sats, confirmed_unlocked={}sats (count={}, largest={}sats)",
+		user_channel_id,
+		action,
+		needed_sats,
+		coins.confirmed_unlocked_sats,
+		coins.confirmed_unlocked_count,
+		coins.confirmed_unlocked_largest_sats,
+	)
+}
+
+fn format_buy_failed_for_coins_log(
+	action: BuyAction, user_channel_id: u128, needed_sats: u64, coins: FundingCoinsSummary,
+	anchor_reserve_sats: u64,
+) -> String {
+	format!(
+		"LSPS2 buy {} failed for coins ({}): needed={}sats, confirmed_unlocked={}sats (count={}, largest={}sats), unconfirmed_change={}sats, anchor_reserve={}sats",
+		user_channel_id,
+		action,
+		needed_sats,
+		coins.confirmed_unlocked_sats,
+		coins.confirmed_unlocked_count,
+		coins.confirmed_unlocked_largest_sats,
+		coins.unconfirmed_change_sats,
+		anchor_reserve_sats,
+	)
 }
 
 impl std::fmt::Display for SpliceStartError {
@@ -2299,6 +2450,51 @@ mod tests {
 		for failure in failures {
 			assert!(!failure.channel_busy(), "{:?}", failure);
 		}
+	}
+
+	#[test]
+	fn splice_insufficient_coins_matches_precheck_and_coin_selection_failure() {
+		assert!(SpliceStartError::InsufficientFunds { available_sats: 0, required_sats: 1 }
+			.is_insufficient_coins());
+		assert!(SpliceStartError::from(FundingContributionError::CoinSelectionFailed)
+			.is_insufficient_coins());
+		for other in [
+			SpliceStartError::CannotReplacePending,
+			SpliceStartError::ContributionPending,
+			SpliceStartError::BelowRbfFeeRate,
+			SpliceStartError::PriorContributionPending,
+			SpliceStartError::from(SpliceContributionError::ChannelUnavailable),
+			SpliceStartError::Template(APIError::ChannelUnavailable { err: String::new() }),
+			SpliceStartError::from(FundingContributionError::InvalidSpliceValue),
+		] {
+			assert!(!other.is_insufficient_coins(), "{:?}", other);
+		}
+	}
+
+	#[test]
+	fn buy_funding_log_lines_format_served_and_failed_for_coins() {
+		let coins = FundingCoinsSummary {
+			confirmed_unlocked_sats: 350_000,
+			confirmed_unlocked_count: 3,
+			confirmed_unlocked_largest_sats: 200_000,
+			unconfirmed_change_sats: 45_000,
+		};
+		assert_eq!(
+			format_buy_served_log(BuyAction::Open, 7, 100_000, coins),
+			"LSPS2 buy 7 served (open): needed=100000sats, confirmed_unlocked=350000sats (count=3, largest=200000sats)"
+		);
+		assert_eq!(
+			format_buy_served_log(BuyAction::Splice, 8, 50_000, coins),
+			"LSPS2 buy 8 served (splice): needed=50000sats, confirmed_unlocked=350000sats (count=3, largest=200000sats)"
+		);
+		assert_eq!(
+			format_buy_failed_for_coins_log(BuyAction::Open, 9, 400_000, coins, 25_000),
+			"LSPS2 buy 9 failed for coins (open): needed=400000sats, confirmed_unlocked=350000sats (count=3, largest=200000sats), unconfirmed_change=45000sats, anchor_reserve=25000sats"
+		);
+		assert_eq!(
+			format_buy_failed_for_coins_log(BuyAction::Splice, 10, 400_000, coins, 50_000),
+			"LSPS2 buy 10 failed for coins (splice): needed=400000sats, confirmed_unlocked=350000sats (count=3, largest=200000sats), unconfirmed_change=45000sats, anchor_reserve=50000sats"
+		);
 	}
 
 	#[test]
