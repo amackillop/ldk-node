@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bdk_chain::spk_client::{FullScanRequest, SyncRequest};
-use bdk_chain::ChainPosition;
+use bdk_chain::{ChainPosition, TxUpdate};
 use bdk_wallet::descriptor::ExtendedDescriptor;
 use bdk_wallet::error::{BuildFeeBumpError, CreateTxError};
 use bdk_wallet::signer::SignersContainer;
@@ -36,7 +36,8 @@ use bitcoin::{
 	WPubkeyHash, Weight, WitnessProgram, WitnessVersion,
 };
 use lightning::chain::chaininterface::{
-	ChannelFunding, FundingCandidate, FundingPurpose, INCREMENTAL_RELAY_FEE_SAT_PER_1000_WEIGHT,
+	ChannelFunding, FundingCandidate, FundingPurpose, FEERATE_FLOOR_SATS_PER_KW,
+	INCREMENTAL_RELAY_FEE_SAT_PER_1000_WEIGHT,
 };
 use lightning::chain::channelmonitor::ANTI_REORG_DELAY;
 use lightning::chain::transaction::OutPoint as LdkOutPoint;
@@ -67,13 +68,13 @@ use crate::config::{
 use crate::data_store::{KeepAllEntries, KeepLeastRecentlyUsed};
 use crate::data_store::{StorableObject, UpdatableObject};
 use crate::event::{Event, EventQueue, OnchainSyncedTx, SpliceDiscardReason};
-use crate::fail_stop::FailStopCell;
+use crate::fail_stop::{FailStopCell, FailStopOperation};
 use crate::fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator};
 use crate::logger::{log_debug, log_error, log_info, log_trace, log_warn, LdkLogger, Logger};
 use crate::payment::store::{Channel, ConfirmationStatus, PaymentDetailsUpdate};
 use crate::payment::{
-	OnchainTxStatus, PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus, TransactionType,
-	UnspentOutput,
+	OnchainOperationId, OnchainTxStatus, PaymentDetails, PaymentDirection, PaymentKind,
+	PaymentStatus, PreparedOnchainTx, TransactionType, UnspentOutput,
 };
 use crate::runtime::Runtime;
 use crate::tx_broadcaster::BroadcastPackage;
@@ -82,6 +83,7 @@ use crate::types::{
 	UserSpliceId,
 };
 use crate::wallet::payment_tracker::{tracks_channel, FundingTxCandidate, TrackedOnchainPayment};
+use crate::wallet::prepared_tx::{PreparedOnchainTxRecord, PreparedSendKind, PreparedSendRequest};
 use crate::wallet::provenance::{
 	ChannelLiveness, ChannelTxFacts, ChannelTxFactsRejection, FactsAdmission, FactsRecordOutcome,
 	FactsRetention, LocalFundingFigures, RetentionCheck, TxProvenance,
@@ -96,6 +98,25 @@ pub(crate) enum OnchainSendAmount {
 	ExactRetainingReserve { amount_sats: u64, cur_anchor_reserve_sats: u64 },
 	AllRetainingReserve { cur_anchor_reserve_sats: u64 },
 	AllDrainingReserve,
+}
+
+pub(crate) enum PreparedSendAmount {
+	AllDrainingReserve,
+	Exact { amount_sats: u64, cur_anchor_reserve_sats: u64 },
+}
+
+impl PreparedSendAmount {
+	fn into_parts(self) -> (OnchainSendAmount, PreparedSendKind) {
+		match self {
+			Self::AllDrainingReserve => {
+				(OnchainSendAmount::AllDrainingReserve, PreparedSendKind::All)
+			},
+			Self::Exact { amount_sats, cur_anchor_reserve_sats } => (
+				OnchainSendAmount::ExactRetainingReserve { amount_sats, cur_anchor_reserve_sats },
+				PreparedSendKind::Exact { amount_sats },
+			),
+		}
+	}
 }
 
 /// Discarded splice events and tracker entries whose removal waits until the events are queued.
@@ -129,6 +150,7 @@ mod owned_locks;
 mod payment_stores;
 pub(crate) mod payment_tracker;
 pub(crate) mod persist;
+mod prepared_tx;
 pub(crate) mod provenance;
 pub(crate) mod ser;
 #[cfg(test)]
@@ -702,7 +724,7 @@ impl Wallet {
 	}
 
 	/// The height of the chain tip the wallet has seen.
-	fn latest_checkpoint_height(&self) -> u32 {
+	pub(crate) fn latest_checkpoint_height(&self) -> u32 {
 		self.inner.lock().expect("lock").latest_checkpoint().height()
 	}
 
@@ -2991,6 +3013,10 @@ impl Wallet {
 
 	pub(crate) fn tx_status(&self, txid: &Txid) -> Option<OnchainTxStatus> {
 		let locked_wallet = self.inner.lock().expect("lock");
+		Self::tx_status_inner(&locked_wallet, txid)
+	}
+
+	fn tx_status_inner(locked_wallet: &bdk_wallet::Wallet, txid: &Txid) -> Option<OnchainTxStatus> {
 		let graph = locked_wallet.tx_graph();
 		let tx = graph.get_tx(*txid)?;
 
@@ -3185,6 +3211,410 @@ impl Wallet {
 			.map_err(|_| Error::InvalidAddress)
 	}
 
+	fn build_and_sign_send_tx(
+		&self, locked_wallet: &mut PersistedWallet<KVStoreWalletPersister>,
+		address: &bitcoin::Address, send_amount: &OnchainSendAmount, fee_rate: FeeRate,
+		min_confirmations: Option<u32>,
+	) -> Result<(Transaction, u64, u64), Error> {
+		let unreported = self.unreported_round_outputs(locked_wallet);
+		let dest_script = address.script_pubkey();
+
+		// Prepare the tx_builder. We properly check the reserve requirements (again) further down.
+		let mut max_drain_amount = None;
+		let mut tx_builder = match *send_amount {
+			OnchainSendAmount::ExactRetainingReserve { amount_sats, .. } => {
+				let mut tx_builder = locked_wallet.build_tx();
+				let amount = Amount::from_sat(amount_sats);
+				tx_builder.add_recipient(dest_script.clone(), amount).fee_rate(fee_rate);
+				tx_builder
+			},
+			OnchainSendAmount::AllRetainingReserve { cur_anchor_reserve_sats }
+				if cur_anchor_reserve_sats > DUST_LIMIT_SATS =>
+			{
+				let (max_amount, tmp_psbt) = self.get_max_drain_amount(
+					locked_wallet,
+					dest_script.clone(),
+					cur_anchor_reserve_sats,
+					fee_rate,
+					min_confirmations,
+				)?;
+				max_drain_amount = Some(max_amount);
+
+				let estimated_tx_fee =
+					locked_wallet.calculate_fee(&tmp_psbt.unsigned_tx).map_err(|e| {
+						log_error!(
+							self.logger,
+							"Failed to calculate fee of temporary transaction: {}",
+							e
+						);
+						e
+					})?;
+
+				let mut tx_builder = locked_wallet.build_tx();
+				tx_builder
+					.add_recipient(dest_script.clone(), Amount::from_sat(max_amount))
+					.fee_absolute(estimated_tx_fee);
+				tx_builder
+			},
+			OnchainSendAmount::AllDrainingReserve
+			| OnchainSendAmount::AllRetainingReserve { cur_anchor_reserve_sats: _ } => {
+				let mut tx_builder = locked_wallet.build_tx();
+				tx_builder.drain_wallet().drain_to(dest_script.clone()).fee_rate(fee_rate);
+				tx_builder
+			},
+		};
+		if let Some(min_confirms) = min_confirmations.filter(|&n| n > 0) {
+			tx_builder.exclude_below_confirmations(min_confirms);
+		}
+		unreported.into_iter().for_each(|outpoint| {
+			tx_builder.add_unspendable(outpoint);
+		});
+
+		let mut psbt = match tx_builder.finish() {
+			Ok(psbt) => {
+				log_trace!(self.logger, "Created PSBT: {:?}", psbt);
+				psbt
+			},
+			Err(err) => {
+				log_error!(self.logger, "Failed to create transaction: {}", err);
+				return Err(err.into());
+			},
+		};
+
+		// Check the reserve requirements (again) and return an error if they aren't met.
+		match *send_amount {
+			OnchainSendAmount::ExactRetainingReserve { amount_sats, cur_anchor_reserve_sats } => {
+				let spendable_amount_sats = self
+					.get_balances_inner(locked_wallet, cur_anchor_reserve_sats)
+					.map(|(_, s)| s)
+					.unwrap_or(0);
+				let tx_fee_sats = locked_wallet
+					.calculate_fee(&psbt.unsigned_tx)
+					.map_err(|e| {
+						log_error!(
+							self.logger,
+							"Failed to calculate fee of candidate transaction: {}",
+							e
+						);
+						e
+					})?
+					.to_sat();
+				if spendable_amount_sats < amount_sats.saturating_add(tx_fee_sats) {
+					log_error!(self.logger,
+						"Unable to send payment due to insufficient funds. Available: {}sats, Required: {}sats + {}sats fee",
+						spendable_amount_sats,
+						amount_sats,
+						tx_fee_sats,
+					);
+					return Err(Error::InsufficientFunds);
+				}
+			},
+			OnchainSendAmount::AllRetainingReserve { cur_anchor_reserve_sats } => {
+				let spendable_amount_sats = self
+					.get_balances_inner(locked_wallet, cur_anchor_reserve_sats)
+					.map(|(_, s)| s)
+					.unwrap_or(0);
+				let (sent, received) = locked_wallet.sent_and_received(&psbt.unsigned_tx);
+				let drain_amount = sent - received;
+				if spendable_amount_sats < drain_amount.to_sat() {
+					log_error!(self.logger,
+						"Unable to send payment due to insufficient funds. Available: {}sats, Required: {}",
+						spendable_amount_sats,
+						drain_amount,
+					);
+					return Err(Error::InsufficientFunds);
+				}
+			},
+			OnchainSendAmount::AllDrainingReserve => {},
+		}
+
+		match locked_wallet.sign_with_signers(
+			&mut psbt,
+			&self.signers.each_ref(),
+			SignOptions::default(),
+		) {
+			Ok(finalized) => {
+				if !finalized {
+					return Err(Error::OnchainTxCreationFailed);
+				}
+			},
+			Err(err) => {
+				log_error!(self.logger, "Failed to create transaction: {}", err);
+				return Err(err.into());
+			},
+		}
+
+		let tx = psbt.extract_tx().map_err(|e| {
+			log_error!(self.logger, "Failed to extract transaction: {}", e);
+			e
+		})?;
+		let fee_sats = locked_wallet
+			.calculate_fee(&tx)
+			.map_err(|e| {
+				log_error!(self.logger, "Failed to calculate fee of signed transaction: {}", e);
+				e
+			})?
+			.to_sat();
+		let amount_sats = match *send_amount {
+			OnchainSendAmount::ExactRetainingReserve { amount_sats, .. } => amount_sats,
+			OnchainSendAmount::AllRetainingReserve { cur_anchor_reserve_sats }
+				if cur_anchor_reserve_sats > DUST_LIMIT_SATS =>
+			{
+				max_drain_amount.ok_or(Error::OnchainTxCreationFailed)?
+			},
+			OnchainSendAmount::AllDrainingReserve
+			| OnchainSendAmount::AllRetainingReserve { cur_anchor_reserve_sats: _ } => tx
+				.output
+				.iter()
+				.find(|output| output.script_pubkey == dest_script)
+				.map(|output| output.value.to_sat())
+				.ok_or(Error::OnchainTxCreationFailed)?,
+		};
+
+		Ok((tx, amount_sats, fee_sats))
+	}
+
+	async fn ensure_prepared_tx_applied(
+		&self, locked_persister: &mut KVStoreWalletPersister, op_id: OnchainOperationId,
+		tx: &Transaction,
+	) -> Result<bool, Error> {
+		enum PreparedTxApplyPlan {
+			AlreadyResolved,
+			ApplyUnconfirmed,
+			ConflictOrMissingParentInGraph,
+			EnsurePaymentRecordsOnly,
+			InsertRawTxOnly,
+		}
+
+		let txid = tx.compute_txid();
+		let plan = {
+			let locked_wallet = self.inner.lock().expect("lock");
+			if matches!(
+				Self::tx_status_inner(&locked_wallet, &txid),
+				Some(OnchainTxStatus::Confirmed { .. } | OnchainTxStatus::Conflicted { .. })
+			) {
+				PreparedTxApplyPlan::AlreadyResolved
+			} else {
+				let in_view: HashSet<Txid> =
+					locked_wallet.transactions().map(|tx| tx.tx_node.txid).collect();
+				if in_view.contains(&txid) {
+					PreparedTxApplyPlan::EnsurePaymentRecordsOnly
+				} else {
+					let graph = locked_wallet.tx_graph();
+					let in_graph = graph.get_tx(txid).is_some();
+					// Same conflict and parent rules as `restore_evicted_sends`, without replacing
+					// any canonical transaction or resurrecting an evicted parent.
+					let displaces_a_conflict = tx.input.iter().any(|txin| {
+						graph
+							.outspends(txin.previous_output)
+							.iter()
+							.any(|other| *other != txid && in_view.contains(other))
+					});
+					let returns_a_parent = tx.input.iter().any(|txin| {
+						let parent_txid = txin.previous_output.txid;
+						graph.get_tx(parent_txid).is_some() && !in_view.contains(&parent_txid)
+					});
+					if displaces_a_conflict || returns_a_parent {
+						if in_graph {
+							PreparedTxApplyPlan::ConflictOrMissingParentInGraph
+						} else {
+							PreparedTxApplyPlan::InsertRawTxOnly
+						}
+					} else {
+						PreparedTxApplyPlan::ApplyUnconfirmed
+					}
+				}
+			}
+		};
+
+		let to_io = |err: Error| {
+			lightning::io::Error::new(lightning::io::ErrorKind::Other, err.to_string())
+		};
+		match plan {
+			PreparedTxApplyPlan::AlreadyResolved
+			| PreparedTxApplyPlan::ConflictOrMissingParentInGraph => Ok(false),
+			PreparedTxApplyPlan::InsertRawTxOnly => {
+				let guard = self
+					.input_owners
+					.fail_stop()
+					.arm(FailStopOperation::PreparedOnchainTxPersist, op_id.payment_id);
+				let persist_res: Result<(), lightning::io::Error> = async {
+					let change_set = {
+						let mut locked_wallet = self.inner.lock().expect("lock");
+						let mut tx_update = TxUpdate::default();
+						tx_update.txs.push(Arc::new(tx.clone()));
+						locked_wallet
+							.apply_update(Update { tx_update, ..Default::default() })
+							.map_err(|e| {
+								lightning::io::Error::new(
+									lightning::io::ErrorKind::Other,
+									e.to_string(),
+								)
+							})?;
+						locked_wallet.take_staged().unwrap_or_default()
+					};
+					locked_persister
+						.persist_changeset(change_set)
+						.await
+						.map_err(lightning::io::Error::from)
+				}
+				.await;
+				guard.observe(persist_res).map_err(|e| {
+					log_error!(
+						self.logger,
+						"Failed to persist raw prepared transaction {}: {}",
+						txid,
+						e
+					);
+					Error::FailStopped
+				})?;
+				Ok(false)
+			},
+			PreparedTxApplyPlan::ApplyUnconfirmed
+			| PreparedTxApplyPlan::EnsurePaymentRecordsOnly => {
+				let need_bdk_apply = matches!(plan, PreparedTxApplyPlan::ApplyUnconfirmed);
+				let guard = self
+					.input_owners
+					.fail_stop()
+					.arm(FailStopOperation::PreparedOnchainTxPersist, op_id.payment_id);
+				let persist_res: Result<(), lightning::io::Error> = async {
+					if need_bdk_apply {
+						let (events, change_set) = {
+							let mut locked_wallet = self.inner.lock().expect("lock");
+							let seen_at = Self::next_seen_at(&locked_wallet, tx);
+							let events =
+								locked_wallet.apply_unconfirmed_txs_events([(tx.clone(), seen_at)]);
+							(events, locked_wallet.take_staged().unwrap_or_default())
+						};
+						locked_persister
+							.persist_changeset(change_set)
+							.await
+							.map_err(lightning::io::Error::from)?;
+						self.update_payment_store(events).await.map_err(to_io)?;
+					}
+					let pid = PaymentId(txid.to_byte_array());
+					let has_payment =
+						self.payment_stores.payment(&pid).await.map_err(to_io)?.is_some();
+					let has_tracked =
+						self.payment_stores.tracked_payment(&pid).await.map_err(to_io)?.is_some();
+					if !has_payment || !has_tracked {
+						self.record_wallet_tx(
+							txid,
+							tx,
+							PaymentStatus::Pending,
+							ConfirmationStatus::Unconfirmed,
+						)
+						.await
+						.map_err(to_io)?;
+					}
+					Ok(())
+				}
+				.await;
+				guard.observe(persist_res).map_err(|e| {
+					log_error!(
+						self.logger,
+						"Failed to persist prepared transaction {}: {}",
+						txid,
+						e
+					);
+					Error::FailStopped
+				})?;
+				Ok(true)
+			},
+		}
+	}
+
+	pub(crate) async fn prepare_send_to_address(
+		&self, op_id: OnchainOperationId, address: &bitcoin::Address,
+		prepared_amount: PreparedSendAmount, fee_rate: Option<FeeRate>,
+		min_confirmations: Option<u32>,
+	) -> Result<PreparedOnchainTx, Error> {
+		self.parse_and_validate_address(address)?;
+		let floor = FEERATE_FLOOR_SATS_PER_KW as u64;
+		if fee_rate.is_some_and(|rate| rate.to_sat_per_kwu() < floor) {
+			return Err(Error::InvalidFeeRate);
+		}
+		let resolved_fee_rate = fee_rate.unwrap_or_else(|| {
+			self.fee_estimator.estimate_fee_rate(ConfirmationTarget::OnchainPayment)
+		});
+		if resolved_fee_rate.to_sat_per_kwu() < floor {
+			return Err(Error::InvalidFeeRate);
+		}
+
+		let (send_amount, kind) = prepared_amount.into_parts();
+		let expected_request =
+			PreparedSendRequest::new(address.script_pubkey(), kind, fee_rate, min_confirmations);
+
+		let mut locked_persister = self.persister.lock().await;
+		self.input_owners.fail_stop().admit()?;
+		if let Some(existing) = locked_persister.read_prepared_onchain_tx(op_id).await? {
+			if existing.request != expected_request {
+				return Err(Error::PreparedOnchainTxMismatch);
+			}
+			self.ensure_prepared_tx_applied(&mut locked_persister, op_id, &existing.tx).await?;
+			return Ok(existing.summary());
+		}
+
+		let (tx, amount_sats, fee_sats) = {
+			let mut locked_wallet = self.inner.lock().expect("lock");
+			self.build_and_sign_send_tx(
+				&mut locked_wallet,
+				address,
+				&send_amount,
+				resolved_fee_rate,
+				min_confirmations,
+			)?
+		};
+		let record = PreparedOnchainTxRecord {
+			tx,
+			request: expected_request,
+			amount_sats,
+			fee_sats,
+			feerate_sat_per_kwu: resolved_fee_rate.to_sat_per_kwu(),
+		};
+
+		let guard = self
+			.input_owners
+			.fail_stop()
+			.arm(FailStopOperation::PreparedOnchainTxWrite, op_id.payment_id);
+		let write_res = locked_persister.write_prepared_onchain_tx(op_id, &record).await;
+		guard.observe(write_res).map_err(|e| {
+			log_error!(
+				self.logger,
+				"Failed to persist prepared transaction record for {}: {}",
+				op_id.payment_id,
+				e
+			);
+			Error::FailStopped
+		})?;
+
+		self.ensure_prepared_tx_applied(&mut locked_persister, op_id, &record.tx).await?;
+		Ok(record.summary())
+	}
+
+	pub(crate) async fn prepared_onchain_tx(
+		&self, op_id: OnchainOperationId,
+	) -> Result<Option<PreparedOnchainTx>, Error> {
+		let locked_persister = self.persister.lock().await;
+		Ok(locked_persister.read_prepared_onchain_tx(op_id).await?.map(|r| r.summary()))
+	}
+
+	pub(crate) async fn broadcast_prepared_onchain_tx(
+		&self, op_id: OnchainOperationId,
+	) -> Result<Txid, Error> {
+		self.input_owners.fail_stop().admit()?;
+		let mut locked_persister = self.persister.lock().await;
+		self.input_owners.fail_stop().admit()?;
+		let Some(record) = locked_persister.read_prepared_onchain_tx(op_id).await? else {
+			return Err(Error::InvalidPaymentId);
+		};
+		let txid = record.tx.compute_txid();
+		if self.ensure_prepared_tx_applied(&mut locked_persister, op_id, &record.tx).await? {
+			self.broadcaster.broadcast(record.tx);
+		}
+		Ok(txid)
+	}
+
 	pub(crate) async fn send_to_address(
 		&self, address: &bitcoin::Address, send_amount: OnchainSendAmount,
 		fee_rate: Option<FeeRate>, min_confirmations: Option<u32>,
@@ -3197,140 +3627,16 @@ impl Wallet {
 			fee_rate.unwrap_or_else(|| self.fee_estimator.estimate_fee_rate(confirmation_target));
 
 		let mut locked_persister = self.persister.lock().await;
+		self.input_owners.fail_stop().admit()?;
 		let (tx, seen_at, events, change_set) = {
 			let mut locked_wallet = self.inner.lock().expect("lock");
-			let unreported = self.unreported_round_outputs(&locked_wallet);
-
-			// Prepare the tx_builder. We properly check the reserve requirements (again) further down.
-			let mut tx_builder = match send_amount {
-				OnchainSendAmount::ExactRetainingReserve { amount_sats, .. } => {
-					let mut tx_builder = locked_wallet.build_tx();
-					let amount = Amount::from_sat(amount_sats);
-					tx_builder.add_recipient(address.script_pubkey(), amount).fee_rate(fee_rate);
-					tx_builder
-				},
-				OnchainSendAmount::AllRetainingReserve { cur_anchor_reserve_sats }
-					if cur_anchor_reserve_sats > DUST_LIMIT_SATS =>
-				{
-					let (max_amount, tmp_psbt) = self.get_max_drain_amount(
-						&mut locked_wallet,
-						address.script_pubkey(),
-						cur_anchor_reserve_sats,
-						fee_rate,
-						min_confirmations,
-					)?;
-
-					let estimated_tx_fee =
-						locked_wallet.calculate_fee(&tmp_psbt.unsigned_tx).map_err(|e| {
-							log_error!(
-								self.logger,
-								"Failed to calculate fee of temporary transaction: {}",
-								e
-							);
-							e
-						})?;
-
-					let mut tx_builder = locked_wallet.build_tx();
-					tx_builder
-						.add_recipient(address.script_pubkey(), Amount::from_sat(max_amount))
-						.fee_absolute(estimated_tx_fee);
-					tx_builder
-				},
-				OnchainSendAmount::AllDrainingReserve
-				| OnchainSendAmount::AllRetainingReserve { cur_anchor_reserve_sats: _ } => {
-					let mut tx_builder = locked_wallet.build_tx();
-					tx_builder.drain_wallet().drain_to(address.script_pubkey()).fee_rate(fee_rate);
-					tx_builder
-				},
-			};
-			if let Some(min_confirms) = min_confirmations.filter(|&n| n > 0) {
-				tx_builder.exclude_below_confirmations(min_confirms);
-			}
-			unreported.into_iter().for_each(|outpoint| {
-				tx_builder.add_unspendable(outpoint);
-			});
-
-			let mut psbt = match tx_builder.finish() {
-				Ok(psbt) => {
-					log_trace!(self.logger, "Created PSBT: {:?}", psbt);
-					psbt
-				},
-				Err(err) => {
-					log_error!(self.logger, "Failed to create transaction: {}", err);
-					return Err(err.into());
-				},
-			};
-
-			// Check the reserve requirements (again) and return an error if they aren't met.
-			match send_amount {
-				OnchainSendAmount::ExactRetainingReserve {
-					amount_sats,
-					cur_anchor_reserve_sats,
-				} => {
-					let spendable_amount_sats = self
-						.get_balances_inner(&locked_wallet, cur_anchor_reserve_sats)
-						.map(|(_, s)| s)
-						.unwrap_or(0);
-					let tx_fee_sats = locked_wallet
-						.calculate_fee(&psbt.unsigned_tx)
-						.map_err(|e| {
-							log_error!(
-								self.logger,
-								"Failed to calculate fee of candidate transaction: {}",
-								e
-							);
-							e
-						})?
-						.to_sat();
-					if spendable_amount_sats < amount_sats.saturating_add(tx_fee_sats) {
-						log_error!(self.logger,
-							"Unable to send payment due to insufficient funds. Available: {}sats, Required: {}sats + {}sats fee",
-							spendable_amount_sats,
-							amount_sats,
-							tx_fee_sats,
-						);
-						return Err(Error::InsufficientFunds);
-					}
-				},
-				OnchainSendAmount::AllRetainingReserve { cur_anchor_reserve_sats } => {
-					let spendable_amount_sats = self
-						.get_balances_inner(&locked_wallet, cur_anchor_reserve_sats)
-						.map(|(_, s)| s)
-						.unwrap_or(0);
-					let (sent, received) = locked_wallet.sent_and_received(&psbt.unsigned_tx);
-					let drain_amount = sent - received;
-					if spendable_amount_sats < drain_amount.to_sat() {
-						log_error!(self.logger,
-							"Unable to send payment due to insufficient funds. Available: {}sats, Required: {}",
-							spendable_amount_sats,
-							drain_amount,
-						);
-						return Err(Error::InsufficientFunds);
-					}
-				},
-				_ => {},
-			}
-
-			match locked_wallet.sign_with_signers(
-				&mut psbt,
-				&self.signers.each_ref(),
-				SignOptions::default(),
-			) {
-				Ok(finalized) => {
-					if !finalized {
-						return Err(Error::OnchainTxCreationFailed);
-					}
-				},
-				Err(err) => {
-					log_error!(self.logger, "Failed to create transaction: {}", err);
-					return Err(err.into());
-				},
-			}
-
-			let tx = psbt.extract_tx().map_err(|e| {
-				log_error!(self.logger, "Failed to extract transaction: {}", e);
-				e
-			})?;
+			let (tx, _, _) = self.build_and_sign_send_tx(
+				&mut locked_wallet,
+				address,
+				&send_amount,
+				fee_rate,
+				min_confirmations,
+			)?;
 			// The wallet learns of the transaction here rather than from the next sync, so that
 			// nothing built before then spends the same inputs.
 			let seen_at = Self::next_seen_at(&locked_wallet, &tx);
@@ -4939,6 +5245,7 @@ impl Wallet {
 		}
 
 		let mut locked_persister = self.persister.lock().await;
+		self.input_owners.fail_stop().admit()?;
 		let mut locked_wallet = self.inner.lock().expect("lock");
 
 		let old_fee_rate = locked_wallet.calculate_fee_rate(&old_tx).map_err(|e| {
@@ -17350,5 +17657,851 @@ mod tests {
 				FailStopOperation::OwnedLockWrite,
 			]
 		);
+	}
+
+	async fn assert_no_broadcast(wallet: &Wallet) {
+		assert!(
+			tokio::time::timeout(
+				std::time::Duration::from_millis(50),
+				wallet.broadcaster.next_package(),
+			)
+			.await
+			.is_err(),
+			"expected no transaction to be queued for broadcast"
+		);
+	}
+
+	async fn next_broadcast_txid(wallet: &Wallet) -> Txid {
+		let package = tokio::time::timeout(
+			std::time::Duration::from_secs(1),
+			wallet.broadcaster.next_package(),
+		)
+		.await
+		.expect("expected a transaction to be queued for broadcast");
+		let txs = package.into_sorted_transactions();
+		assert_eq!(txs.len(), 1);
+		txs[0].compute_txid()
+	}
+
+	fn external_address(wallet: &Wallet, index: u32) -> Address {
+		wallet.inner.lock().unwrap().peek_address(KeychainKind::External, index).address
+	}
+
+	fn test_op_id(tag: u8, version: u32) -> OnchainOperationId {
+		OnchainOperationId { payment_id: PaymentId([tag; 32]), version }
+	}
+
+	fn exact_send(amount_sats: u64) -> PreparedSendAmount {
+		PreparedSendAmount::Exact { amount_sats, cur_anchor_reserve_sats: 0 }
+	}
+
+	async fn fund_confirmed_wallet(wallet: &Wallet, input_byte: u8) -> Transaction {
+		let tx = wallet_paying_tx(wallet, input_byte);
+		insert_confirmed_tx(wallet, tx.clone(), 1);
+		let change_set = wallet.inner.lock().unwrap().take_staged().unwrap_or_default();
+		wallet.persister.lock().await.persist_changeset(change_set).await.unwrap();
+		tx
+	}
+
+	async fn raw_prepared_bytes(store: &Arc<DynStore>, op_id: OnchainOperationId) -> Vec<u8> {
+		let key = prepared_tx::prepared_tx_key(op_id);
+		KVStore::read(
+			&**store,
+			crate::io::PREPARED_ONCHAIN_TX_PERSISTENCE_PRIMARY_NAMESPACE,
+			crate::io::PREPARED_ONCHAIN_TX_PERSISTENCE_SECONDARY_NAMESPACE,
+			&key,
+		)
+		.await
+		.unwrap()
+	}
+
+	async fn write_raw_prepared_bytes(
+		store: &Arc<DynStore>, op_id: OnchainOperationId, bytes: Vec<u8>,
+	) {
+		let key = prepared_tx::prepared_tx_key(op_id);
+		KVStore::write(
+			&**store,
+			crate::io::PREPARED_ONCHAIN_TX_PERSISTENCE_PRIMARY_NAMESPACE,
+			crate::io::PREPARED_ONCHAIN_TX_PERSISTENCE_SECONDARY_NAMESPACE,
+			&key,
+			bytes,
+		)
+		.await
+		.unwrap();
+	}
+
+	#[tokio::test]
+	async fn prepare_send_persists_without_broadcasting_and_records_payment() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		fund_confirmed_wallet(&wallet, 1).await;
+
+		let op_id = test_op_id(0x11, 0);
+		let dest = external_address(&wallet, 50);
+		let fee_rate = FeeRate::from_sat_per_kwu(500);
+		let prepared = wallet
+			.prepare_send_to_address(op_id, &dest, exact_send(20_000), Some(fee_rate), Some(1))
+			.await
+			.unwrap();
+
+		assert_eq!(prepared.amount_sats, 20_000);
+		assert_eq!(prepared.feerate_sat_per_kwu, 500);
+		assert!(prepared.fee_sats > 0);
+		assert_no_broadcast(&wallet).await;
+		assert_eq!(wallet.prepared_onchain_tx(op_id).await.unwrap(), Some(prepared));
+		assert_eq!(wallet.tx_status(&prepared.txid), Some(OnchainTxStatus::Unconfirmed));
+
+		let pid = PaymentId(prepared.txid.to_byte_array());
+		assert!(record_of(&wallet, &pid).await.is_some());
+		assert!(entry_of(&wallet, &pid).await.is_some());
+		assert_eq!(wallet.latest_checkpoint_height(), 1);
+	}
+
+	#[tokio::test]
+	async fn prepare_send_is_idempotent_across_estimate_change_and_zero_confs() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		fund_confirmed_wallet(&wallet, 2).await;
+
+		let mut cache = HashMap::new();
+		cache.insert(ConfirmationTarget::OnchainPayment, FeeRate::from_sat_per_kwu(500));
+		wallet.fee_estimator.set_fee_rate_cache(cache);
+
+		let op_id = test_op_id(0x12, 0);
+		let dest = external_address(&wallet, 51);
+		let first = wallet
+			.prepare_send_to_address(op_id, &dest, exact_send(25_000), None, None)
+			.await
+			.unwrap();
+		assert_eq!(first.feerate_sat_per_kwu, 500);
+
+		let mut updated_cache = HashMap::new();
+		updated_cache.insert(ConfirmationTarget::OnchainPayment, FeeRate::from_sat_per_kwu(1_000));
+		wallet.fee_estimator.set_fee_rate_cache(updated_cache);
+
+		let second = wallet
+			.prepare_send_to_address(op_id, &dest, exact_send(25_000), None, Some(0))
+			.await
+			.unwrap();
+		assert_eq!(second, first);
+		assert_no_broadcast(&wallet).await;
+	}
+
+	#[tokio::test]
+	async fn prepare_send_rejects_mismatched_request_parameters() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		fund_confirmed_wallet(&wallet, 3).await;
+
+		let op_id = test_op_id(0x13, 0);
+		let dest = external_address(&wallet, 52);
+		let other_dest = external_address(&wallet, 53);
+		let fee_rate = FeeRate::from_sat_per_kwu(500);
+		wallet
+			.prepare_send_to_address(op_id, &dest, exact_send(20_000), Some(fee_rate), Some(1))
+			.await
+			.unwrap();
+
+		assert_eq!(
+			wallet
+				.prepare_send_to_address(
+					op_id,
+					&other_dest,
+					exact_send(20_000),
+					Some(fee_rate),
+					Some(1)
+				)
+				.await,
+			Err(Error::PreparedOnchainTxMismatch)
+		);
+		assert_eq!(
+			wallet
+				.prepare_send_to_address(op_id, &dest, exact_send(20_001), Some(fee_rate), Some(1))
+				.await,
+			Err(Error::PreparedOnchainTxMismatch)
+		);
+		assert_eq!(
+			wallet
+				.prepare_send_to_address(
+					op_id,
+					&dest,
+					PreparedSendAmount::AllDrainingReserve,
+					Some(fee_rate),
+					Some(1)
+				)
+				.await,
+			Err(Error::PreparedOnchainTxMismatch)
+		);
+		assert_eq!(
+			wallet
+				.prepare_send_to_address(
+					op_id,
+					&dest,
+					exact_send(20_000),
+					Some(FeeRate::from_sat_per_kwu(600)),
+					Some(1)
+				)
+				.await,
+			Err(Error::PreparedOnchainTxMismatch)
+		);
+		assert_eq!(
+			wallet.prepare_send_to_address(op_id, &dest, exact_send(20_000), None, Some(1)).await,
+			Err(Error::PreparedOnchainTxMismatch)
+		);
+		assert_eq!(
+			wallet
+				.prepare_send_to_address(op_id, &dest, exact_send(20_000), Some(fee_rate), None)
+				.await,
+			Err(Error::PreparedOnchainTxMismatch)
+		);
+		assert_eq!(
+			wallet
+				.prepare_send_to_address(op_id, &dest, exact_send(20_000), Some(fee_rate), Some(2))
+				.await,
+			Err(Error::PreparedOnchainTxMismatch)
+		);
+	}
+
+	#[tokio::test]
+	async fn prepare_send_rejects_fee_rate_below_floor_without_writing_or_stopping() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let (cell, _woken) = FailStopCell::new(None);
+		let wallet =
+			new_test_wallet_stopping_on(Arc::clone(&store), false, Arc::clone(&cell)).await;
+		fund_confirmed_wallet(&wallet, 4).await;
+
+		let op_id = test_op_id(0x14, 0);
+		let dest = external_address(&wallet, 54);
+		let low_rate = FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64 - 1);
+		assert_eq!(
+			wallet
+				.prepare_send_to_address(op_id, &dest, exact_send(20_000), Some(low_rate), Some(1))
+				.await,
+			Err(Error::InvalidFeeRate)
+		);
+		assert_eq!(wallet.prepared_onchain_tx(op_id).await.unwrap(), None);
+		assert!(!cell.is_set());
+	}
+
+	#[tokio::test]
+	async fn prepare_send_insufficient_funds_writes_nothing_and_does_not_fail_stop() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let (cell, _woken) = FailStopCell::new(None);
+		let wallet =
+			new_test_wallet_stopping_on(Arc::clone(&store), false, Arc::clone(&cell)).await;
+		fund_confirmed_wallet(&wallet, 4).await;
+
+		let op_id = test_op_id(0x14, 1);
+		let dest = external_address(&wallet, 54);
+		assert_eq!(
+			wallet
+				.prepare_send_to_address(op_id, &dest, exact_send(500_000), None, Some(1))
+				.await,
+			Err(Error::InsufficientFunds)
+		);
+		assert_eq!(wallet.prepared_onchain_tx(op_id).await.unwrap(), None);
+		assert!(!cell.is_set());
+	}
+
+	#[tokio::test]
+	async fn prepared_tx_store_distinguishes_corrupt_record_from_io_error() {
+		let fail_store = FailSwitchStore::failing_only(
+			crate::io::PREPARED_ONCHAIN_TX_PERSISTENCE_PRIMARY_NAMESPACE,
+		);
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+		let (cell, _woken) = FailStopCell::new(None);
+		let wallet =
+			new_test_wallet_stopping_on(Arc::clone(&store), false, Arc::clone(&cell)).await;
+		fund_confirmed_wallet(&wallet, 5).await;
+
+		let op_id = test_op_id(0x15, 0);
+		let dest = external_address(&wallet, 55);
+		assert_eq!(wallet.broadcast_prepared_onchain_tx(op_id).await, Err(Error::InvalidPaymentId));
+		assert!(!cell.is_set());
+
+		write_raw_prepared_bytes(&store, op_id, vec![0xff, 0x02, 0x03]).await;
+		assert_eq!(wallet.prepared_onchain_tx(op_id).await, Err(Error::CorruptPreparedOnchainTx));
+		assert_eq!(
+			wallet.prepare_send_to_address(op_id, &dest, exact_send(20_000), None, Some(1)).await,
+			Err(Error::CorruptPreparedOnchainTx)
+		);
+		assert_eq!(
+			wallet.broadcast_prepared_onchain_tx(op_id).await,
+			Err(Error::CorruptPreparedOnchainTx)
+		);
+		assert!(!cell.is_set());
+
+		let valid_op = test_op_id(0x15, 1);
+		wallet
+			.prepare_send_to_address(
+				valid_op,
+				&dest,
+				exact_send(20_000),
+				Some(FeeRate::from_sat_per_kwu(253)),
+				Some(1),
+			)
+			.await
+			.unwrap();
+		let mut low_feerate = prepared_tx::PreparedOnchainTxRecord::decode(
+			&raw_prepared_bytes(&store, valid_op).await,
+		)
+		.unwrap();
+		low_feerate.feerate_sat_per_kwu = 252;
+		use lightning::util::ser::Writeable;
+		write_raw_prepared_bytes(&store, valid_op, low_feerate.encode()).await;
+		assert_eq!(
+			wallet.prepared_onchain_tx(valid_op).await,
+			Err(Error::CorruptPreparedOnchainTx)
+		);
+		assert!(!cell.is_set());
+
+		fail_store.fail_reads.store(true, Ordering::Release);
+		assert_eq!(wallet.prepared_onchain_tx(op_id).await, Err(Error::PersistenceFailed));
+		assert_eq!(
+			wallet.prepare_send_to_address(op_id, &dest, exact_send(20_000), None, Some(1)).await,
+			Err(Error::PersistenceFailed)
+		);
+		assert_eq!(
+			wallet.broadcast_prepared_onchain_tx(op_id).await,
+			Err(Error::PersistenceFailed)
+		);
+		assert!(!cell.is_set());
+	}
+
+	#[tokio::test]
+	async fn broadcast_recovers_crash_before_bdk_persist() {
+		let store_a: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet_a = new_test_wallet(Arc::clone(&store_a), false).await;
+		let coin = fund_confirmed_wallet(&wallet_a, 6).await;
+
+		let op_id = test_op_id(0x16, 0);
+		let dest = external_address(&wallet_a, 56);
+		let prepared = wallet_a
+			.prepare_send_to_address(
+				op_id,
+				&dest,
+				exact_send(20_000),
+				Some(FeeRate::from_sat_per_kwu(500)),
+				Some(1),
+			)
+			.await
+			.unwrap();
+		let raw = raw_prepared_bytes(&store_a, op_id).await;
+		drop(wallet_a);
+
+		let store_b: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet_b = new_test_wallet(Arc::clone(&store_b), false).await;
+		insert_confirmed_tx(&wallet_b, coin, 1);
+		let change_set = wallet_b.inner.lock().unwrap().take_staged().unwrap_or_default();
+		wallet_b.persister.lock().await.persist_changeset(change_set).await.unwrap();
+		write_raw_prepared_bytes(&store_b, op_id, raw).await;
+
+		assert_eq!(wallet_b.tx_status(&prepared.txid), None);
+		let pid = PaymentId(prepared.txid.to_byte_array());
+		assert!(record_of(&wallet_b, &pid).await.is_none());
+		assert!(entry_of(&wallet_b, &pid).await.is_none());
+
+		let txid = wallet_b.broadcast_prepared_onchain_tx(op_id).await.unwrap();
+		assert_eq!(txid, prepared.txid);
+		assert_eq!(next_broadcast_txid(&wallet_b).await, txid);
+		assert_eq!(wallet_b.tx_status(&txid), Some(OnchainTxStatus::Unconfirmed));
+		assert!(record_of(&wallet_b, &pid).await.is_some());
+		assert!(entry_of(&wallet_b, &pid).await.is_some());
+
+		drop(wallet_b);
+		let reloaded = new_test_wallet(store_b, true).await;
+		assert_eq!(reloaded.tx_status(&txid), Some(OnchainTxStatus::Unconfirmed));
+		assert!(reloaded.list_unspent().iter().any(|u| u.outpoint.txid == txid && u.is_internal));
+	}
+
+	#[tokio::test]
+	async fn broadcast_and_reprepare_recover_missing_payment_and_tracker_records() {
+		for (remove_payment, remove_tracker) in [(true, true), (true, false), (false, true)] {
+			let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+			let wallet = new_test_wallet(Arc::clone(&store), false).await;
+			fund_confirmed_wallet(&wallet, 7).await;
+
+			let op_id = test_op_id(0x17, 0);
+			let dest = external_address(&wallet, 57);
+			let prepared = wallet
+				.prepare_send_to_address(
+					op_id,
+					&dest,
+					exact_send(20_000),
+					Some(FeeRate::from_sat_per_kwu(500)),
+					Some(1),
+				)
+				.await
+				.unwrap();
+			let pid = PaymentId(prepared.txid.to_byte_array());
+			if remove_payment {
+				wallet.payment_stores.payment_store().remove(&pid).await.unwrap();
+			}
+			if remove_tracker {
+				wallet.payment_stores.payment_tracker().remove(&pid).await.unwrap();
+			}
+
+			let txid = wallet.broadcast_prepared_onchain_tx(op_id).await.unwrap();
+			assert_eq!(txid, prepared.txid);
+			assert_eq!(next_broadcast_txid(&wallet).await, txid);
+			assert!(record_of(&wallet, &pid).await.is_some());
+			assert!(entry_of(&wallet, &pid).await.is_some());
+		}
+
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		fund_confirmed_wallet(&wallet, 8).await;
+		let op_id = test_op_id(0x17, 1);
+		let dest = external_address(&wallet, 58);
+		let fee_rate = FeeRate::from_sat_per_kwu(500);
+		let prepared = wallet
+			.prepare_send_to_address(op_id, &dest, exact_send(20_000), Some(fee_rate), Some(1))
+			.await
+			.unwrap();
+		let pid = PaymentId(prepared.txid.to_byte_array());
+		wallet.payment_stores.payment_store().remove(&pid).await.unwrap();
+		wallet.payment_stores.payment_tracker().remove(&pid).await.unwrap();
+
+		let again = wallet
+			.prepare_send_to_address(op_id, &dest, exact_send(20_000), Some(fee_rate), Some(1))
+			.await
+			.unwrap();
+		assert_eq!(again, prepared);
+		assert!(record_of(&wallet, &pid).await.is_some());
+		assert!(entry_of(&wallet, &pid).await.is_some());
+		assert_no_broadcast(&wallet).await;
+	}
+
+	#[tokio::test]
+	async fn broadcast_does_not_displace_conflict_or_broadcast_when_conflicted() {
+		let store_a: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet_a = new_test_wallet(Arc::clone(&store_a), false).await;
+		let coin = fund_confirmed_wallet(&wallet_a, 9).await;
+		let op_id = test_op_id(0x18, 0);
+		let dest = external_address(&wallet_a, 59);
+		let prepared = wallet_a
+			.prepare_send_to_address(
+				op_id,
+				&dest,
+				exact_send(20_000),
+				Some(FeeRate::from_sat_per_kwu(500)),
+				Some(1),
+			)
+			.await
+			.unwrap();
+		let raw = raw_prepared_bytes(&store_a, op_id).await;
+		drop(wallet_a);
+
+		let store_b: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet_b = new_test_wallet(Arc::clone(&store_b), false).await;
+		insert_confirmed_tx(&wallet_b, coin.clone(), 1);
+		let conflict = tx_spending(&wallet_b, OutPoint::new(coin.compute_txid(), 0));
+		let conflict_txid = conflict.compute_txid();
+		insert_unconfirmed_tx(&wallet_b, conflict.clone());
+		let change_set = wallet_b.inner.lock().unwrap().take_staged().unwrap_or_default();
+		wallet_b.persister.lock().await.persist_changeset(change_set).await.unwrap();
+		write_raw_prepared_bytes(&store_b, op_id, raw).await;
+
+		assert_eq!(wallet_b.broadcast_prepared_onchain_tx(op_id).await.unwrap(), prepared.txid);
+		assert_no_broadcast(&wallet_b).await;
+		assert!(wallet_b
+			.inner
+			.lock()
+			.unwrap()
+			.transactions()
+			.any(|tx| tx.tx_node.txid == conflict_txid));
+		assert!(!wallet_b
+			.inner
+			.lock()
+			.unwrap()
+			.transactions()
+			.any(|tx| tx.tx_node.txid == prepared.txid));
+		drop(wallet_b);
+
+		let reloaded_b = new_test_wallet(store_b, true).await;
+		assert_eq!(reloaded_b.tx_status(&prepared.txid), Some(OnchainTxStatus::Unconfirmed));
+		assert_eq!(reloaded_b.broadcast_prepared_onchain_tx(op_id).await.unwrap(), prepared.txid);
+		assert_no_broadcast(&reloaded_b).await;
+		insert_confirmed_tx(&reloaded_b, conflict, 2);
+		assert_eq!(
+			reloaded_b.tx_status(&prepared.txid),
+			Some(OnchainTxStatus::Conflicted { by: conflict_txid, height: 2 })
+		);
+		assert_eq!(reloaded_b.broadcast_prepared_onchain_tx(op_id).await.unwrap(), prepared.txid);
+		assert_no_broadcast(&reloaded_b).await;
+	}
+
+	#[tokio::test]
+	async fn broadcast_does_not_resurrect_evicted_parent() {
+		let store_p1: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet_p1 = new_test_wallet(Arc::clone(&store_p1), false).await;
+		let parent_coin = fund_confirmed_wallet(&wallet_p1, 10).await;
+		let parent_op = test_op_id(0x18, 10);
+		let parent_dest = external_address(&wallet_p1, 60);
+		let parent_prepared = wallet_p1
+			.prepare_send_to_address(
+				parent_op,
+				&parent_dest,
+				exact_send(20_000),
+				Some(FeeRate::from_sat_per_kwu(500)),
+				Some(1),
+			)
+			.await
+			.unwrap();
+		let parent_tx = wallet_p1
+			.inner
+			.lock()
+			.unwrap()
+			.get_tx(parent_prepared.txid)
+			.unwrap()
+			.tx_node
+			.tx
+			.as_ref()
+			.clone();
+		let parent_txid = parent_prepared.txid;
+		let child_op = test_op_id(0x18, 1);
+		let child_dest = external_address(&wallet_p1, 65);
+		let child = wallet_p1
+			.prepare_send_to_address(
+				child_op,
+				&child_dest,
+				exact_send(20_000),
+				Some(FeeRate::from_sat_per_kwu(500)),
+				None,
+			)
+			.await
+			.unwrap();
+		let child_raw = raw_prepared_bytes(&store_p1, child_op).await;
+		drop(wallet_p1);
+
+		let store_p2: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet_p2 = new_test_wallet(Arc::clone(&store_p2), false).await;
+		insert_confirmed_tx(&wallet_p2, parent_coin, 1);
+		wallet_p2.inner.lock().unwrap().apply_unconfirmed_txs([(parent_tx, 100)]);
+		wallet_p2.inner.lock().unwrap().apply_evicted_txs([(parent_txid, 1_000_000_000)]);
+		let change_set = wallet_p2.inner.lock().unwrap().take_staged().unwrap_or_default();
+		wallet_p2.persister.lock().await.persist_changeset(change_set).await.unwrap();
+		write_raw_prepared_bytes(&store_p2, child_op, child_raw).await;
+
+		assert_eq!(wallet_p2.broadcast_prepared_onchain_tx(child_op).await.unwrap(), child.txid);
+		assert_no_broadcast(&wallet_p2).await;
+		assert!(!wallet_p2
+			.inner
+			.lock()
+			.unwrap()
+			.transactions()
+			.any(|tx| tx.tx_node.txid == parent_txid));
+	}
+
+	#[tokio::test]
+	async fn broadcast_skips_already_confirmed_prepared_tx() {
+		let store_c: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet_c = new_test_wallet(Arc::clone(&store_c), false).await;
+		fund_confirmed_wallet(&wallet_c, 11).await;
+		let conf_op = test_op_id(0x18, 2);
+		let conf_dest = external_address(&wallet_c, 61);
+		let conf = wallet_c
+			.prepare_send_to_address(
+				conf_op,
+				&conf_dest,
+				exact_send(20_000),
+				Some(FeeRate::from_sat_per_kwu(500)),
+				Some(1),
+			)
+			.await
+			.unwrap();
+		let conf_tx =
+			wallet_c.inner.lock().unwrap().get_tx(conf.txid).unwrap().tx_node.tx.as_ref().clone();
+		insert_confirmed_tx(&wallet_c, conf_tx, 2);
+		assert_eq!(wallet_c.broadcast_prepared_onchain_tx(conf_op).await.unwrap(), conf.txid);
+		assert_no_broadcast(&wallet_c).await;
+	}
+
+	#[tokio::test]
+	async fn broadcast_reapplies_evicted_prepared_tx_when_unconflicted() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		fund_confirmed_wallet(&wallet, 15).await;
+
+		let op_id = test_op_id(0x1b, 0);
+		let dest = external_address(&wallet, 66);
+		let prepared = wallet
+			.prepare_send_to_address(
+				op_id,
+				&dest,
+				exact_send(20_000),
+				Some(FeeRate::from_sat_per_kwu(500)),
+				Some(1),
+			)
+			.await
+			.unwrap();
+		let evicted_at = SystemTime::now()
+			.duration_since(UNIX_EPOCH)
+			.unwrap()
+			.as_secs()
+			.saturating_add(60);
+		{
+			let mut locked = wallet.inner.lock().unwrap();
+			locked.apply_evicted_txs([(prepared.txid, evicted_at)]);
+			assert!(locked.tx_graph().get_tx(prepared.txid).is_some());
+			assert!(!locked.transactions().any(|tx| tx.tx_node.txid == prepared.txid));
+		}
+		let change_set = wallet.inner.lock().unwrap().take_staged().unwrap_or_default();
+		wallet.persister.lock().await.persist_changeset(change_set).await.unwrap();
+
+		assert_eq!(wallet.broadcast_prepared_onchain_tx(op_id).await.unwrap(), prepared.txid);
+		assert_eq!(next_broadcast_txid(&wallet).await, prepared.txid);
+		assert!(wallet
+			.inner
+			.lock()
+			.unwrap()
+			.transactions()
+			.any(|tx| tx.tx_node.txid == prepared.txid));
+		drop(wallet);
+
+		let reloaded = new_test_wallet(store, true).await;
+		assert!(reloaded
+			.inner
+			.lock()
+			.unwrap()
+			.transactions()
+			.any(|tx| tx.tx_node.txid == prepared.txid));
+	}
+
+	#[tokio::test]
+	async fn raw_tx_insert_io_error_fail_stops_with_persist_io() {
+		let store_a: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet_a = new_test_wallet(Arc::clone(&store_a), false).await;
+		let coin = fund_confirmed_wallet(&wallet_a, 16).await;
+		let op_id = test_op_id(0x1c, 0);
+		let dest = external_address(&wallet_a, 67);
+		wallet_a
+			.prepare_send_to_address(
+				op_id,
+				&dest,
+				exact_send(20_000),
+				Some(FeeRate::from_sat_per_kwu(500)),
+				Some(1),
+			)
+			.await
+			.unwrap();
+		let raw = raw_prepared_bytes(&store_a, op_id).await;
+		drop(wallet_a);
+
+		let fail_store =
+			FailSwitchStore::failing_only(crate::io::BDK_WALLET_TX_GRAPH_PRIMARY_NAMESPACE);
+		let store_b: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+		let (cell, _woken) = FailStopCell::new(None);
+		let wallet_b =
+			new_test_wallet_stopping_on(Arc::clone(&store_b), false, Arc::clone(&cell)).await;
+		insert_confirmed_tx(&wallet_b, coin.clone(), 1);
+		let conflict = tx_spending(&wallet_b, OutPoint::new(coin.compute_txid(), 0));
+		insert_unconfirmed_tx(&wallet_b, conflict);
+		let change_set = wallet_b.inner.lock().unwrap().take_staged().unwrap_or_default();
+		wallet_b.persister.lock().await.persist_changeset(change_set).await.unwrap();
+		write_raw_prepared_bytes(&store_b, op_id, raw).await;
+
+		fail_store.fail_writes.store(true, Ordering::Release);
+		assert_eq!(wallet_b.broadcast_prepared_onchain_tx(op_id).await, Err(Error::FailStopped));
+		let stop = cell.get().expect("fail-stop must be set");
+		assert_eq!(stop.operation, FailStopOperation::PreparedOnchainTxPersist);
+		assert_eq!(stop.record, FailStopRecord::Payment(op_id.payment_id));
+		assert!(matches!(stop.cause, crate::FailStopCause::Io { .. }));
+		assert_no_broadcast(&wallet_b).await;
+	}
+
+	#[derive(Clone)]
+	struct NamespaceGatedStore {
+		inner: Arc<InMemoryStore>,
+		gated_namespace: String,
+		gate_writes: Arc<AtomicBool>,
+		write_entered: Arc<tokio::sync::Notify>,
+		release: Arc<tokio::sync::Notify>,
+	}
+
+	impl KVStore for NamespaceGatedStore {
+		fn read(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+		) -> impl Future<Output = Result<Vec<u8>, io::Error>> + 'static + Send {
+			KVStore::read(&*self.inner, primary_namespace, secondary_namespace, key)
+		}
+
+		fn write(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+		) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
+			let inner = Arc::clone(&self.inner);
+			let should_gate = self.gate_writes.load(Ordering::Acquire)
+				&& primary_namespace == self.gated_namespace;
+			let write_entered = Arc::clone(&self.write_entered);
+			let release = Arc::clone(&self.release);
+			let primary_namespace = primary_namespace.to_string();
+			let secondary_namespace = secondary_namespace.to_string();
+			let key = key.to_string();
+			async move {
+				if should_gate {
+					write_entered.notify_one();
+					release.notified().await;
+				}
+				KVStore::write(&*inner, &primary_namespace, &secondary_namespace, &key, buf).await
+			}
+		}
+
+		fn remove(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+		) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
+			KVStore::remove(&*self.inner, primary_namespace, secondary_namespace, key, lazy)
+		}
+
+		fn list(
+			&self, primary_namespace: &str, secondary_namespace: &str,
+		) -> impl Future<Output = Result<Vec<String>, io::Error>> + 'static + Send {
+			KVStore::list(&*self.inner, primary_namespace, secondary_namespace)
+		}
+	}
+
+	impl PaginatedKVStore for NamespaceGatedStore {
+		fn list_paginated(
+			&self, primary_namespace: &str, secondary_namespace: &str,
+			page_token: Option<PageToken>,
+		) -> impl Future<Output = Result<PaginatedListResponse, io::Error>> + 'static + Send
+		{
+			PaginatedKVStore::list_paginated(
+				&*self.inner,
+				primary_namespace,
+				secondary_namespace,
+				page_token,
+			)
+		}
+	}
+
+	#[tokio::test]
+	async fn prepare_persist_cancellation_fail_stops_with_cancelled() {
+		let gated = NamespaceGatedStore {
+			inner: Arc::new(InMemoryStore::new()),
+			gated_namespace: crate::io::BDK_WALLET_TX_GRAPH_PRIMARY_NAMESPACE.to_string(),
+			gate_writes: Arc::new(AtomicBool::new(false)),
+			write_entered: Arc::new(tokio::sync::Notify::new()),
+			release: Arc::new(tokio::sync::Notify::new()),
+		};
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(gated.clone()));
+		let (cell, _woken) = FailStopCell::new(None);
+		let wallet =
+			new_test_wallet_stopping_on(Arc::clone(&store), false, Arc::clone(&cell)).await;
+		fund_confirmed_wallet(&wallet, 17).await;
+
+		gated.gate_writes.store(true, Ordering::Release);
+		let op_id = test_op_id(0x1d, 0);
+		let dest = external_address(&wallet, 68);
+		{
+			let fut =
+				wallet.prepare_send_to_address(op_id, &dest, exact_send(20_000), None, Some(1));
+			tokio::pin!(fut);
+			tokio::select! {
+				_ = &mut fut => panic!("prepare should park on gated persist write"),
+				_ = gated.write_entered.notified() => {},
+			}
+		}
+		gated.release.notify_waiters();
+		let stop = cell.get().expect("fail-stop must be set on cancel");
+		assert_eq!(stop.operation, FailStopOperation::PreparedOnchainTxPersist);
+		assert_eq!(stop.record, FailStopRecord::Payment(op_id.payment_id));
+		assert_eq!(stop.cause, crate::FailStopCause::Cancelled);
+	}
+
+	#[tokio::test]
+	async fn prepare_write_io_error_and_cancellation_fail_stop() {
+		let fail_store = FailSwitchStore::failing_only(
+			crate::io::PREPARED_ONCHAIN_TX_PERSISTENCE_PRIMARY_NAMESPACE,
+		);
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+		let (cell, _woken) = FailStopCell::new(None);
+		let wallet =
+			new_test_wallet_stopping_on(Arc::clone(&store), false, Arc::clone(&cell)).await;
+		fund_confirmed_wallet(&wallet, 12).await;
+
+		let op_id = test_op_id(0x19, 0);
+		let dest = external_address(&wallet, 62);
+		fail_store.fail_writes.store(true, Ordering::Release);
+		assert_eq!(
+			wallet.prepare_send_to_address(op_id, &dest, exact_send(20_000), None, Some(1)).await,
+			Err(Error::FailStopped)
+		);
+		let stop = cell.get().expect("fail-stop must be set");
+		assert_eq!(stop.operation, FailStopOperation::PreparedOnchainTxWrite);
+		assert_eq!(stop.record, FailStopRecord::Payment(op_id.payment_id));
+		assert!(matches!(stop.cause, crate::FailStopCause::Io { .. }));
+		assert_eq!(wallet.prepared_onchain_tx(op_id).await.unwrap(), None);
+
+		let gated = GatedStore::new();
+		let gated_dyn: Arc<DynStore> = Arc::new(DynStoreWrapper(gated.clone()));
+		let (cancel_cell, _woken) = FailStopCell::new(None);
+		let cancel_wallet =
+			new_test_wallet_stopping_on(Arc::clone(&gated_dyn), false, Arc::clone(&cancel_cell))
+				.await;
+		fund_confirmed_wallet(&cancel_wallet, 13).await;
+
+		gated.gate_writes.store(true, Ordering::Release);
+		let cancel_op = test_op_id(0x19, 1);
+		let cancel_dest = external_address(&cancel_wallet, 63);
+		{
+			let fut = cancel_wallet.prepare_send_to_address(
+				cancel_op,
+				&cancel_dest,
+				exact_send(20_000),
+				None,
+				Some(1),
+			);
+			tokio::pin!(fut);
+			tokio::select! {
+				_ = &mut fut => panic!("prepare should park on gated write"),
+				_ = gated.write_entered.notified() => {},
+			}
+		}
+		gated.release.notify_waiters();
+		let cancel_stop = cancel_cell.get().expect("fail-stop must be set on cancel");
+		assert_eq!(cancel_stop.operation, FailStopOperation::PreparedOnchainTxWrite);
+		assert_eq!(cancel_stop.record, FailStopRecord::Payment(cancel_op.payment_id));
+		assert_eq!(cancel_stop.cause, crate::FailStopCause::Cancelled);
+	}
+
+	#[tokio::test]
+	async fn prepare_persist_io_error_fail_stops_without_evicting_or_deleting() {
+		for namespace in [
+			crate::io::BDK_WALLET_TX_GRAPH_PRIMARY_NAMESPACE,
+			crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+			crate::io::ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_PRIMARY_NAMESPACE,
+		] {
+			let fail_store = FailSwitchStore::failing_only(namespace);
+			let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+			let (cell, _woken) = FailStopCell::new(None);
+			let wallet =
+				new_test_wallet_stopping_on(Arc::clone(&store), false, Arc::clone(&cell)).await;
+			fund_confirmed_wallet(&wallet, 14).await;
+
+			let op_id = test_op_id(0x1a, 0);
+			let dest = external_address(&wallet, 64);
+			fail_store.fail_writes.store(true, Ordering::Release);
+			assert_eq!(
+				wallet
+					.prepare_send_to_address(op_id, &dest, exact_send(20_000), None, Some(1))
+					.await,
+				Err(Error::FailStopped),
+				"namespace {namespace}"
+			);
+			let stop = cell.get().expect("fail-stop must be set");
+			assert_eq!(stop.operation, FailStopOperation::PreparedOnchainTxPersist);
+			assert_eq!(stop.record, FailStopRecord::Payment(op_id.payment_id));
+			assert!(
+				matches!(stop.cause, crate::FailStopCause::Io { .. }),
+				"expected Io cause for {namespace}, got {:?}",
+				stop.cause
+			);
+			let summary = wallet
+				.prepared_onchain_tx(op_id)
+				.await
+				.unwrap()
+				.expect("prepared record must stay persisted");
+			assert_eq!(wallet.tx_status(&summary.txid), Some(OnchainTxStatus::Unconfirmed));
+		}
 	}
 }

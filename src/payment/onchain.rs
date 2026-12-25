@@ -20,7 +20,31 @@ use crate::logger::{log_info, LdkLogger, Logger};
 use crate::payment::ConfirmationStatus;
 use crate::runtime::Runtime;
 use crate::types::{ChannelManager, Wallet};
-use crate::wallet::OnchainSendAmount;
+use crate::wallet::{OnchainSendAmount, PreparedSendAmount};
+
+/// Caller-supplied durable operation identifier for a prepared direct on-chain send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct OnchainOperationId {
+	/// Caller's payment identifier.
+	pub payment_id: PaymentId,
+	/// Monotonically increasing attempt counter for `payment_id`.
+	pub version: u32,
+}
+
+/// Metadata of a signed, persisted direct on-chain transaction ready for idempotent broadcast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct PreparedOnchainTx {
+	/// The signed transaction's identifier.
+	pub txid: Txid,
+	/// Amount sent to the destination address, in satoshis.
+	pub amount_sats: u64,
+	/// Transaction fee, in satoshis.
+	pub fee_sats: u64,
+	/// Resolved fee rate used to build the transaction, in sat/kWu.
+	pub feerate_sat_per_kwu: u64,
+}
 
 /// An unspent output of the on-chain wallet, as returned by [`OnchainPayment::list_unspent`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,6 +150,88 @@ impl OnchainPayment {
 	/// confirms.
 	pub fn tx_status(&self, txid: &Txid) -> Option<OnchainTxStatus> {
 		self.wallet.tx_status(txid)
+	}
+
+	/// Returns the height of the wallet's latest checkpoint, matching [`OnchainPayment::tx_status`].
+	pub fn best_block_height(&self) -> u32 {
+		self.wallet.latest_checkpoint_height()
+	}
+
+	/// Builds, signs, and persists a direct on-chain send without immediately enqueuing a
+	/// broadcast.
+	///
+	/// Persisting the prepared record and payment/tracker entries commits the send so a later
+	/// chain-tip update may rebroadcast it and it cannot be cancelled. Calling again with the
+	/// same `op_id` and matching parameters is idempotent and ensures the transaction is applied
+	/// to the wallet and payment stores. Mismatched parameters fail with
+	/// [`crate::NodeError::PreparedOnchainTxMismatch`].
+	pub fn prepare_send_to_address(
+		&self, op_id: OnchainOperationId, address: &bitcoin::Address, amount_sats: u64,
+		fee_rate: Option<FfiFeeRate>, min_confirmations: Option<u32>,
+	) -> Result<PreparedOnchainTx, Error> {
+		self.fail_stop.admit()?;
+		if !*self.is_running.read().expect("lock") {
+			return Err(Error::NotRunning);
+		}
+
+		let cur_anchor_reserve_sats =
+			crate::total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
+		let send_amount = PreparedSendAmount::Exact { amount_sats, cur_anchor_reserve_sats };
+		let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
+		self.runtime.block_on(self.wallet.prepare_send_to_address(
+			op_id,
+			address,
+			send_amount,
+			fee_rate_opt,
+			min_confirmations,
+		))
+	}
+
+	/// Builds, signs, and persists a direct drain send without retaining anchor reserves or
+	/// immediately enqueuing a broadcast.
+	///
+	/// Persisting the prepared record and payment/tracker entries commits the send so a later
+	/// chain-tip update may rebroadcast it and it cannot be cancelled. Calling again with the
+	/// same `op_id` and matching parameters is idempotent and ensures the transaction is applied
+	/// to the wallet and payment stores. Mismatched parameters fail with
+	/// [`crate::NodeError::PreparedOnchainTxMismatch`].
+	pub fn prepare_send_all_to_address(
+		&self, op_id: OnchainOperationId, address: &bitcoin::Address, fee_rate: Option<FfiFeeRate>,
+		min_confirmations: Option<u32>,
+	) -> Result<PreparedOnchainTx, Error> {
+		self.fail_stop.admit()?;
+		if !*self.is_running.read().expect("lock") {
+			return Err(Error::NotRunning);
+		}
+
+		let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
+		self.runtime.block_on(self.wallet.prepare_send_to_address(
+			op_id,
+			address,
+			PreparedSendAmount::AllDrainingReserve,
+			fee_rate_opt,
+			min_confirmations,
+		))
+	}
+
+	/// Reads the metadata of a prepared direct on-chain transaction, if persisted.
+	///
+	/// Callable before [`crate::Node::start`] and after a fail-stop.
+	pub fn prepared_onchain_tx(
+		&self, op_id: OnchainOperationId,
+	) -> Result<Option<PreparedOnchainTx>, Error> {
+		self.runtime.block_on(self.wallet.prepared_onchain_tx(op_id))
+	}
+
+	/// Ensures a prepared direct on-chain transaction is recorded in the wallet and payment
+	/// stores, then queues it for broadcast unless already resolved or blocked by a conflict or
+	/// missing parent.
+	///
+	/// Callable before [`crate::Node::start`]. Refused with [`crate::NodeError::FailStopped`]
+	/// once the node has fail-stopped.
+	pub fn broadcast_prepared_onchain_tx(&self, op_id: OnchainOperationId) -> Result<Txid, Error> {
+		self.fail_stop.admit()?;
+		self.runtime.block_on(self.wallet.broadcast_prepared_onchain_tx(op_id))
 	}
 
 	/// Send an on-chain payment to the given address.

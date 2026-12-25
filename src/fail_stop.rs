@@ -38,6 +38,11 @@ pub enum FailStopOperation {
 	PaymentFailedWrite,
 	/// The write that records a send as succeeded after LDK reported it.
 	PaymentSentWrite,
+	/// The write or read check for persisting BDK state and payment/tracker records of a prepared
+	/// direct transaction.
+	PreparedOnchainTxPersist,
+	/// The write that persists a prepared direct on-chain transaction record.
+	PreparedOnchainTxWrite,
 	/// The build's write that records as failed an attempt LDK does not list.
 	ReconcileWrite,
 	/// A removal's delete of a send's record, after its tombstone was written.
@@ -101,6 +106,8 @@ impl fmt::Display for FailStopOperation {
 			Self::OwnedLockWrite => "owned lock write",
 			Self::PaymentFailedWrite => "payment failure write",
 			Self::PaymentSentWrite => "payment success write",
+			Self::PreparedOnchainTxPersist => "prepared on-chain transaction persist",
+			Self::PreparedOnchainTxWrite => "prepared on-chain transaction write",
 			Self::ReconcileWrite => "build reconcile write",
 			Self::RecordDelete => "payment record delete",
 			Self::RepairWrite => "payment repair write",

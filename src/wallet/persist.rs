@@ -22,10 +22,14 @@ use crate::io::utils::{
 };
 use crate::io::{
 	BDK_WALLET_ADDRESS_POOL_KEY, BDK_WALLET_ADDRESS_POOL_PRIMARY_NAMESPACE,
-	BDK_WALLET_ADDRESS_POOL_SECONDARY_NAMESPACE,
+	BDK_WALLET_ADDRESS_POOL_SECONDARY_NAMESPACE, PREPARED_ONCHAIN_TX_PERSISTENCE_PRIMARY_NAMESPACE,
+	PREPARED_ONCHAIN_TX_PERSISTENCE_SECONDARY_NAMESPACE,
 };
 use crate::logger::{log_error, LdkLogger, Logger};
+use crate::payment::OnchainOperationId;
 use crate::types::DynStore;
+use crate::wallet::prepared_tx::{prepared_tx_key, PreparedOnchainTxRecord};
+use crate::Error;
 
 /// The persisted derivation indices of the wallet's address pool.
 ///
@@ -266,6 +270,45 @@ impl KVStoreWalletPersister {
 			log_error!(self.logger, "Failed to persist address pool: {}", e);
 			e.into()
 		})
+	}
+
+	pub(super) async fn read_prepared_onchain_tx(
+		&self, op_id: OnchainOperationId,
+	) -> Result<Option<PreparedOnchainTxRecord>, Error> {
+		let key = prepared_tx_key(op_id);
+		let bytes = match KVStore::read(
+			&*self.kv_store,
+			PREPARED_ONCHAIN_TX_PERSISTENCE_PRIMARY_NAMESPACE,
+			PREPARED_ONCHAIN_TX_PERSISTENCE_SECONDARY_NAMESPACE,
+			&key,
+		)
+		.await
+		{
+			Ok(bytes) => bytes,
+			Err(e) if e.kind() == lightning::io::ErrorKind::NotFound => return Ok(None),
+			Err(e) => {
+				log_error!(self.logger, "Failed to read prepared on-chain tx {}: {}", key, e);
+				return Err(Error::PersistenceFailed);
+			},
+		};
+		PreparedOnchainTxRecord::decode(&bytes).map(Some).map_err(|e| {
+			log_error!(self.logger, "Failed to decode prepared on-chain tx {}: {}", key, e);
+			Error::CorruptPreparedOnchainTx
+		})
+	}
+
+	pub(super) async fn write_prepared_onchain_tx(
+		&self, op_id: OnchainOperationId, record: &PreparedOnchainTxRecord,
+	) -> Result<(), lightning::io::Error> {
+		let key = prepared_tx_key(op_id);
+		KVStore::write(
+			&*self.kv_store,
+			PREPARED_ONCHAIN_TX_PERSISTENCE_PRIMARY_NAMESPACE,
+			PREPARED_ONCHAIN_TX_PERSISTENCE_SECONDARY_NAMESPACE,
+			&key,
+			record.encode(),
+		)
+		.await
 	}
 }
 

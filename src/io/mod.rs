@@ -43,6 +43,10 @@ pub(crate) const INBOUND_PAYMENT_HASH_INDEX_VERSION_KEY: &str = "version";
 pub(crate) const ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_PRIMARY_NAMESPACE: &str = "pending_payments";
 pub(crate) const ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_SECONDARY_NAMESPACE: &str = "";
 
+/// Prepared direct on-chain transactions are persisted under this prefix.
+pub(crate) const PREPARED_ONCHAIN_TX_PERSISTENCE_PRIMARY_NAMESPACE: &str = "prepared_onchain_txs";
+pub(crate) const PREPARED_ONCHAIN_TX_PERSISTENCE_SECONDARY_NAMESPACE: &str = "";
+
 /// The channel transaction provenance facts will be persisted under this prefix.
 pub(crate) const CHANNEL_TX_FACTS_PERSISTENCE_PRIMARY_NAMESPACE: &str = "channel_tx_facts";
 pub(crate) const CHANNEL_TX_FACTS_PERSISTENCE_SECONDARY_NAMESPACE: &str = "";

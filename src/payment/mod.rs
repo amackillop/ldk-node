@@ -38,7 +38,9 @@ pub use forwarding::{
 pub(crate) use hrn::HRNResolver;
 pub use inbound_hash_index::InboundPaymentLookup;
 pub(crate) use metadata::PaymentMetadata;
-pub use onchain::{OnchainPayment, OnchainTxStatus, UnspentOutput};
+pub use onchain::{
+	OnchainOperationId, OnchainPayment, OnchainTxStatus, PreparedOnchainTx, UnspentOutput,
+};
 pub use spontaneous::SpontaneousPayment;
 pub use store::{
 	Channel, ConfirmationStatus, FailureProvenance, LSPS2Parameters, PageToken, PaymentDetails,

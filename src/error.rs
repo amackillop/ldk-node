@@ -169,6 +169,11 @@ pub enum Error {
 	/// payment operations and wallet lock changes and stops itself. [`crate::Node::fail_stop`]
 	/// names the call; only a new build recovers.
 	FailStopped,
+	/// A persisted prepared on-chain transaction record could not be decoded.
+	CorruptPreparedOnchainTx,
+	/// A prepared on-chain transaction already exists for this operation ID with different
+	/// request parameters.
+	PreparedOnchainTxMismatch,
 }
 
 impl fmt::Display for Error {
@@ -181,6 +186,15 @@ impl fmt::Display for Error {
 			},
 			Self::FailStopped => {
 				write!(f, "Node stopped after a store call with an unknown outcome.")
+			},
+			Self::CorruptPreparedOnchainTx => {
+				write!(f, "The persisted prepared on-chain transaction record is corrupt.")
+			},
+			Self::PreparedOnchainTxMismatch => {
+				write!(
+					f,
+					"A prepared on-chain transaction already exists with different parameters."
+				)
 			},
 			Self::OnchainTxCreationFailed => {
 				write!(f, "On-chain transaction could not be created.")

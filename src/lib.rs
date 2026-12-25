@@ -197,6 +197,7 @@ use payment::{
 };
 #[cfg(feature = "unified-payments")]
 use payment::{HRNResolver, UnifiedPayment};
+pub use payment::{OnchainOperationId, PreparedOnchainTx};
 use peer_store::{PeerInfo, PeerStore};
 #[cfg(feature = "uniffi")]
 pub use probing::ArcedProbingConfigBuilder as ProbingConfigBuilder;
@@ -4748,6 +4749,20 @@ mod fail_stop_tests {
 			node.onchain_payment().bump_fee_rbf(PaymentId([1; 32]), None),
 			Err(Error::FailStopped)
 		);
+		let op_id = OnchainOperationId { payment_id: PaymentId([1; 32]), version: 0 };
+		assert_eq!(
+			node.onchain_payment().prepare_send_to_address(op_id, &address, 10_000, None, None),
+			Err(Error::FailStopped)
+		);
+		assert_eq!(
+			node.onchain_payment().prepare_send_all_to_address(op_id, &address, None, None),
+			Err(Error::FailStopped)
+		);
+		assert_eq!(
+			node.onchain_payment().broadcast_prepared_onchain_tx(op_id),
+			Err(Error::FailStopped)
+		);
+		assert_eq!(node.onchain_payment().prepared_onchain_tx(op_id), Ok(None));
 		assert_eq!(node.remove_payment(&PaymentId([1; 32])), Err(Error::FailStopped));
 		assert_eq!(splices(&node, payee_id, &address), vec![Err(Error::FailStopped); 6]);
 		#[cfg(feature = "unified-payments")]

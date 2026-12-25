@@ -76,6 +76,10 @@ impl OwnersState {
 			fail_stop,
 		}
 	}
+
+	pub(crate) fn fail_stop(&self) -> &FailStopCell {
+		&self.fail_stop
+	}
 }
 
 /// Proof that the caller holds the transitions mutex.

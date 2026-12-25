@@ -240,6 +240,8 @@ enum NodeError {
 	"SpliceContributionMismatch",
 	"PaymentInFlight",
 	"FailStopped",
+	"CorruptPreparedOnchainTx",
+	"PreparedOnchainTxMismatch",
 };
 
 typedef dictionary NodeStatus;

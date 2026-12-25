@@ -48,9 +48,9 @@ use ldk_node::config::{
 use ldk_node::entropy::NodeEntropy;
 use ldk_node::liquidity::{LSPS2ExistingClientBuys, LSPS2ServiceConfig};
 use ldk_node::payment::{
-	ConfirmationStatus, ForwardedPaymentId, InboundPaymentLookup, OnchainTxStatus,
-	PayerProofOptions, PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus,
-	TransactionType, UnifiedPaymentResult, UnspentOutput,
+	ConfirmationStatus, ForwardedPaymentId, InboundPaymentLookup, OnchainOperationId,
+	OnchainTxStatus, PayerProofOptions, PaymentDetails, PaymentDirection, PaymentKind,
+	PaymentStatus, TransactionType, UnifiedPaymentResult, UnspentOutput,
 };
 use ldk_node::{
 	BuildError, Builder, ChannelDetails, Event, ExpectedSpliceInContribution, InputOwnersReport,
@@ -17714,6 +17714,140 @@ async fn fail_for_id_refuses_an_outbound_id() {
 	node_b.bolt11_payment().claim_for_id(inbound_id, preimage).unwrap();
 	expect_payment_received_event!(node_b, amount_msat);
 	expect_payment_successful_event!(node_a, sent_id, None);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn prepared_onchain_send_exact_and_all_confirm_on_chain() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
+	let config_a = random_config();
+	let config_b = random_config();
+	let store_b = TestSyncStore::new(config_b.node_config.storage_dir_path.clone().into());
+
+	let mut sync_config = EsploraSyncConfig::default();
+	sync_config.background_sync_config = None;
+	setup_builder!(builder_a, config_a.node_config);
+	builder_a.set_chain_source_esplora(esplora_url.clone(), Some(sync_config.clone()));
+	let node_a = builder_a.build(config_a.node_entropy.into()).unwrap();
+	node_a.start().unwrap();
+
+	let build_b = || {
+		let mut builder_b = Builder::from_config(config_b.node_config.clone());
+		builder_b.set_log_facade_logger();
+		builder_b.set_chain_source_esplora(esplora_url.clone(), Some(sync_config.clone()));
+		builder_b.build_with_store(config_b.node_entropy.into(), store_b.clone()).unwrap()
+	};
+	let node_b = build_b();
+	node_b.start().unwrap();
+
+	let addr_a = node_a.onchain_payment().new_address().unwrap();
+	let conf_addr_b = node_b.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![conf_addr_b],
+		Amount::from_sat(200_000),
+	)
+	.await;
+	node_b.sync_wallets().unwrap();
+	let tip_height = bitcoind.client.get_block_count().unwrap().0 as u32;
+	assert_eq!(node_b.onchain_payment().best_block_height(), tip_height);
+
+	let unconf_addr_b = node_b.onchain_payment().new_address().unwrap();
+	let unconf_txid = distribute_funds_unconfirmed(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![unconf_addr_b],
+		Amount::from_sat(150_000),
+	)
+	.await;
+	node_b.sync_wallets().unwrap();
+
+	let op_exact = OnchainOperationId { payment_id: PaymentId([0x41; 32]), version: 0 };
+	let fee_rate = FeeRate::from_sat_per_vb(2).unwrap();
+	let prepared_exact = node_b
+		.onchain_payment()
+		.prepare_send_to_address(op_exact, &addr_a, 60_000, Some(fee_rate.into()), Some(1))
+		.unwrap();
+	assert_eq!(prepared_exact.amount_sats, 60_000);
+	assert_eq!(
+		node_b.onchain_payment().prepared_onchain_tx(op_exact).unwrap(),
+		Some(prepared_exact)
+	);
+	assert!(electrsd.client.transaction_get(&prepared_exact.txid).is_err());
+
+	let prepared_again = node_b
+		.onchain_payment()
+		.prepare_send_to_address(op_exact, &addr_a, 60_000, Some(fee_rate.into()), Some(1))
+		.unwrap();
+	assert_eq!(prepared_again, prepared_exact);
+
+	node_b.stop().unwrap();
+	drop(node_b);
+
+	let node_b = build_b();
+	assert_eq!(
+		node_b.onchain_payment().prepared_onchain_tx(op_exact).unwrap(),
+		Some(prepared_exact)
+	);
+	assert_eq!(
+		node_b.onchain_payment().broadcast_prepared_onchain_tx(op_exact).unwrap(),
+		prepared_exact.txid
+	);
+	node_b.start().unwrap();
+
+	wait_for_tx(&electrsd.client, prepared_exact.txid).await;
+	let exact_tx = electrsd.client.transaction_get(&prepared_exact.txid).unwrap();
+	let exact_paid: Vec<u64> = exact_tx
+		.output
+		.iter()
+		.filter(|output| output.script_pubkey == addr_a.script_pubkey())
+		.map(|output| output.value.to_sat())
+		.collect();
+	assert_eq!(exact_paid, vec![60_000]);
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_b.sync_wallets().unwrap();
+	assert!(matches!(
+		node_b.onchain_payment().tx_status(&prepared_exact.txid),
+		Some(OnchainTxStatus::Confirmed { confirmations: 1, .. })
+	));
+	assert!(exact_tx.input.iter().all(|input| input.previous_output.txid != unconf_txid));
+
+	let unconf_addr_b_2 = node_b.onchain_payment().new_address().unwrap();
+	let unconf_txid_2 = distribute_funds_unconfirmed(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![unconf_addr_b_2],
+		Amount::from_sat(120_000),
+	)
+	.await;
+	node_b.sync_wallets().unwrap();
+
+	let op_all = OnchainOperationId { payment_id: PaymentId([0x42; 32]), version: 0 };
+	let prepared_all = node_b
+		.onchain_payment()
+		.prepare_send_all_to_address(op_all, &addr_a, Some(fee_rate.into()), Some(1))
+		.unwrap();
+	assert_eq!(
+		node_b.onchain_payment().broadcast_prepared_onchain_tx(op_all).unwrap(),
+		prepared_all.txid
+	);
+	wait_for_tx(&electrsd.client, prepared_all.txid).await;
+	let remaining = node_b.onchain_payment().list_unspent();
+	assert_eq!(remaining.len(), 1);
+	assert_eq!(remaining[0].outpoint.txid, unconf_txid_2);
+	assert_eq!(remaining[0].value_sats, 120_000);
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_b.sync_wallets().unwrap();
+	assert!(matches!(
+		node_b.onchain_payment().tx_status(&prepared_all.txid),
+		Some(OnchainTxStatus::Confirmed { confirmations: 1, .. })
+	));
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();
