@@ -174,6 +174,9 @@ pub enum Error {
 	/// A prepared on-chain transaction already exists for this operation ID with different
 	/// request parameters.
 	PreparedOnchainTxMismatch,
+	/// A persisted payment record or its inbound hash index entry could not be decrypted or
+	/// decoded.
+	CorruptPaymentRecord,
 }
 
 impl fmt::Display for Error {
@@ -195,6 +198,9 @@ impl fmt::Display for Error {
 					f,
 					"A prepared on-chain transaction already exists with different parameters."
 				)
+			},
+			Self::CorruptPaymentRecord => {
+				write!(f, "The persisted payment record is corrupt.")
 			},
 			Self::OnchainTxCreationFailed => {
 				write!(f, "On-chain transaction could not be created.")

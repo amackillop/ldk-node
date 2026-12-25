@@ -137,6 +137,7 @@ use config::{
 	RGS_SYNC_INTERVAL,
 };
 use connection::ConnectionManager;
+use data_store::DataStoreReadError;
 pub use error::Error as NodeError;
 use error::Error;
 pub use event::{
@@ -3514,12 +3515,14 @@ impl Node {
 	/// why it failed, both from one read of its record.
 	///
 	/// The reason is the one this node recorded when the payment's latest attempt failed; a new
-	/// attempt clears it. Returns `Ok(None)` if the payment is not known, and an error if it could
-	/// not be retrieved from the store.
+	/// attempt clears it. Returns `Ok(None)` if the payment is not known,
+	/// [`Error::CorruptPaymentRecord`] if the stored record cannot be decrypted or decoded, and
+	/// [`Error::PersistenceFailed`] if reading from the store fails.
 	pub fn payment_record(&self, payment_id: &PaymentId) -> Result<Option<PaymentRecord>, Error> {
 		Ok(self
 			.runtime
-			.block_on(self.payment_store.get_stored(payment_id))?
+			.block_on(self.payment_store.get_stored_classified(payment_id))
+			.map_err(DataStoreReadError::into_payment_error)?
 			.map(PaymentRecord::from))
 	}
 
@@ -3527,7 +3530,9 @@ impl Node {
 	///
 	/// Serialized with inbound claim processing and reconciles against `ChannelManager` so a
 	/// stale pre-claim barrier is cleared only once `ChannelManager` has no pending inbound HTLC,
-	/// claim, or queued claim event for `payment_hash`.
+	/// claim, or queued claim event for `payment_hash`. Returns [`Error::CorruptPaymentRecord`] if
+	/// the index entry or a payment record it checks cannot be decrypted or decoded, and
+	/// [`Error::PersistenceFailed`] if the store fails.
 	pub fn inbound_payment_by_hash(
 		&self, payment_hash: &PaymentHash,
 	) -> Result<InboundPaymentLookup, Error> {
@@ -5108,6 +5113,196 @@ mod fail_stop_tests {
 		assert!(sent.bolt11_ran_healthy);
 		assert_eq!(sent.poisoned, Err(Error::InvoiceRequestCreationFailed));
 		assert!(!sent.bolt11_ran_poisoned);
+		payee.stop().unwrap();
+	}
+
+	#[test]
+	fn corrupt_payment_record_is_scoped_to_payment_record_and_inbound_lookup() {
+		use lightning::util::persist::KVStore;
+		use lightning_types::payment::PaymentPreimage;
+
+		use crate::event::tests::SharedBarrierTestStore;
+		use crate::io::{
+			INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE as INDEX_NS,
+			INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE as INDEX_SUB,
+			PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE as PAYMENTS_NS,
+			PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE as PAYMENTS_SUB,
+		};
+
+		let (payee, _) = Setup::new(40).build();
+		payee.start().unwrap();
+		let store = SharedBarrierTestStore::new();
+		let mut setup = Setup::new(41);
+		setup.store = Some(store.clone());
+		let (node, _) = setup.build();
+		node.start().unwrap();
+
+		let write_raw = |ns: &'static str, sub: &'static str, key: &str, bytes: Vec<u8>| {
+			let key = key.to_string();
+			node.runtime.block_on(KVStore::write(&*store.inner, ns, sub, &key, bytes)).unwrap();
+		};
+		let remove_raw = |ns: &'static str, sub: &'static str, key: &str| {
+			let key = key.to_string();
+			node.runtime.block_on(KVStore::remove(&*store.inner, ns, sub, &key, false)).unwrap();
+		};
+
+		let invalid_id = PaymentId([0x12; 32]);
+		let invalid_key = hex_utils::to_string(&invalid_id.0);
+		write_raw(PAYMENTS_NS, PAYMENTS_SUB, &invalid_key, vec![0x01]);
+		store.fail_read(PAYMENTS_NS, &invalid_key, io::ErrorKind::InvalidData);
+		assert_eq!(node.payment_record(&invalid_id), Err(Error::CorruptPaymentRecord));
+		assert_eq!(node.payment(&invalid_id), Err(Error::PersistenceFailed));
+		assert_eq!(node.list_payments(None).map(|_| ()), Err(Error::PersistenceFailed));
+		assert_eq!(node.remove_payment(&invalid_id), Err(Error::PersistenceFailed));
+		assert_eq!(
+			node.bolt11_payment().claim_for_id(invalid_id, PaymentPreimage([0; 32])),
+			Err(Error::PersistenceFailed)
+		);
+		assert_eq!(
+			node.runtime.block_on(node.payment_store.get_stored(&invalid_id)),
+			Err(Error::PersistenceFailed)
+		);
+		remove_raw(PAYMENTS_NS, PAYMENTS_SUB, &invalid_key);
+		store.reset_faults();
+
+		let bad_id = PaymentId([0x11; 32]);
+		let bad_key = hex_utils::to_string(&bad_id.0);
+		write_raw(PAYMENTS_NS, PAYMENTS_SUB, &bad_key, vec![0xff; 4]);
+		assert_eq!(node.payment_record(&bad_id), Err(Error::CorruptPaymentRecord));
+		assert_eq!(node.payment(&bad_id), Err(Error::PersistenceFailed));
+		assert_eq!(node.list_payments(None).map(|_| ()), Err(Error::PersistenceFailed));
+		assert_eq!(node.remove_payment(&bad_id), Err(Error::PersistenceFailed));
+		assert_eq!(
+			node.bolt11_payment().claim_for_id(bad_id, PaymentPreimage([0; 32])),
+			Err(Error::PersistenceFailed)
+		);
+		assert_eq!(
+			node.runtime.block_on(node.payment_store.get_stored(&bad_id)),
+			Err(Error::PersistenceFailed)
+		);
+
+		let invoice = invoice_from(&payee);
+		let legacy_id = PaymentId(invoice.payment_hash().0);
+		let legacy_key = hex_utils::to_string(&legacy_id.0);
+		write_raw(PAYMENTS_NS, PAYMENTS_SUB, &legacy_key, vec![0x01, 0x02]);
+		assert_eq!(node.payment_record(&legacy_id), Err(Error::CorruptPaymentRecord));
+		assert_eq!(node.bolt11_payment().send(&invoice, None), Err(Error::PersistenceFailed));
+
+		let invalid_invoice = invoice_from(&payee);
+		let invalid_invoice_key = hex_utils::to_string(&invalid_invoice.payment_hash().0);
+		store.fail_read(PAYMENTS_NS, &invalid_invoice_key, io::ErrorKind::InvalidData);
+		assert_eq!(
+			node.bolt11_payment().send(&invalid_invoice, None),
+			Err(Error::PersistenceFailed)
+		);
+		store.reset_faults();
+
+		let other_id = PaymentId([0x13; 32]);
+		let other_key = hex_utils::to_string(&other_id.0);
+		store.fail_read(PAYMENTS_NS, &other_key, io::ErrorKind::Other);
+		assert_eq!(node.payment_record(&other_id), Err(Error::PersistenceFailed));
+		store.reset_faults();
+
+		let bad_index_hash = PaymentHash([0x21; 32]);
+		let bad_index_key = hex_utils::to_string(&bad_index_hash.0);
+		write_raw(INDEX_NS, INDEX_SUB, &bad_index_key, vec![1, 2, 3]);
+		assert_eq!(node.inbound_payment_by_hash(&bad_index_hash), Err(Error::CorruptPaymentRecord));
+
+		let invalid_index_hash = PaymentHash([0x22; 32]);
+		let invalid_index_key = hex_utils::to_string(&invalid_index_hash.0);
+		store.fail_read(INDEX_NS, &invalid_index_key, io::ErrorKind::InvalidData);
+		assert_eq!(
+			node.inbound_payment_by_hash(&invalid_index_hash),
+			Err(Error::CorruptPaymentRecord)
+		);
+		store.reset_faults();
+
+		let bad_indexed_hash = PaymentHash([0x23; 32]);
+		let bad_indexed_id = PaymentId([0x24; 32]);
+		write_raw(
+			INDEX_NS,
+			INDEX_SUB,
+			&hex_utils::to_string(&bad_indexed_hash.0),
+			bad_indexed_id.0.to_vec(),
+		);
+		write_raw(PAYMENTS_NS, PAYMENTS_SUB, &hex_utils::to_string(&bad_indexed_id.0), vec![0xff]);
+		assert_eq!(
+			node.inbound_payment_by_hash(&bad_indexed_hash),
+			Err(Error::CorruptPaymentRecord)
+		);
+
+		let invalid_indexed_hash = PaymentHash([0x25; 32]);
+		let invalid_indexed_id = PaymentId([0x26; 32]);
+		write_raw(
+			INDEX_NS,
+			INDEX_SUB,
+			&hex_utils::to_string(&invalid_indexed_hash.0),
+			invalid_indexed_id.0.to_vec(),
+		);
+		store.fail_read(
+			PAYMENTS_NS,
+			&hex_utils::to_string(&invalid_indexed_id.0),
+			io::ErrorKind::InvalidData,
+		);
+		assert_eq!(
+			node.inbound_payment_by_hash(&invalid_indexed_hash),
+			Err(Error::CorruptPaymentRecord)
+		);
+		store.reset_faults();
+
+		let bad_legacy_hash = PaymentHash([0x27; 32]);
+		write_raw(PAYMENTS_NS, PAYMENTS_SUB, &hex_utils::to_string(&bad_legacy_hash.0), vec![0xee]);
+		assert_eq!(
+			node.inbound_payment_by_hash(&bad_legacy_hash),
+			Err(Error::CorruptPaymentRecord)
+		);
+
+		let invalid_legacy_hash = PaymentHash([0x28; 32]);
+		store.fail_read(
+			PAYMENTS_NS,
+			&hex_utils::to_string(&invalid_legacy_hash.0),
+			io::ErrorKind::InvalidData,
+		);
+		assert_eq!(
+			node.inbound_payment_by_hash(&invalid_legacy_hash),
+			Err(Error::CorruptPaymentRecord)
+		);
+		store.reset_faults();
+
+		let other_index_hash = PaymentHash([0x29; 32]);
+		store.fail_read(INDEX_NS, &hex_utils::to_string(&other_index_hash.0), io::ErrorKind::Other);
+		assert_eq!(node.inbound_payment_by_hash(&other_index_hash), Err(Error::PersistenceFailed));
+		store.reset_faults();
+
+		let other_indexed_hash = PaymentHash([0x2a; 32]);
+		let other_indexed_id = PaymentId([0x2b; 32]);
+		write_raw(
+			INDEX_NS,
+			INDEX_SUB,
+			&hex_utils::to_string(&other_indexed_hash.0),
+			other_indexed_id.0.to_vec(),
+		);
+		store.fail_read(
+			PAYMENTS_NS,
+			&hex_utils::to_string(&other_indexed_id.0),
+			io::ErrorKind::Other,
+		);
+		assert_eq!(
+			node.inbound_payment_by_hash(&other_indexed_hash),
+			Err(Error::PersistenceFailed)
+		);
+		store.reset_faults();
+
+		let other_legacy_hash = PaymentHash([0x2c; 32]);
+		store.fail_read(
+			PAYMENTS_NS,
+			&hex_utils::to_string(&other_legacy_hash.0),
+			io::ErrorKind::Other,
+		);
+		assert_eq!(node.inbound_payment_by_hash(&other_legacy_hash), Err(Error::PersistenceFailed));
+		store.reset_faults();
+
+		node.stop().unwrap();
 		payee.stop().unwrap();
 	}
 

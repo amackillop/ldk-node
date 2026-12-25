@@ -24,6 +24,45 @@ use crate::logger::{log_debug, log_error, LdkLogger};
 use crate::types::DynStore;
 use crate::Error;
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DataStoreReadError {
+	/// Stored bytes could not be decrypted or decoded (including `ErrorKind::InvalidData`).
+	Corrupt,
+	PersistenceFailed,
+}
+
+impl DataStoreReadError {
+	pub(crate) fn from_io_error_kind(kind: ErrorKind) -> Self {
+		if kind == ErrorKind::InvalidData {
+			Self::Corrupt
+		} else {
+			Self::PersistenceFailed
+		}
+	}
+
+	pub(crate) fn into_persistence_error(self) -> Error {
+		match self {
+			Self::Corrupt | Self::PersistenceFailed => Error::PersistenceFailed,
+		}
+	}
+
+	pub(crate) fn into_payment_error(self) -> Error {
+		match self {
+			Self::Corrupt => Error::CorruptPaymentRecord,
+			Self::PersistenceFailed => Error::PersistenceFailed,
+		}
+	}
+}
+
+impl std::fmt::Display for DataStoreReadError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Corrupt => write!(f, "stored record is corrupt"),
+			Self::PersistenceFailed => write!(f, "failed to read from store"),
+		}
+	}
+}
+
 /// An object a store can read, write and delete as a whole, keyed by its own id.
 pub(crate) trait StorableObject: Clone + Readable + Writeable {
 	type Id: StorableObjectId;
@@ -420,7 +459,7 @@ where
 	) -> Result<bool, Error> {
 		let _guard = self.mutation_lock.write().await;
 
-		match self.lookup(id).await? {
+		match self.lookup(id).await.map_err(DataStoreReadError::into_persistence_error)? {
 			Some(object) if predicate(&object) => {},
 			_ => return Ok(false),
 		}
@@ -451,6 +490,13 @@ where
 
 	/// Returns the object stored under `id`, if any.
 	pub(crate) async fn get(&self, id: &SO::Id) -> Result<Option<SO>, Error> {
+		self.get_classified(id).await.map_err(DataStoreReadError::into_persistence_error)
+	}
+
+	/// Returns the object stored under `id`, preserving whether a read failure was corrupt data.
+	pub(crate) async fn get_classified(
+		&self, id: &SO::Id,
+	) -> Result<Option<SO>, DataStoreReadError> {
 		#[cfg(test)]
 		self.lock_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 		let _guard = self.mutation_lock.read().await;
@@ -466,7 +512,7 @@ where
 		self.lock_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 		let _guard = self.mutation_lock.read().await;
 		fail_stop.admit()?;
-		self.lookup(id).await
+		self.lookup(id).await.map_err(DataStoreReadError::into_persistence_error)
 	}
 
 	/// Atomically transforms the entry for `id` through `f` and persists the result.
@@ -499,7 +545,7 @@ where
 	{
 		let _guard = self.mutation_lock.write().await;
 
-		let current = self.lookup(id).await?;
+		let current = self.lookup(id).await.map_err(DataStoreReadError::into_persistence_error)?;
 		let new_object = match f(current).await? {
 			Some(new_object) => new_object,
 			None => return Ok(None),
@@ -524,7 +570,9 @@ where
 		self.lock_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 		let _guard = self.mutation_lock.write().await;
 		fail_stop.admit()?;
-		let Some(current) = self.lookup(id).await? else {
+		let Some(current) =
+			self.lookup(id).await.map_err(DataStoreReadError::into_persistence_error)?
+		else {
 			return Ok(false);
 		};
 		let removal = f(current).await?;
@@ -600,7 +648,7 @@ where
 			return Err(Error::FailStopped);
 		}
 
-		let current = self.lookup(id).await?;
+		let current = self.lookup(id).await.map_err(DataStoreReadError::into_persistence_error)?;
 		let (new_object, operation) = match f(current).await? {
 			Some(written) => written,
 			None => return Ok(None),
@@ -628,7 +676,7 @@ where
 			return Err(Error::FailStopped);
 		}
 
-		match self.lookup(id).await? {
+		match self.lookup(id).await.map_err(DataStoreReadError::into_persistence_error)? {
 			Some(object) if predicate(&object) => {},
 			_ => return Ok(false),
 		}
@@ -814,7 +862,7 @@ where
 	/// not authoritative and misses.
 	///
 	/// The caller must hold `mutation_lock`.
-	async fn lookup(&self, id: &SO::Id) -> Result<Option<SO>, Error> {
+	async fn lookup(&self, id: &SO::Id) -> Result<Option<SO>, DataStoreReadError> {
 		let (cached_object, is_keep_all) = {
 			let mut locked_cache = self.cache.lock().expect("lock");
 			(locked_cache.get(id), locked_cache.is_keep_all())
@@ -851,13 +899,13 @@ where
 			return Ok(false);
 		}
 
-		Ok(self.read_raw(id).await?.is_some())
+		Ok(self.read_raw(id).await.map_err(DataStoreReadError::into_persistence_error)?.is_some())
 	}
 
 	/// Reads the bytes stored under `id`, returning `Ok(None)` if and only if the key is absent.
 	///
 	/// The caller must hold `mutation_lock`.
-	async fn read_raw(&self, id: &SO::Id) -> Result<Option<Vec<u8>>, Error> {
+	async fn read_raw(&self, id: &SO::Id) -> Result<Option<Vec<u8>>, DataStoreReadError> {
 		let store_key = id.encode_to_hex_str();
 		match KVStore::read(
 			&*self.kv_store,
@@ -880,12 +928,12 @@ where
 					store_key,
 					e
 				);
-				Err(Error::PersistenceFailed)
+				Err(DataStoreReadError::from_io_error_kind(e.kind()))
 			},
 		}
 	}
 
-	fn decode(&self, id: &SO::Id, bytes: &[u8]) -> Result<SO, Error> {
+	fn decode(&self, id: &SO::Id, bytes: &[u8]) -> Result<SO, DataStoreReadError> {
 		SO::read(&mut &bytes[..]).map_err(|e| {
 			log_error!(
 				self.logger,
@@ -895,7 +943,7 @@ where
 				id.encode_to_hex_str(),
 				e
 			);
-			Error::PersistenceFailed
+			DataStoreReadError::Corrupt
 		})
 	}
 
@@ -968,12 +1016,13 @@ where
 		let id = object.id();
 		// Note we have to look through to the store here: merging against a cache miss would
 		// overwrite an evicted object with whatever the caller happens to know about it.
-		let data_to_persist = match self.lookup(&id).await? {
-			Some(mut existing_object) => {
-				existing_object.update(object.to_update()).then_some(existing_object)
-			},
-			None => Some(object),
-		};
+		let data_to_persist =
+			match self.lookup(&id).await.map_err(DataStoreReadError::into_persistence_error)? {
+				Some(mut existing_object) => {
+					existing_object.update(object.to_update()).then_some(existing_object)
+				},
+				None => Some(object),
+			};
 
 		match data_to_persist {
 			Some(updated_object) => {
@@ -990,7 +1039,9 @@ where
 		let _guard = self.mutation_lock.write().await;
 
 		let id = update.id();
-		let Some(mut updated_object) = self.lookup(&id).await? else {
+		let Some(mut updated_object) =
+			self.lookup(&id).await.map_err(DataStoreReadError::into_persistence_error)?
+		else {
 			return Ok(DataStoreUpdateResult::NotFound);
 		};
 		if !updated_object.update(update) {
@@ -2393,5 +2444,103 @@ mod tests {
 		let page = data_store.list_page(None).await.unwrap();
 		assert!(page.objects.is_empty());
 		assert!(page.next_page_token.is_none());
+	}
+
+	#[tokio::test]
+	async fn get_classified_separates_corrupt_reads_while_other_methods_flatten() {
+		#[derive(Clone)]
+		struct KindedReadStore {
+			inner: Arc<InMemoryStore>,
+			read_kind: Arc<Mutex<Option<ErrorKind>>>,
+		}
+
+		impl KVStore for KindedReadStore {
+			fn read(
+				&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+			) -> impl std::future::Future<Output = Result<Vec<u8>, io::Error>> + 'static + Send {
+				let kind = *self.read_kind.lock().expect("lock");
+				let read = self.inner.read(primary_namespace, secondary_namespace, key);
+				async move {
+					if let Some(kind) = kind {
+						return Err(io::Error::new(kind, "injected read error"));
+					}
+					read.await
+				}
+			}
+
+			fn write(
+				&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+			) -> impl std::future::Future<Output = Result<(), io::Error>> + 'static + Send {
+				self.inner.write(primary_namespace, secondary_namespace, key, buf)
+			}
+
+			fn remove(
+				&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+			) -> impl std::future::Future<Output = Result<(), io::Error>> + 'static + Send {
+				self.inner.remove(primary_namespace, secondary_namespace, key, lazy)
+			}
+
+			fn list(
+				&self, primary_namespace: &str, secondary_namespace: &str,
+			) -> impl std::future::Future<Output = Result<Vec<String>, io::Error>> + 'static + Send
+			{
+				self.inner.list(primary_namespace, secondary_namespace)
+			}
+		}
+
+		impl PaginatedKVStore for KindedReadStore {
+			fn list_paginated(
+				&self, primary_namespace: &str, secondary_namespace: &str,
+				page_token: Option<PageToken>,
+			) -> impl std::future::Future<Output = Result<PaginatedListResponse, io::Error>>
+			       + 'static
+			       + Send {
+				self.inner.list_paginated(primary_namespace, secondary_namespace, page_token)
+			}
+		}
+
+		let inner = Arc::new(InMemoryStore::new());
+		let raw =
+			KindedReadStore { inner: Arc::clone(&inner), read_kind: Arc::new(Mutex::new(None)) };
+		let dyn_store: Arc<DynStore> = Arc::new(DynStoreWrapper(raw.clone()));
+		let data_store = new_data_store(dyn_store, keep_lru(1), Vec::new());
+
+		let id = test_id(7);
+		KVStore::write(
+			&*inner,
+			TEST_PRIMARY_NAMESPACE,
+			TEST_SECONDARY_NAMESPACE,
+			&id.encode_to_hex_str(),
+			vec![0xff; 3],
+		)
+		.await
+		.unwrap();
+
+		let update = TestObjectUpdate { id, data: [1, 2, 3], extra: None };
+		assert_eq!(data_store.get_classified(&id).await, Err(DataStoreReadError::Corrupt));
+		assert_eq!(data_store.get(&id).await, Err(Error::PersistenceFailed));
+		assert_eq!(data_store.mutate(&id, |_| None).await, Err(Error::PersistenceFailed));
+		assert_eq!(
+			data_store
+				.update(TestObjectUpdate { id: update.id, data: update.data, extra: update.extra })
+				.await,
+			Err(Error::PersistenceFailed)
+		);
+		assert_eq!(data_store.remove_if(&id, |_| true).await, Err(Error::PersistenceFailed));
+
+		*raw.read_kind.lock().expect("lock") = Some(ErrorKind::InvalidData);
+		assert_eq!(data_store.get_classified(&id).await, Err(DataStoreReadError::Corrupt));
+		assert_eq!(data_store.get(&id).await, Err(Error::PersistenceFailed));
+		assert_eq!(data_store.contains_key(&id).await, Err(Error::PersistenceFailed));
+		assert_eq!(data_store.mutate(&id, |_| None).await, Err(Error::PersistenceFailed));
+		assert_eq!(data_store.update(update).await, Err(Error::PersistenceFailed));
+		assert_eq!(data_store.remove_if(&id, |_| true).await, Err(Error::PersistenceFailed));
+
+		*raw.read_kind.lock().expect("lock") = Some(ErrorKind::Other);
+		assert_eq!(
+			data_store.get_classified(&id).await,
+			Err(DataStoreReadError::PersistenceFailed)
+		);
+		assert_eq!(data_store.get(&id).await, Err(Error::PersistenceFailed));
 	}
 }

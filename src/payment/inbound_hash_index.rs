@@ -15,6 +15,7 @@ use lightning::util::persist::KVStore;
 use lightning_types::payment::PaymentHash;
 
 use crate::builder::BuildError;
+use crate::data_store::DataStoreReadError;
 use crate::hex_utils;
 use crate::io::{
 	INBOUND_PAYMENT_HASH_INDEX_META_SECONDARY_NAMESPACE,
@@ -141,7 +142,7 @@ impl InboundPaymentHashIndex {
 
 	pub(crate) async fn get_locked(
 		&self, _claim_guard: &tokio::sync::MutexGuard<'_, ()>, payment_hash: &PaymentHash,
-	) -> Result<Option<PaymentId>, Error> {
+	) -> Result<Option<PaymentId>, DataStoreReadError> {
 		if let Some(id) = self.cache.lock().expect("lock").get(payment_hash) {
 			return Ok(Some(id));
 		}
@@ -166,7 +167,7 @@ impl InboundPaymentHashIndex {
 					key,
 					e
 				);
-				return Err(Error::PersistenceFailed);
+				return Err(DataStoreReadError::from_io_error_kind(e.kind()));
 			},
 		};
 
@@ -179,7 +180,7 @@ impl InboundPaymentHashIndex {
 				key,
 				bad.len()
 			);
-			Error::PersistenceFailed
+			DataStoreReadError::Corrupt
 		})?;
 		let payment_id = PaymentId(id_bytes);
 		self.cache.lock().expect("lock").insert(*payment_hash, payment_id);
@@ -248,7 +249,11 @@ impl InboundPaymentHashIndex {
 		&self, claim_guard: &tokio::sync::MutexGuard<'_, ()>, payment_store: &PaymentStore,
 		payment_hash: &PaymentHash, payment_id: PaymentId,
 	) -> Result<(), Error> {
-		if let Some(existing_id) = self.get_locked(claim_guard, payment_hash).await? {
+		if let Some(existing_id) = self
+			.get_locked(claim_guard, payment_hash)
+			.await
+			.map_err(DataStoreReadError::into_persistence_error)?
+		{
 			if existing_id == payment_id {
 				return Ok(());
 			}
@@ -265,7 +270,12 @@ impl InboundPaymentHashIndex {
 		&self, claim_guard: &tokio::sync::MutexGuard<'_, ()>, payment_hash: &PaymentHash,
 		payment_id: PaymentId,
 	) -> Result<(), Error> {
-		if self.get_locked(claim_guard, payment_hash).await? == Some(payment_id) {
+		if self
+			.get_locked(claim_guard, payment_hash)
+			.await
+			.map_err(DataStoreReadError::into_persistence_error)?
+			== Some(payment_id)
+		{
 			self.remove_locked(claim_guard, payment_hash).await?;
 		}
 		Ok(())
@@ -290,9 +300,16 @@ impl InboundPaymentHashIndex {
 	{
 		let claim_guard = self.lock_claim().await;
 
-		let indexed_id = self.get_locked(&claim_guard, payment_hash).await?;
+		let indexed_id = self
+			.get_locked(&claim_guard, payment_hash)
+			.await
+			.map_err(DataStoreReadError::into_payment_error)?;
 		if let Some(id) = indexed_id {
-			if let Some(details) = payment_store.get(&id).await? {
+			if let Some(details) = payment_store
+				.get_classified(&id)
+				.await
+				.map_err(DataStoreReadError::into_payment_error)?
+			{
 				if is_qualifying_inbound_bolt11_claim(&details, payment_hash) {
 					return Ok(InboundPaymentLookup::Claimed { details });
 				}
@@ -301,7 +318,11 @@ impl InboundPaymentHashIndex {
 
 		let legacy_id = PaymentId(payment_hash.0);
 		if indexed_id != Some(legacy_id) {
-			if let Some(details) = payment_store.get(&legacy_id).await? {
+			if let Some(details) = payment_store
+				.get_classified(&legacy_id)
+				.await
+				.map_err(DataStoreReadError::into_payment_error)?
+			{
 				if is_qualifying_inbound_bolt11_claim(&details, payment_hash) {
 					return Ok(InboundPaymentLookup::Claimed { details });
 				}
@@ -466,6 +487,7 @@ mod tests {
 	struct FailingStore {
 		inner: Arc<InMemoryStore>,
 		fail_reads: Arc<AtomicBool>,
+		read_errors: Arc<Mutex<HashMap<(String, String), ErrorKind>>>,
 		fail_index_writes: Arc<AtomicBool>,
 		fail_version_writes: Arc<AtomicBool>,
 		fail_removes: Arc<AtomicBool>,
@@ -477,11 +499,23 @@ mod tests {
 			Self {
 				inner: Arc::new(InMemoryStore::new()),
 				fail_reads: Arc::new(AtomicBool::new(false)),
+				read_errors: Arc::new(Mutex::new(HashMap::new())),
 				fail_index_writes: Arc::new(AtomicBool::new(false)),
 				fail_version_writes: Arc::new(AtomicBool::new(false)),
 				fail_removes: Arc::new(AtomicBool::new(false)),
 				payment_list_calls: Arc::new(AtomicUsize::new(0)),
 			}
+		}
+
+		fn fail_read(&self, primary_namespace: &str, key: &str, kind: ErrorKind) {
+			self.read_errors
+				.lock()
+				.expect("lock")
+				.insert((primary_namespace.to_string(), key.to_string()), kind);
+		}
+
+		fn clear_read_errors(&self) {
+			self.read_errors.lock().expect("lock").clear();
 		}
 	}
 
@@ -490,11 +524,20 @@ mod tests {
 			&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
 		) -> impl Future<Output = Result<Vec<u8>, io::Error>> + Send + 'static {
 			let fail = self.fail_reads.load(Ordering::SeqCst);
+			let read_error = self
+				.read_errors
+				.lock()
+				.expect("lock")
+				.get(&(primary_namespace.to_string(), key.to_string()))
+				.copied();
 			let inner = Arc::clone(&self.inner);
 			let primary = primary_namespace.to_string();
 			let secondary = secondary_namespace.to_string();
 			let key = key.to_string();
 			async move {
+				if let Some(kind) = read_error {
+					return Err(io::Error::new(kind, "injected read error"));
+				}
 				if fail {
 					return Err(io::Error::new(io::ErrorKind::Other, "injected read failure"));
 				}
@@ -766,7 +809,7 @@ mod tests {
 		.await
 		.unwrap();
 		let err = index.lookup_with_pending_check(&payment_store, &h3, || false).await.unwrap_err();
-		assert_eq!(err, Error::PersistenceFailed);
+		assert_eq!(err, Error::CorruptPaymentRecord);
 	}
 
 	#[tokio::test]
@@ -1036,5 +1079,272 @@ mod tests {
 			node.inbound_payment_by_hash(&hash).unwrap(),
 			InboundPaymentLookup::Claimed { details: payment }
 		);
+	}
+
+	#[tokio::test]
+	async fn lookup_classifies_corrupt_sources_while_mutation_paths_flatten() {
+		let (raw_store, payment_store, index) = make_stores(8);
+		let corrupt_index_hash = PaymentHash([60; 32]);
+		let corrupt_index_key = hex_utils::to_string(&corrupt_index_hash.0);
+		KVStore::write(
+			&raw_store,
+			INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+			INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+			&corrupt_index_key,
+			vec![1, 2, 3],
+		)
+		.await
+		.unwrap();
+		assert_eq!(
+			index.lookup_with_pending_check(&payment_store, &corrupt_index_hash, || false).await,
+			Err(Error::CorruptPaymentRecord)
+		);
+		let guard = index.lock_claim().await;
+		assert_eq!(
+			index
+				.record_if_not_claimed_locked(
+					&guard,
+					&payment_store,
+					&corrupt_index_hash,
+					PaymentId([61; 32])
+				)
+				.await,
+			Err(Error::PersistenceFailed)
+		);
+		assert_eq!(
+			index
+				.remove_if_pointing_to_locked(&guard, &corrupt_index_hash, PaymentId([61; 32]))
+				.await,
+			Err(Error::PersistenceFailed)
+		);
+		drop(guard);
+
+		let invalid_index_hash = PaymentHash([62; 32]);
+		let invalid_index_key = hex_utils::to_string(&invalid_index_hash.0);
+		raw_store.fail_read(
+			INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+			&invalid_index_key,
+			ErrorKind::InvalidData,
+		);
+		assert_eq!(
+			index.lookup_with_pending_check(&payment_store, &invalid_index_hash, || false).await,
+			Err(Error::CorruptPaymentRecord)
+		);
+		let guard = index.lock_claim().await;
+		assert_eq!(
+			index
+				.record_if_not_claimed_locked(
+					&guard,
+					&payment_store,
+					&invalid_index_hash,
+					PaymentId([63; 32])
+				)
+				.await,
+			Err(Error::PersistenceFailed)
+		);
+		assert_eq!(
+			index
+				.remove_if_pointing_to_locked(&guard, &invalid_index_hash, PaymentId([63; 32]))
+				.await,
+			Err(Error::PersistenceFailed)
+		);
+		drop(guard);
+		raw_store.clear_read_errors();
+
+		let bad_indexed_hash = PaymentHash([64; 32]);
+		let bad_indexed_id = PaymentId([65; 32]);
+		let bad_indexed_key = hex_utils::to_string(&bad_indexed_id.0);
+		seed_index_entry(&raw_store, &bad_indexed_hash, bad_indexed_id).await;
+		KVStore::write(
+			&raw_store,
+			PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+			PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+			&bad_indexed_key,
+			vec![0xff; 4],
+		)
+		.await
+		.unwrap();
+		assert_eq!(
+			index.lookup_with_pending_check(&payment_store, &bad_indexed_hash, || false).await,
+			Err(Error::CorruptPaymentRecord)
+		);
+		let guard = index.lock_claim().await;
+		assert_eq!(
+			index
+				.record_if_not_claimed_locked(
+					&guard,
+					&payment_store,
+					&bad_indexed_hash,
+					PaymentId([66; 32])
+				)
+				.await,
+			Err(Error::PersistenceFailed)
+		);
+		drop(guard);
+
+		let invalid_indexed_hash = PaymentHash([67; 32]);
+		let invalid_indexed_id = PaymentId([68; 32]);
+		let invalid_indexed_key = hex_utils::to_string(&invalid_indexed_id.0);
+		seed_index_entry(&raw_store, &invalid_indexed_hash, invalid_indexed_id).await;
+		raw_store.fail_read(
+			PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+			&invalid_indexed_key,
+			ErrorKind::InvalidData,
+		);
+		assert_eq!(
+			index.lookup_with_pending_check(&payment_store, &invalid_indexed_hash, || false).await,
+			Err(Error::CorruptPaymentRecord)
+		);
+		let guard = index.lock_claim().await;
+		assert_eq!(
+			index
+				.record_if_not_claimed_locked(
+					&guard,
+					&payment_store,
+					&invalid_indexed_hash,
+					PaymentId([69; 32])
+				)
+				.await,
+			Err(Error::PersistenceFailed)
+		);
+		drop(guard);
+		raw_store.clear_read_errors();
+
+		let bad_legacy_hash = PaymentHash([70; 32]);
+		let bad_legacy_key = hex_utils::to_string(&bad_legacy_hash.0);
+		KVStore::write(
+			&raw_store,
+			PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+			PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+			&bad_legacy_key,
+			vec![0xaa; 4],
+		)
+		.await
+		.unwrap();
+		assert_eq!(
+			index.lookup_with_pending_check(&payment_store, &bad_legacy_hash, || false).await,
+			Err(Error::CorruptPaymentRecord)
+		);
+		seed_index_entry(&raw_store, &bad_legacy_hash, PaymentId([71; 32])).await;
+		assert_eq!(
+			index.lookup_with_pending_check(&payment_store, &bad_legacy_hash, || false).await,
+			Err(Error::CorruptPaymentRecord)
+		);
+
+		let invalid_legacy_hash = PaymentHash([72; 32]);
+		let invalid_legacy_key = hex_utils::to_string(&invalid_legacy_hash.0);
+		raw_store.fail_read(
+			PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+			&invalid_legacy_key,
+			ErrorKind::InvalidData,
+		);
+		assert_eq!(
+			index.lookup_with_pending_check(&payment_store, &invalid_legacy_hash, || false).await,
+			Err(Error::CorruptPaymentRecord)
+		);
+		raw_store.clear_read_errors();
+
+		let other_hash = PaymentHash([73; 32]);
+		let other_key = hex_utils::to_string(&other_hash.0);
+		raw_store.fail_read(
+			INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+			&other_key,
+			ErrorKind::Other,
+		);
+		assert_eq!(
+			index.lookup_with_pending_check(&payment_store, &other_hash, || false).await,
+			Err(Error::PersistenceFailed)
+		);
+		raw_store.clear_read_errors();
+
+		let other_indexed_hash = PaymentHash([74; 32]);
+		let other_indexed_id = PaymentId([75; 32]);
+		seed_index_entry(&raw_store, &other_indexed_hash, other_indexed_id).await;
+		raw_store.fail_read(
+			PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+			&hex_utils::to_string(&other_indexed_id.0),
+			ErrorKind::Other,
+		);
+		assert_eq!(
+			index.lookup_with_pending_check(&payment_store, &other_indexed_hash, || false).await,
+			Err(Error::PersistenceFailed)
+		);
+		raw_store.clear_read_errors();
+
+		let other_legacy_hash = PaymentHash([76; 32]);
+		raw_store.fail_read(
+			PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+			&hex_utils::to_string(&other_legacy_hash.0),
+			ErrorKind::Other,
+		);
+		assert_eq!(
+			index.lookup_with_pending_check(&payment_store, &other_legacy_hash, || false).await,
+			Err(Error::PersistenceFailed)
+		);
+	}
+
+	#[tokio::test]
+	async fn backfill_fails_with_read_failed_on_corrupt_entries() {
+		let (raw_store, payment_store, index) = make_stores(8);
+		let hash = PaymentHash([80; 32]);
+		let id = PaymentId([81; 32]);
+		let hash_key = hex_utils::to_string(&hash.0);
+		payment_store
+			.insert(bolt11_payment(id, hash, PaymentDirection::Inbound, PaymentStatus::Succeeded))
+			.await
+			.unwrap();
+
+		KVStore::write(
+			&raw_store,
+			INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+			INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+			&hash_key,
+			vec![1, 2, 3],
+		)
+		.await
+		.unwrap();
+		assert_eq!(index.backfill_if_needed(&payment_store).await, Err(BuildError::ReadFailed));
+
+		KVStore::remove(
+			&raw_store,
+			INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+			INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+			&hash_key,
+			false,
+		)
+		.await
+		.unwrap();
+		raw_store.fail_read(
+			INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+			&hash_key,
+			ErrorKind::InvalidData,
+		);
+		assert_eq!(index.backfill_if_needed(&payment_store).await, Err(BuildError::ReadFailed));
+		raw_store.clear_read_errors();
+
+		let corrupt_existing_id = PaymentId([82; 32]);
+		seed_index_entry(&raw_store, &hash, corrupt_existing_id).await;
+		KVStore::write(
+			&raw_store,
+			PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+			PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+			&hex_utils::to_string(&corrupt_existing_id.0),
+			vec![0xff; 4],
+		)
+		.await
+		.unwrap();
+		assert_eq!(index.backfill_if_needed(&payment_store).await, Err(BuildError::ReadFailed));
+
+		let (raw_store, payment_store, index) = make_stores(8);
+		KVStore::write(
+			&raw_store,
+			PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+			PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+			&hex_utils::to_string(&PaymentId([83; 32]).0),
+			vec![0xee; 4],
+		)
+		.await
+		.unwrap();
+		assert_eq!(index.backfill_if_needed(&payment_store).await, Err(BuildError::ReadFailed));
 	}
 }

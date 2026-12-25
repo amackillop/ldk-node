@@ -5837,6 +5837,7 @@ pub(crate) mod tests {
 		fail_tombstone_writes: Arc<std::sync::atomic::AtomicBool>,
 		fail_tombstone_writes_after_commit: Arc<std::sync::atomic::AtomicBool>,
 		fail_tombstone_reads: Arc<std::sync::atomic::AtomicBool>,
+		read_errors: Arc<Mutex<HashMap<(String, String), lightning::io::ErrorKind>>>,
 		fail_payment_removes: Arc<std::sync::atomic::AtomicBool>,
 		fail_payment_removes_after_commit: Arc<std::sync::atomic::AtomicBool>,
 		tombstone_write_barrier:
@@ -5872,6 +5873,7 @@ pub(crate) mod tests {
 					false,
 				)),
 				fail_tombstone_reads: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+				read_errors: Arc::new(Mutex::new(HashMap::new())),
 				fail_payment_removes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
 				fail_payment_removes_after_commit: Arc::new(std::sync::atomic::AtomicBool::new(
 					false,
@@ -5918,8 +5920,14 @@ pub(crate) mod tests {
 			(fault, gate)
 		}
 
+		/// Fails every `read` of `(namespace, key)` with `kind` until reset.
+		pub(crate) fn fail_read(&self, namespace: &str, key: &str, kind: lightning::io::ErrorKind) {
+			self.read_errors.lock().unwrap().insert((namespace.to_string(), key.to_string()), kind);
+		}
+
 		pub(crate) fn reset_faults(&self) {
 			self.faults.lock().unwrap().clear();
+			self.read_errors.lock().unwrap().clear();
 			self.fail_index_writes.store(false, Ordering::SeqCst);
 			self.fail_index_writes_after_commit.store(false, Ordering::SeqCst);
 			self.fail_event_writes.store(false, Ordering::SeqCst);
@@ -5942,8 +5950,17 @@ pub(crate) mod tests {
 			let fail = primary_namespace
 				== crate::payment::tombstone::OUTBOUND_TOMBSTONES_PRIMARY_NAMESPACE
 				&& self.fail_tombstone_reads.load(Ordering::SeqCst);
+			let read_error = self
+				.read_errors
+				.lock()
+				.unwrap()
+				.get(&(primary_namespace.to_string(), key.to_string()))
+				.copied();
 			let read = self.inner.read(primary_namespace, secondary_namespace, key);
 			async move {
+				if let Some(kind) = read_error {
+					return Err(lightning::io::Error::new(kind, "injected read failure"));
+				}
 				if fail {
 					return Err(lightning::io::Error::new(
 						lightning::io::ErrorKind::Other,

@@ -25,8 +25,8 @@ use lightning_types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
 use lightning_types::string::UntrustedString;
 
 use crate::data_store::{
-	DataStore, DataStorePage, DataStoreUpdateResult, KeepLeastRecentlyUsed, Removal,
-	StorableObject, StorableObjectId, StorableObjectUpdate, UpdatableObject,
+	DataStore, DataStorePage, DataStoreReadError, DataStoreUpdateResult, KeepLeastRecentlyUsed,
+	Removal, StorableObject, StorableObjectId, StorableObjectUpdate, UpdatableObject,
 };
 use crate::fail_stop::{FailStopCell, FailStopOperation};
 use crate::logger::{LdkLogger, Logger};
@@ -402,10 +402,22 @@ where
 		self.0.get(id).await.map(|opt| opt.map(|stored| stored.details))
 	}
 
+	pub(crate) async fn get_classified(
+		&self, id: &PaymentId,
+	) -> Result<Option<PaymentDetails>, DataStoreReadError> {
+		self.0.get_classified(id).await.map(|opt| opt.map(|stored| stored.details))
+	}
+
 	pub(crate) async fn get_stored(
 		&self, id: &PaymentId,
 	) -> Result<Option<StoredPaymentDetails>, Error> {
 		self.0.get(id).await
+	}
+
+	pub(crate) async fn get_stored_classified(
+		&self, id: &PaymentId,
+	) -> Result<Option<StoredPaymentDetails>, DataStoreReadError> {
+		self.0.get_classified(id).await
 	}
 
 	/// Like [`Self::get_stored`], refused with [`Error::FailStopped`] once `fail_stop` is set.

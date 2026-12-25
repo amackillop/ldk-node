@@ -244,6 +244,7 @@ enum NodeError {
 	"FailStopped",
 	"CorruptPreparedOnchainTx",
 	"PreparedOnchainTxMismatch",
+	"CorruptPaymentRecord",
 };
 
 typedef dictionary NodeStatus;
