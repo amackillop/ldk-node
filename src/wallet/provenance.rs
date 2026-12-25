@@ -20,9 +20,10 @@ use std::sync::{Arc, Mutex, Weak};
 
 use bitcoin::hashes::Hash;
 use bitcoin::secp256k1::PublicKey;
-use bitcoin::{OutPoint, Sequence, Transaction, Txid};
+use bitcoin::{OutPoint, Sequence, Transaction, TxOut, Txid};
 use lightning::ln::channelmanager::PaymentId;
 use lightning::ln::types::ChannelId;
+use lightning::sign::SpendableOutputDescriptor;
 use lightning::util::persist::PageToken;
 use lightning::util::ser::Writeable;
 use lightning::{impl_writeable_tlv_based, impl_writeable_tlv_based_enum};
@@ -421,6 +422,14 @@ pub(crate) struct ChannelOutput {
 	pub vout: u32,
 }
 
+fn descriptor_txout(descriptor: &SpendableOutputDescriptor) -> TxOut {
+	match descriptor {
+		SpendableOutputDescriptor::StaticOutput { output, .. } => output.clone(),
+		SpendableOutputDescriptor::DelayedPaymentOutput(output) => output.output.clone(),
+		SpendableOutputDescriptor::StaticPaymentOutput(output) => output.output.clone(),
+	}
+}
+
 /// What the wallet asks the node's channel state: which channels still exist, so retention knows
 /// which recorded facts it may drop, and which channel outputs there are, so the startup pass can
 /// record the ones not reported by a producer and an on-chain fee bump can refuse a transaction
@@ -434,6 +443,10 @@ pub(crate) trait ChannelLiveness: Send + Sync {
 	/// The node's channel outputs, or `None` when the node's channel state cannot be consulted at
 	/// all. An output may be listed more than once, by each part of that state that lists it.
 	fn channel_outputs(&self) -> Option<Vec<ChannelOutput>>;
+
+	/// Spendable output `(OutPoint, TxOut)` pairs tracked by the output sweeper, or `None` when
+	/// the sweeper cannot be consulted.
+	fn spendable_txouts(&self) -> Option<Vec<(OutPoint, TxOut)>>;
 }
 
 /// The node's own channel state, as [`ChannelLiveness`].
@@ -527,6 +540,22 @@ impl ChannelLiveness for NodeChannelLiveness {
 			});
 		}
 		Some(outputs)
+	}
+
+	fn spendable_txouts(&self) -> Option<Vec<(OutPoint, TxOut)>> {
+		let output_sweeper = self.output_sweeper.upgrade()?;
+		Some(
+			output_sweeper
+				.tracked_spendable_outputs()
+				.into_iter()
+				.map(|output| {
+					(
+						output.descriptor.spendable_outpoint().into_bitcoin_outpoint(),
+						descriptor_txout(&output.descriptor),
+					)
+				})
+				.collect(),
+		)
 	}
 }
 

@@ -75,7 +75,7 @@ use crate::payment::store::{Channel, ConfirmationStatus, PaymentDetailsUpdate};
 use crate::payment::{
 	DirectBumpOutcome, OnchainOperationId, OnchainTxStatus, PaymentDetails, PaymentDirection,
 	PaymentKind, PaymentStatus, PreparedBroadcastOutcome, PreparedOnchainTx, TransactionType,
-	UnspentOutput,
+	UnspentOutput, WalletTxDelta,
 };
 use crate::runtime::Runtime;
 use crate::tx_broadcaster::BroadcastPackage;
@@ -413,12 +413,12 @@ impl Wallet {
 	/// it, so a close or a sweep of such a channel is classified like any other.
 	///
 	/// A node whose producers reported everything finds each output on record already and
-	/// writes nothing. An output this pass fails to record stays unclassified until the next
-	/// start repeats the pass, which is no reason to fail this one.
+	/// writes nothing. Also inserts tracked sweeper spendable prevouts into the wallet graph.
+	/// An output this pass fails to record stays unclassified until the next start repeats the
+	/// pass, which is no reason to fail this one.
 	pub(crate) async fn record_channel_outputs(&self) {
-		let Some(channel_outputs) =
-			self.channel_liveness.get().and_then(|liveness| liveness.channel_outputs())
-		else {
+		let liveness = self.channel_liveness.get();
+		let Some(channel_outputs) = liveness.and_then(|liveness| liveness.channel_outputs()) else {
 			log_error!(
 				self.logger,
 				"Failed to consult the node's channel state for its channel outputs; outputs not reported by a producer stay unclassified until the next start"
@@ -435,6 +435,28 @@ impl Wallet {
 					e
 				);
 			}
+		}
+		if let Some(txouts) = liveness.and_then(|liveness| liveness.spendable_txouts()) {
+			self.insert_spendable_txouts(txouts).await;
+		}
+	}
+
+	async fn insert_spendable_txouts(&self, txouts: Vec<(OutPoint, TxOut)>) {
+		if txouts.is_empty() {
+			return;
+		}
+		let mut locked_persister = self.persister.lock().await;
+		let change_set = {
+			let mut locked_wallet = self.inner.lock().expect("lock");
+			for (outpoint, txout) in txouts {
+				if locked_wallet.tx_graph().get_txout(outpoint).is_none() {
+					locked_wallet.insert_txout(outpoint, txout);
+				}
+			}
+			locked_wallet.take_staged().unwrap_or_default()
+		};
+		if let Err(e) = locked_persister.persist_changeset(change_set).await {
+			log_error!(self.logger, "Failed to persist spendable channel txouts to wallet: {}", e);
 		}
 	}
 
@@ -456,7 +478,8 @@ impl Wallet {
 		self.record_channel_tx_facts_admitted(facts, FactsAdmission::Capped).await
 	}
 
-	/// Records the `self_role` facts LDK supplied with `package` before it is broadcast.
+	/// Records the `self_role` facts LDK supplied with `package` and inserts spent sweeper
+	/// prevouts for sweep transactions into the wallet graph before it is broadcast.
 	pub(crate) async fn record_broadcast_facts(&self, package: &BroadcastPackage) {
 		for facts in package.channel_tx_facts() {
 			let txid = facts.txid;
@@ -467,6 +490,21 @@ impl Wallet {
 					txid,
 					e,
 				);
+			}
+		}
+		let sweep_inputs: HashSet<OutPoint> = package
+			.sweep_transactions()
+			.flat_map(|tx| tx.input.iter().map(|txin| txin.previous_output))
+			.collect();
+		if !sweep_inputs.is_empty() {
+			if let Some(txouts) =
+				self.channel_liveness.get().and_then(|liveness| liveness.spendable_txouts())
+			{
+				let spent_txouts: Vec<(OutPoint, TxOut)> = txouts
+					.into_iter()
+					.filter(|(outpoint, _)| sweep_inputs.contains(outpoint))
+					.collect();
+				self.insert_spendable_txouts(spent_txouts).await;
 			}
 		}
 	}
@@ -3015,6 +3053,26 @@ impl Wallet {
 	pub(crate) fn tx_status(&self, txid: &Txid) -> Option<OnchainTxStatus> {
 		let locked_wallet = self.inner.lock().expect("lock");
 		Self::tx_status_inner(&locked_wallet, txid)
+	}
+
+	pub(crate) fn tx_wallet_delta(&self, txid: &Txid) -> Option<WalletTxDelta> {
+		let locked_wallet = self.inner.lock().expect("lock");
+		Self::tx_wallet_delta_inner(&locked_wallet, txid)
+	}
+
+	fn tx_wallet_delta_inner(
+		locked_wallet: &bdk_wallet::Wallet, txid: &Txid,
+	) -> Option<WalletTxDelta> {
+		let tx = locked_wallet.tx_graph().get_tx(*txid)?;
+		let (sent, received) = locked_wallet.sent_and_received(&tx);
+		let fee_sats = locked_wallet.calculate_fee(&tx).ok().map(Amount::to_sat);
+		let is_canonical = locked_wallet.get_tx(*txid).is_some();
+		Some(WalletTxDelta {
+			sent_sats: sent.to_sat(),
+			received_sats: received.to_sat(),
+			fee_sats,
+			is_canonical,
+		})
 	}
 
 	fn tx_status_inner(locked_wallet: &bdk_wallet::Wallet, txid: &Txid) -> Option<OnchainTxStatus> {
@@ -6081,9 +6139,12 @@ pub(crate) fn funding_candidates(
 
 fn synced_tx_from_payment(txid: Txid, payment: &PaymentDetails) -> Option<OnchainSyncedTx> {
 	match &payment.kind {
-		PaymentKind::Onchain { tx_type, .. } => {
-			Some(OnchainSyncedTx { txid, direction: payment.direction, tx_type: tx_type.clone() })
-		},
+		PaymentKind::Onchain { tx_type, .. } => Some(OnchainSyncedTx {
+			txid,
+			direction: payment.direction,
+			tx_type: tx_type.clone(),
+			payment_id: Some(payment.id),
+		}),
 		_ => None,
 	}
 }
@@ -9940,6 +10001,7 @@ mod tests {
 				txid: first_txid,
 				direction: PaymentDirection::Inbound,
 				tx_type: None,
+				payment_id: Some(PaymentId(first_txid.to_byte_array())),
 			},
 		);
 		synced_txs.insert(
@@ -9948,6 +10010,7 @@ mod tests {
 				txid: second_txid,
 				direction: PaymentDirection::Outbound,
 				tx_type: None,
+				payment_id: Some(PaymentId(second_txid.to_byte_array())),
 			},
 		);
 		let expected_txs =
@@ -10002,6 +10065,7 @@ mod tests {
 				txid: deposit_v1_txid,
 				direction: PaymentDirection::Inbound,
 				tx_type: None,
+				payment_id: Some(PaymentId(deposit_v1_txid.to_byte_array())),
 			})
 		);
 
@@ -10036,11 +10100,21 @@ mod tests {
 			.await
 			.unwrap();
 		assert_eq!(
+			synced.get(&deposit_v1_txid),
+			Some(&OnchainSyncedTx {
+				txid: deposit_v1_txid,
+				direction: PaymentDirection::Inbound,
+				tx_type: None,
+				payment_id: Some(PaymentId(deposit_v1_txid.to_byte_array())),
+			})
+		);
+		assert_eq!(
 			synced.get(&deposit_v2_txid),
 			Some(&OnchainSyncedTx {
 				txid: deposit_v2_txid,
 				direction: PaymentDirection::Inbound,
 				tx_type: None,
+				payment_id: Some(PaymentId(deposit_v1_txid.to_byte_array())),
 			})
 		);
 
@@ -10079,6 +10153,7 @@ mod tests {
 				txid: send_txid,
 				direction: PaymentDirection::Outbound,
 				tx_type: None,
+				payment_id: Some(PaymentId(send_txid.to_byte_array())),
 			})
 		);
 
@@ -10129,6 +10204,7 @@ mod tests {
 					counterparty_node_id: channel.counterparty_node_id,
 					channel_id: channel.channel_id,
 				}),
+				payment_id: Some(PaymentId(close_txid.to_byte_array())),
 			})
 		);
 
@@ -10171,6 +10247,7 @@ mod tests {
 				txid: sweep_txid,
 				direction: PaymentDirection::Inbound,
 				tx_type: Some(TransactionType::Sweep { channels: vec![channel] }),
+				payment_id: Some(PaymentId(sweep_txid.to_byte_array())),
 			})
 		);
 	}
@@ -10223,6 +10300,7 @@ mod tests {
 				txid: claim_txid,
 				direction: PaymentDirection::Inbound,
 				tx_type: Some(TransactionType::Claim { counterparty_node_id, channel_id }),
+				payment_id: Some(PaymentId(claim_txid.to_byte_array())),
 			})
 		);
 	}
@@ -14387,6 +14465,7 @@ mod tests {
 		monitors: Vec<ChannelId>,
 		tracked_outputs: Vec<Option<ChannelId>>,
 		channel_outputs: Vec<ChannelOutput>,
+		spendable_txouts: Vec<(OutPoint, TxOut)>,
 	}
 
 	/// A stand-in for the node's channel state. Its contents are set whether or not it can be
@@ -14437,6 +14516,13 @@ mod tests {
 				return None;
 			}
 			Some(self.state.lock().unwrap().channel_outputs.clone())
+		}
+
+		fn spendable_txouts(&self) -> Option<Vec<(OutPoint, TxOut)>> {
+			if !self.reachable.load(Ordering::Acquire) {
+				return None;
+			}
+			Some(self.state.lock().unwrap().spendable_txouts.clone())
 		}
 	}
 
@@ -16027,6 +16113,335 @@ mod tests {
 		assert_eq!(wallet.tx_status(&replacement_txid), Some(OnchainTxStatus::Unconfirmed));
 		assert_eq!(wallet.tx_status(&original_txid), Some(OnchainTxStatus::Unconfirmed));
 		assert_eq!(wallet.tx_status(&child_txid), Some(OnchainTxStatus::Unconfirmed));
+	}
+
+	#[tokio::test]
+	async fn tx_wallet_delta_reports_amounts_fee_and_canonical_status() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+
+		let unknown = Txid::from_byte_array([0x98; 32]);
+		assert_eq!(wallet.tx_wallet_delta(&unknown), None);
+
+		let partial_txid = Txid::from_byte_array([0x97; 32]);
+		let partial_outpoint = OutPoint::new(partial_txid, 0);
+		{
+			let mut locked = wallet.inner.lock().unwrap();
+			locked.insert_txout(
+				partial_outpoint,
+				TxOut {
+					value: Amount::from_sat(10_000),
+					script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([1; 20])),
+				},
+			);
+		}
+		assert_eq!(wallet.tx_wallet_delta(&partial_txid), None);
+
+		let external_addr = wallet.get_new_address().await.unwrap();
+		let change_addr = wallet.next_unused_internal_address().await.unwrap();
+		let coin = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![bitcoin::TxIn {
+				previous_output: OutPoint::new(Txid::from_byte_array([0x01; 32]), 0),
+				..Default::default()
+			}],
+			output: vec![TxOut {
+				value: Amount::from_sat(100_000),
+				script_pubkey: external_addr.script_pubkey(),
+			}],
+		};
+		let coin_txid = coin.compute_txid();
+		insert_confirmed_tx(&wallet, coin, 1);
+
+		let spend = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![bitcoin::TxIn {
+				previous_output: OutPoint::new(coin_txid, 0),
+				..Default::default()
+			}],
+			output: vec![
+				TxOut {
+					value: Amount::from_sat(60_000),
+					script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([2; 20])),
+				},
+				TxOut {
+					value: Amount::from_sat(38_500),
+					script_pubkey: change_addr.script_pubkey(),
+				},
+			],
+		};
+		let spend_txid = spend.compute_txid();
+		apply_unconfirmed_txs(&wallet, [(spend.clone(), 100)]);
+		assert_eq!(
+			wallet.tx_wallet_delta(&spend_txid),
+			Some(WalletTxDelta {
+				sent_sats: 100_000,
+				received_sats: 38_500,
+				fee_sats: Some(1_500),
+				is_canonical: true,
+			})
+		);
+
+		{
+			let mut locked = wallet.inner.lock().unwrap();
+			locked.apply_evicted_txs([(spend_txid, 100)]);
+		}
+		assert_eq!(
+			wallet.tx_wallet_delta(&spend_txid),
+			Some(WalletTxDelta {
+				sent_sats: 100_000,
+				received_sats: 38_500,
+				fee_sats: Some(1_500),
+				is_canonical: false,
+			})
+		);
+
+		let conflict = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![bitcoin::TxIn {
+				previous_output: OutPoint::new(coin_txid, 0),
+				..Default::default()
+			}],
+			output: vec![TxOut {
+				value: Amount::from_sat(99_000),
+				script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([3; 20])),
+			}],
+		};
+		let conflict_txid = conflict.compute_txid();
+		insert_confirmed_tx(&wallet, conflict, 2);
+		assert_eq!(
+			wallet.tx_wallet_delta(&conflict_txid),
+			Some(WalletTxDelta {
+				sent_sats: 100_000,
+				received_sats: 0,
+				fee_sats: Some(1_000),
+				is_canonical: true,
+			})
+		);
+		assert_eq!(
+			wallet.tx_wallet_delta(&spend_txid),
+			Some(WalletTxDelta {
+				sent_sats: 100_000,
+				received_sats: 38_500,
+				fee_sats: Some(1_500),
+				is_canonical: false,
+			})
+		);
+
+		let wallet_coin = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![bitcoin::TxIn {
+				previous_output: OutPoint::new(Txid::from_byte_array([0x02; 32]), 0),
+				..Default::default()
+			}],
+			output: vec![TxOut {
+				value: Amount::from_sat(50_000),
+				script_pubkey: external_addr.script_pubkey(),
+			}],
+		};
+		let wallet_coin_txid = wallet_coin.compute_txid();
+		insert_confirmed_tx(&wallet, wallet_coin, 2);
+		let p2a_anchor_outpoint = OutPoint::new(Txid::from_byte_array([0x03; 32]), 0);
+		let anchor_bump = Transaction {
+			version: bitcoin::transaction::Version(3),
+			lock_time: LockTime::ZERO,
+			input: vec![
+				bitcoin::TxIn { previous_output: p2a_anchor_outpoint, ..Default::default() },
+				bitcoin::TxIn {
+					previous_output: OutPoint::new(wallet_coin_txid, 0),
+					..Default::default()
+				},
+			],
+			output: vec![TxOut {
+				value: Amount::from_sat(49_240),
+				script_pubkey: change_addr.script_pubkey(),
+			}],
+		};
+		let anchor_bump_txid = anchor_bump.compute_txid();
+		apply_unconfirmed_txs(&wallet, [(anchor_bump, 200)]);
+		assert_eq!(
+			wallet.tx_wallet_delta(&anchor_bump_txid),
+			Some(WalletTxDelta {
+				sent_sats: 50_000,
+				received_sats: 49_240,
+				fee_sats: None,
+				is_canonical: true,
+			})
+		);
+	}
+
+	#[tokio::test]
+	async fn sweep_broadcast_hook_inserts_only_spent_spendable_txouts_and_persists() {
+		use lightning::chain::chaininterface::{
+			BroadcasterInterface, TransactionType as LdkTransactionType,
+		};
+
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let (counterparty_node_id, channel_id) = test_counterparty_and_channel();
+		let dest_addr = wallet.get_new_address().await.unwrap();
+
+		let spent_outpoint = OutPoint::new(Txid::from_byte_array([0x71; 32]), 0);
+		let spent_txout = TxOut {
+			value: Amount::from_sat(50_000),
+			script_pubkey: ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::from_byte_array([0xaa; 32])),
+		};
+		let unspent_outpoint = OutPoint::new(Txid::from_byte_array([0x72; 32]), 1);
+		let unspent_txout = TxOut {
+			value: Amount::from_sat(30_000),
+			script_pubkey: ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::from_byte_array([0xbb; 32])),
+		};
+		wallet.set_channel_liveness(TestLiveness::of(TestChannelState {
+			spendable_txouts: vec![
+				(spent_outpoint, spent_txout.clone()),
+				(unspent_outpoint, unspent_txout),
+			],
+			..Default::default()
+		}));
+
+		let sweep_tx = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![bitcoin::TxIn { previous_output: spent_outpoint, ..Default::default() }],
+			output: vec![TxOut {
+				value: Amount::from_sat(48_800),
+				script_pubkey: dest_addr.script_pubkey(),
+			}],
+		};
+		let sweep_txid = sweep_tx.compute_txid();
+		let broadcaster =
+			crate::tx_broadcaster::TransactionBroadcaster::new(Arc::clone(&wallet.logger));
+		broadcaster.broadcast_transactions(&[(
+			&sweep_tx,
+			LdkTransactionType::Sweep { channels: vec![(counterparty_node_id, channel_id)] },
+		)]);
+		let package = broadcaster.next_package().await;
+		wallet.record_broadcast_facts(&package).await;
+
+		assert_eq!(
+			wallet.inner.lock().unwrap().tx_graph().get_txout(spent_outpoint),
+			Some(&spent_txout)
+		);
+		assert_eq!(wallet.inner.lock().unwrap().tx_graph().get_txout(unspent_outpoint), None);
+
+		let reloaded = new_test_wallet(Arc::clone(&store), true).await;
+		insert_unconfirmed_tx(&reloaded, sweep_tx);
+		assert_eq!(
+			reloaded.tx_wallet_delta(&sweep_txid),
+			Some(WalletTxDelta {
+				sent_sats: 0,
+				received_sats: 48_800,
+				fee_sats: Some(1_200),
+				is_canonical: true,
+			})
+		);
+	}
+
+	#[tokio::test]
+	async fn startup_record_channel_outputs_inserts_spendable_txouts_and_persists() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let (counterparty_node_id, channel_id) = test_counterparty_and_channel();
+		let channel = Channel { counterparty_node_id, channel_id };
+		let dest_addr = wallet.get_new_address().await.unwrap();
+
+		let spent_outpoint = OutPoint::new(Txid::from_byte_array([0x81; 32]), 0);
+		let spent_txout = TxOut {
+			value: Amount::from_sat(60_000),
+			script_pubkey: ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::from_byte_array([0xcc; 32])),
+		};
+		wallet.set_channel_liveness(TestLiveness::of(TestChannelState {
+			channel_outputs: vec![ChannelOutput {
+				channel,
+				user_channel_id: None,
+				role: ChannelOutputRole::Spendable,
+				txid: spent_outpoint.txid,
+				vout: spent_outpoint.vout,
+			}],
+			spendable_txouts: vec![(spent_outpoint, spent_txout.clone())],
+			..Default::default()
+		}));
+
+		wallet.record_channel_outputs().await;
+		assert_eq!(
+			wallet.inner.lock().unwrap().tx_graph().get_txout(spent_outpoint),
+			Some(&spent_txout)
+		);
+
+		let reloaded = new_test_wallet(Arc::clone(&store), true).await;
+		let sweep_tx = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![bitcoin::TxIn { previous_output: spent_outpoint, ..Default::default() }],
+			output: vec![TxOut {
+				value: Amount::from_sat(58_700),
+				script_pubkey: dest_addr.script_pubkey(),
+			}],
+		};
+		let sweep_txid = sweep_tx.compute_txid();
+		insert_confirmed_tx(&reloaded, sweep_tx, 3);
+		assert_eq!(
+			reloaded.tx_wallet_delta(&sweep_txid),
+			Some(WalletTxDelta {
+				sent_sats: 0,
+				received_sats: 58_700,
+				fee_sats: Some(1_300),
+				is_canonical: true,
+			})
+		);
+	}
+
+	#[tokio::test]
+	async fn insert_spendable_txouts_flushes_pending_changeset_on_retry() {
+		let fail_store = FailSwitchStore::new();
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let dest_addr = wallet.get_new_address().await.unwrap();
+
+		let spent_outpoint = OutPoint::new(Txid::from_byte_array([0x91; 32]), 0);
+		let spent_txout = TxOut {
+			value: Amount::from_sat(70_000),
+			script_pubkey: ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::from_byte_array([0xdd; 32])),
+		};
+
+		fail_store.fail_writes.store(true, Ordering::Release);
+		wallet.insert_spendable_txouts(vec![(spent_outpoint, spent_txout.clone())]).await;
+		assert!(fail_store.failed_writes.load(Ordering::Acquire) > 0);
+		assert_eq!(
+			wallet.inner.lock().unwrap().tx_graph().get_txout(spent_outpoint),
+			Some(&spent_txout)
+		);
+		let before_retry = new_test_wallet(Arc::clone(&store), true).await;
+		assert_eq!(before_retry.inner.lock().unwrap().tx_graph().get_txout(spent_outpoint), None);
+
+		fail_store.fail_writes.store(false, Ordering::Release);
+		wallet.insert_spendable_txouts(vec![(spent_outpoint, spent_txout.clone())]).await;
+
+		let reloaded = new_test_wallet(Arc::clone(&store), true).await;
+		let sweep_tx = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![bitcoin::TxIn { previous_output: spent_outpoint, ..Default::default() }],
+			output: vec![TxOut {
+				value: Amount::from_sat(68_400),
+				script_pubkey: dest_addr.script_pubkey(),
+			}],
+		};
+		let sweep_txid = sweep_tx.compute_txid();
+		insert_confirmed_tx(&reloaded, sweep_tx, 4);
+		assert_eq!(
+			reloaded.tx_wallet_delta(&sweep_txid),
+			Some(WalletTxDelta {
+				sent_sats: 0,
+				received_sats: 68_400,
+				fee_sats: Some(1_600),
+				is_canonical: true,
+			})
+		);
 	}
 
 	#[tokio::test]

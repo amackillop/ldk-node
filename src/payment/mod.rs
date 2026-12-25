@@ -40,7 +40,7 @@ pub use inbound_hash_index::InboundPaymentLookup;
 pub(crate) use metadata::PaymentMetadata;
 pub use onchain::{
 	DirectBumpOutcome, OnchainOperationId, OnchainPayment, OnchainTxStatus,
-	PreparedBroadcastOutcome, PreparedOnchainTx, SpliceBumpOutcome, UnspentOutput,
+	PreparedBroadcastOutcome, PreparedOnchainTx, SpliceBumpOutcome, UnspentOutput, WalletTxDelta,
 };
 pub use spontaneous::SpontaneousPayment;
 pub use store::{

@@ -143,6 +143,21 @@ pub enum OnchainTxStatus {
 	},
 }
 
+/// Net balance effect, fee, and canonical status of a wallet transaction as returned by
+/// [`OnchainPayment::tx_wallet_delta`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct WalletTxDelta {
+	/// Sum of wallet-owned inputs spent by the transaction, in satoshis.
+	pub sent_sats: u64,
+	/// Sum of outputs paying to this wallet, in satoshis.
+	pub received_sats: u64,
+	/// Exact fee in satoshis when all spent prevouts are known, or `None` otherwise.
+	pub fee_sats: Option<u64>,
+	/// Whether the transaction is currently canonical in the wallet's chain view.
+	pub is_canonical: bool,
+}
+
 /// A payment handler allowing to send and receive on-chain payments.
 ///
 /// Should be retrieved by calling [`Node::onchain_payment`].
@@ -204,6 +219,12 @@ impl OnchainPayment {
 	/// confirms.
 	pub fn tx_status(&self, txid: &Txid) -> Option<OnchainTxStatus> {
 		self.wallet.tx_status(txid)
+	}
+
+	/// Returns the wallet-side balance delta, exact fee if all prevouts are known, and canonical
+	/// status of `txid`, or `None` if no full transaction is in the wallet's graph.
+	pub fn tx_wallet_delta(&self, txid: &Txid) -> Option<WalletTxDelta> {
+		self.wallet.tx_wallet_delta(txid)
 	}
 
 	/// Returns the height of the wallet's latest checkpoint, matching [`OnchainPayment::tx_status`].

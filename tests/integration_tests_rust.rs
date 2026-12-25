@@ -1227,8 +1227,31 @@ async fn a_sweep_confirmed_while_down_is_classified_for_a_channel_whose_facts_we
 	// Node B force-closes, and node A's balance comes back to it through its sweeper.
 	let user_channel_id_b = node_b.list_channels().first().unwrap().user_channel_id;
 	node_b.force_close_channel(&user_channel_id_b, node_a.node_id(), None).unwrap();
-	expect_event!(node_a, ChannelClosed);
-	expect_event!(node_b, ChannelClosed);
+	let closed_a = events_until(&node_a, |event| matches!(event, Event::ChannelClosed { .. }))
+		.await
+		.pop()
+		.unwrap();
+	match closed_a {
+		Event::ChannelClosed { last_local_balance_msat, channel_funding_txo, .. } => {
+			assert!(
+				last_local_balance_msat.is_some_and(|b| b > 0),
+				"expected positive last_local_balance_msat, got {last_local_balance_msat:?}"
+			);
+			assert_eq!(channel_funding_txo, Some(funding_txo));
+		},
+		event => panic!("unexpected event {event:?}"),
+	}
+	let closed_b = events_until(&node_b, |event| matches!(event, Event::ChannelClosed { .. }))
+		.await
+		.pop()
+		.unwrap();
+	match closed_b {
+		Event::ChannelClosed { last_local_balance_msat, channel_funding_txo, .. } => {
+			assert_eq!(last_local_balance_msat, Some(0));
+			assert_eq!(channel_funding_txo, Some(funding_txo));
+		},
+		event => panic!("unexpected event {event:?}"),
+	}
 	wait_for_outpoint_spend(&electrsd.client, funding_txo).await;
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
 	node_a.sync_wallets().unwrap();
@@ -1300,6 +1323,28 @@ async fn a_sweep_confirmed_while_down_is_classified_for_a_channel_whose_facts_we
 		)
 	});
 	assert_eq!(sweeps.len(), 1, "node_a classified the sweep that confirmed while it was down");
+	let sweep_tx = electrsd.client.transaction_get(&sweep_txid).unwrap();
+	let input_sum_sats: u64 = sweep_tx
+		.input
+		.iter()
+		.map(|txin| {
+			electrsd.client.transaction_get(&txin.previous_output.txid).unwrap().output
+				[txin.previous_output.vout as usize]
+				.value
+				.to_sat()
+		})
+		.sum();
+	let sweep_out_sats: u64 = sweep_tx.output.iter().map(|txout| txout.value.to_sat()).sum();
+	let exact_fee = input_sum_sats - sweep_out_sats;
+	assert_eq!(
+		node_a.onchain_payment().tx_wallet_delta(&sweep_txid),
+		Some(ldk_node::WalletTxDelta {
+			sent_sats: 0,
+			received_sats: sweep_out_sats,
+			fee_sats: Some(exact_fee),
+			is_canonical: true,
+		})
+	);
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();
@@ -2257,6 +2302,7 @@ async fn onchain_wallet_synced_reports_a_deposit_and_each_new_tip() {
 		txid: deposit_txid,
 		direction: PaymentDirection::Inbound,
 		tx_type: None,
+		payment_id: Some(PaymentId(deposit_txid.to_byte_array())),
 	}];
 
 	// A bitcoind chain source can apply the mempool before the wallet's blocks have caught up.

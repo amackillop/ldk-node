@@ -67,6 +67,12 @@ impl BroadcastPackage {
 		self.0.iter().map(|(tx, _)| tx)
 	}
 
+	pub(crate) fn sweep_transactions(&self) -> impl Iterator<Item = &Transaction> {
+		self.0.iter().filter_map(|(tx, tx_type)| {
+			matches!(tx_type, Some(LdkTransactionType::Sweep { .. })).then_some(tx)
+		})
+	}
+
 	/// Consumes the package into its transactions, ready for the chain client.
 	pub(crate) fn into_sorted_transactions(self) -> SortedTransactions {
 		SortedTransactions::sort_parents_child_package_topologically(

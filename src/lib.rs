@@ -201,7 +201,7 @@ use payment::{
 };
 pub use payment::{
 	DirectBumpOutcome, OnchainOperationId, PreparedBroadcastOutcome, PreparedOnchainTx,
-	SpliceBumpOutcome,
+	SpliceBumpOutcome, WalletTxDelta,
 };
 #[cfg(feature = "unified-payments")]
 use payment::{HRNResolver, UnifiedPayment};

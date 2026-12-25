@@ -493,6 +493,10 @@ pub enum Event {
 		counterparty_node_id: PublicKey,
 		/// This will be `None` for events serialized by LDK Node v0.2.1 and prior.
 		reason: Option<ClosureReason>,
+		/// Upper bound on local balance in msats before close; `None` on legacy events.
+		last_local_balance_msat: Option<u64>,
+		/// Channel funding outpoint; `None` if closed before funding or on legacy events.
+		channel_funding_txo: Option<OutPoint>,
 	},
 	/// A channel splice with local inputs or outputs has been negotiated and the funding
 	/// transaction is pending confirmation on-chain.
@@ -648,6 +652,8 @@ impl_writeable_tlv_based_enum!(Event,
 		(1, counterparty_node_id, required),
 		(2, user_channel_id, required),
 		(3, reason, upgradable_option),
+		(1_000_001, last_local_balance_msat, option), // Fork type; renumber when upstreamed
+		(1_000_003, channel_funding_txo, option), // Fork type; renumber when upstreamed
 	},
 	(6, PaymentClaimable) => {
 		(0, payment_hash, required),
@@ -733,12 +739,15 @@ pub struct OnchainSyncedTx {
 	/// What this node's channels make the transaction out to be, or `None` for an ordinary
 	/// on-chain payment.
 	pub tx_type: Option<TransactionType>,
+	/// Matched payment record id; `None` only when decoded from legacy bytes.
+	pub payment_id: Option<PaymentId>,
 }
 
 impl_writeable_tlv_based!(OnchainSyncedTx, {
 	(0, txid, required),
 	(2, direction, required),
 	(4, tx_type, option),
+	(1_000_001, payment_id, option), // Fork type; renumber when upstreamed
 });
 
 /// Why a negotiated or signed channel splice round with local inputs or outputs was discarded
@@ -3539,6 +3548,7 @@ where
 				user_channel_id,
 				counterparty_node_id,
 				channel_funding_txo,
+				last_local_balance_msat,
 				..
 			} => {
 				log_info!(self.logger, "Channel {} closed due to: {}", channel_id, reason);
@@ -3651,6 +3661,8 @@ where
 					user_channel_id: UserChannelId(user_channel_id),
 					counterparty_node_id,
 					reason: Some(reason),
+					last_local_balance_msat,
+					channel_funding_txo: channel_funding_txo.map(|txo| txo.into_bitcoin_outpoint()),
 				};
 
 				match self
@@ -4914,6 +4926,8 @@ pub(crate) mod tests {
 				user_channel_id,
 				counterparty_node_id,
 				reason: None,
+				last_local_balance_msat: None,
+				channel_funding_txo: None,
 			})
 		);
 	}
@@ -6952,6 +6966,7 @@ pub(crate) mod tests {
 					txid: deposit_txid,
 					direction: PaymentDirection::Inbound,
 					tx_type: None,
+					payment_id: Some(PaymentId(deposit_txid.to_byte_array())),
 				},
 				OnchainSyncedTx {
 					txid: close_txid,
@@ -6960,6 +6975,7 @@ pub(crate) mod tests {
 						counterparty_node_id: counterparty,
 						channel_id,
 					}),
+					payment_id: None,
 				},
 			],
 		};
@@ -7001,6 +7017,108 @@ pub(crate) mod tests {
 		.unwrap();
 		assert_eq!(legacy_txids, vec![deposit_txid, close_txid]);
 		assert_eq!(legacy_tip, 42);
+	}
+
+	#[test]
+	fn channel_closed_round_trips_fork_tlvs_and_decodes_legacy_as_none() {
+		use bitcoin::hashes::Hash as _;
+		use lightning::util::ser::{Readable, Writeable};
+
+		let channel_id = ChannelId([0x12; 32]);
+		let user_channel_id = UserChannelId(99);
+		let counterparty_node_id = PublicKey::from_str(
+			"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+		)
+		.unwrap();
+		let funding_txo = OutPoint::new(Txid::from_byte_array([0x34; 32]), 1);
+
+		for (last_local_balance_msat, channel_funding_txo) in
+			[(Some(123_456_000), Some(funding_txo)), (None, None)]
+		{
+			let event = Event::ChannelClosed {
+				channel_id,
+				user_channel_id,
+				counterparty_node_id,
+				reason: Some(ClosureReason::CounterpartyInitiatedCooperativeClosure),
+				last_local_balance_msat,
+				channel_funding_txo,
+			};
+			let encoded = event.encode();
+			let decoded = Event::read(&mut &encoded[..]).unwrap();
+			assert_eq!(decoded, event);
+		}
+
+		// Legacy variant 5 encoding with TLVs 0, 1, 2, 3 only.
+		let mut legacy = Vec::new();
+		(|| -> Result<(), lightning::io::Error> {
+			5u8.write(&mut legacy)?;
+			lightning::write_tlv_fields!(&mut legacy, {
+				(0, channel_id, required),
+				(1, counterparty_node_id, required),
+				(2, user_channel_id, required),
+				(3, Some(ClosureReason::CounterpartyForceClosed {
+					peer_msg: UntrustedString("bye".to_string()),
+				}), upgradable_option),
+			});
+			Ok(())
+		})()
+		.unwrap();
+		let decoded_legacy = Event::read(&mut &legacy[..]).unwrap();
+		assert_eq!(
+			decoded_legacy,
+			Event::ChannelClosed {
+				channel_id,
+				user_channel_id,
+				counterparty_node_id,
+				reason: Some(ClosureReason::CounterpartyForceClosed {
+					peer_msg: UntrustedString("bye".to_string()),
+				}),
+				last_local_balance_msat: None,
+				channel_funding_txo: None,
+			}
+		);
+	}
+
+	#[test]
+	fn onchain_synced_tx_round_trips_payment_id_and_decodes_legacy_as_none() {
+		use bitcoin::hashes::Hash as _;
+		use lightning::util::ser::{Readable, Writeable};
+
+		let txid = Txid::from_byte_array([0x55; 32]);
+		let payment_id = PaymentId([0x77; 32]);
+		for pid in [Some(payment_id), None] {
+			let synced = OnchainSyncedTx {
+				txid,
+				direction: PaymentDirection::Inbound,
+				tx_type: None,
+				payment_id: pid,
+			};
+			let encoded = synced.encode();
+			let decoded = OnchainSyncedTx::read(&mut &encoded[..]).unwrap();
+			assert_eq!(decoded, synced);
+		}
+
+		// Legacy encoding with TLVs 0, 2, 4 only.
+		let mut legacy = Vec::new();
+		(|| -> Result<(), lightning::io::Error> {
+			lightning::write_tlv_fields!(&mut legacy, {
+				(0, txid, required),
+				(2, PaymentDirection::Outbound, required),
+				(4, None::<TransactionType>, option),
+			});
+			Ok(())
+		})()
+		.unwrap();
+		let decoded_legacy = OnchainSyncedTx::read(&mut &legacy[..]).unwrap();
+		assert_eq!(
+			decoded_legacy,
+			OnchainSyncedTx {
+				txid,
+				direction: PaymentDirection::Outbound,
+				tx_type: None,
+				payment_id: None,
+			}
+		);
 	}
 
 	#[test]
