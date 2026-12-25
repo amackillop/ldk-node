@@ -48,9 +48,10 @@ use ldk_node::config::{
 use ldk_node::entropy::NodeEntropy;
 use ldk_node::liquidity::{LSPS2ExistingClientBuys, LSPS2ServiceConfig};
 use ldk_node::payment::{
-	ConfirmationStatus, ForwardedPaymentId, InboundPaymentLookup, OnchainOperationId,
-	OnchainTxStatus, PayerProofOptions, PaymentDetails, PaymentDirection, PaymentKind,
-	PaymentStatus, TransactionType, UnifiedPaymentResult, UnspentOutput,
+	ConfirmationStatus, DirectBumpOutcome, ForwardedPaymentId, InboundPaymentLookup,
+	OnchainOperationId, OnchainTxStatus, PayerProofOptions, PaymentDetails, PaymentDirection,
+	PaymentKind, PaymentStatus, PreparedBroadcastOutcome, SpliceBumpOutcome, TransactionType,
+	UnifiedPaymentResult, UnspentOutput,
 };
 use ldk_node::{
 	BuildError, Builder, ChannelDetails, Event, ExpectedSpliceInContribution, InputOwnersReport,
@@ -17795,7 +17796,7 @@ async fn prepared_onchain_send_exact_and_all_confirm_on_chain() {
 	);
 	assert_eq!(
 		node_b.onchain_payment().broadcast_prepared_onchain_tx(op_exact).unwrap(),
-		prepared_exact.txid
+		PreparedBroadcastOutcome::Broadcast { txid: prepared_exact.txid }
 	);
 	node_b.start().unwrap();
 
@@ -17834,7 +17835,7 @@ async fn prepared_onchain_send_exact_and_all_confirm_on_chain() {
 		.unwrap();
 	assert_eq!(
 		node_b.onchain_payment().broadcast_prepared_onchain_tx(op_all).unwrap(),
-		prepared_all.txid
+		PreparedBroadcastOutcome::Broadcast { txid: prepared_all.txid }
 	);
 	wait_for_tx(&electrsd.client, prepared_all.txid).await;
 	let remaining = node_b.onchain_payment().list_unspent();
@@ -17848,6 +17849,415 @@ async fn prepared_onchain_send_exact_and_all_confirm_on_chain() {
 		node_b.onchain_payment().tx_status(&prepared_all.txid),
 		Some(OnchainTxStatus::Confirmed { confirmations: 1, .. })
 	));
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn prepared_bump_fee_rbf_replaces_and_confirms() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
+
+	let addr_a = node_a.onchain_payment().new_address().unwrap();
+	let addr_b = node_b.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![addr_b],
+		Amount::from_sat(300_000),
+	)
+	.await;
+	node_b.sync_wallets().unwrap();
+
+	let op_v0 = OnchainOperationId { payment_id: PaymentId([0x61; 32]), version: 0 };
+	let v0 = node_b
+		.onchain_payment()
+		.prepare_send_to_address(
+			op_v0,
+			&addr_a,
+			60_000,
+			Some(FeeRate::from_sat_per_vb(2).unwrap().into()),
+			Some(1),
+		)
+		.unwrap();
+	assert_eq!(
+		node_b.onchain_payment().broadcast_prepared_onchain_tx(op_v0).unwrap(),
+		PreparedBroadcastOutcome::Broadcast { txid: v0.txid }
+	);
+	wait_for_tx(&electrsd.client, v0.txid).await;
+
+	let op_v1 = OnchainOperationId { payment_id: PaymentId([0x61; 32]), version: 1 };
+	let bump_rate = FeeRate::from_sat_per_vb(10).unwrap();
+	let DirectBumpOutcome::Prepared(v1) = node_b
+		.onchain_payment()
+		.prepare_bump_fee_rbf(op_v1, vec![v0.txid], bump_rate.into(), Some(1))
+		.unwrap()
+	else {
+		panic!("expected prepared bump");
+	};
+	assert_ne!(v1.txid, v0.txid);
+	assert_eq!(v1.amount_sats, 60_000);
+	assert!(v1.fee_sats > v0.fee_sats);
+	assert!(electrsd.client.transaction_get(&v1.txid).is_err());
+
+	assert_eq!(
+		node_b.onchain_payment().broadcast_prepared_onchain_tx(op_v1).unwrap(),
+		PreparedBroadcastOutcome::Broadcast { txid: v1.txid }
+	);
+	wait_for_tx(&electrsd.client, v1.txid).await;
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_b.sync_wallets().unwrap();
+	assert!(matches!(
+		node_b.onchain_payment().tx_status(&v1.txid),
+		Some(OnchainTxStatus::Confirmed { confirmations: 1, .. })
+	));
+	assert!(matches!(
+		node_b.onchain_payment().tx_status(&v0.txid),
+		Some(OnchainTxStatus::Conflicted { by, .. }) if by == v1.txid
+	));
+	assert_eq!(
+		node_b.onchain_payment().broadcast_prepared_onchain_tx(op_v0).unwrap(),
+		PreparedBroadcastOutcome::Skipped { txid: v0.txid }
+	);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn bump_splice_out_fee_channel_only_and_outcomes() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![
+			node_a.onchain_payment().new_address().unwrap(),
+			node_b.onchain_payment().new_address().unwrap(),
+		],
+		Amount::from_sat(1_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	let push_msat = 5_300_000;
+	let _original_txo =
+		open_channel_push_amt(&node_a, &node_b, 500_000, Some(push_msat), false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	let chan_b = node_b.list_channels().remove(0);
+	let chan_a = node_a.list_channels().remove(0);
+	let high_rate = FeeRate::from_sat_per_kwu(2_000);
+
+	assert_eq!(
+		node_b
+			.bump_splice_out_fee(
+				&chan_b.user_channel_id,
+				node_a.node_id(),
+				Vec::new(),
+				high_rate.into(),
+				UserSpliceId(1),
+			)
+			.unwrap(),
+		SpliceBumpOutcome::NotBumpable
+	);
+	assert_eq!(
+		node_b
+			.bump_splice_out_fee(
+				&UserChannelId(chan_b.user_channel_id.0.wrapping_add(1)),
+				node_a.node_id(),
+				Vec::new(),
+				high_rate.into(),
+				UserSpliceId(2),
+			)
+			.unwrap(),
+		SpliceBumpOutcome::NotBumpable
+	);
+
+	let payment_msat = 5_472_000 - push_msat;
+	let payment_id =
+		node_a.spontaneous_payment().send(payment_msat, node_b.node_id(), None).unwrap();
+	expect_payment_successful_event!(node_a, payment_id, None);
+	expect_payment_received_event!(node_b, payment_msat);
+	tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), async {
+		loop {
+			if node_a.list_channels()[0].pending_outbound_htlcs.is_empty()
+				&& node_b.list_channels()[0].pending_inbound_htlcs.is_empty()
+			{
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("payment HTLC should settle before splicing");
+
+	let out_addr_b = node_b.onchain_payment().new_address().unwrap();
+	let low_rate = FeeRate::from_sat_per_kwu(253);
+	node_b
+		.splice_out_max(
+			&chan_b.user_channel_id,
+			node_a.node_id(),
+			&out_addr_b,
+			Some(low_rate.into()),
+			Some(low_rate.into()),
+			UserSpliceId(3),
+		)
+		.unwrap();
+	let _txo_b = expect_splice_negotiated_event!(node_b, node_a.node_id());
+
+	assert_eq!(
+		node_b
+			.bump_splice_out_fee(
+				&chan_b.user_channel_id,
+				node_a.node_id(),
+				vec![UserSpliceId(999)],
+				high_rate.into(),
+				UserSpliceId(4),
+			)
+			.unwrap(),
+		SpliceBumpOutcome::NotBumpable
+	);
+
+	assert_eq!(
+		node_b
+			.bump_splice_out_fee(
+				&chan_b.user_channel_id,
+				node_a.node_id(),
+				vec![UserSpliceId(3)],
+				low_rate.into(),
+				UserSpliceId(5),
+			)
+			.unwrap(),
+		SpliceBumpOutcome::FeeRateTooLow { min_fee_rate_sat_per_kwu: 278 }
+	);
+
+	assert!(node_b.onchain_payment().list_unspent().iter().any(|u| !u.is_locked));
+	assert_eq!(
+		node_b.bump_splice_out_fee(
+			&chan_b.user_channel_id,
+			node_a.node_id(),
+			vec![UserSpliceId(3)],
+			high_rate.into(),
+			UserSpliceId(6),
+		),
+		Err(NodeError::InsufficientFunds)
+	);
+	assert!(node_b.onchain_payment().list_unspent().iter().all(|u| !u.is_locked));
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+	assert_eq!(
+		node_b
+			.bump_splice_out_fee(
+				&chan_b.user_channel_id,
+				node_a.node_id(),
+				vec![UserSpliceId(3)],
+				high_rate.into(),
+				UserSpliceId(7),
+			)
+			.unwrap(),
+		SpliceBumpOutcome::NotBumpable
+	);
+
+	node_b
+		.splice_in(
+			&chan_b.user_channel_id,
+			node_a.node_id(),
+			50_000,
+			Some(low_rate.into()),
+			Some(low_rate.into()),
+			UserSpliceId(8),
+		)
+		.unwrap();
+	let _splice_in_txo = expect_splice_negotiated_event!(node_b, node_a.node_id());
+	assert_eq!(
+		node_b
+			.bump_splice_out_fee(
+				&chan_b.user_channel_id,
+				node_a.node_id(),
+				vec![UserSpliceId(8)],
+				high_rate.into(),
+				UserSpliceId(9),
+			)
+			.unwrap(),
+		SpliceBumpOutcome::NotBumpable
+	);
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	let out_addr_a = node_a.onchain_payment().new_address().unwrap();
+	node_a
+		.splice_out(
+			&chan_a.user_channel_id,
+			node_b.node_id(),
+			&out_addr_a,
+			100_000,
+			Some(low_rate.into()),
+			Some(low_rate.into()),
+			UserSpliceId(10),
+		)
+		.unwrap();
+	let txo_a_v0 = expect_splice_negotiated_event!(node_a, node_b.node_id());
+	wait_for_tx(&electrsd.client, txo_a_v0.txid).await;
+
+	let preimage_1 = PaymentPreimage([0x71; 32]);
+	let hash_1 = PaymentHash(Sha256Hash::hash(&preimage_1.0).to_byte_array());
+	let desc_1 = Bolt11InvoiceDescription::Direct(Description::new("hold-1".into()).unwrap());
+	let inv_1 =
+		node_b.bolt11_payment().receive_for_hash(1_000_000, &desc_1.into(), 3600, hash_1).unwrap();
+	let sent_1 = node_a.bolt11_payment().send(&inv_1, None).unwrap();
+	let (inbound_1, _) = expect_payment_claimable_event!(node_b, hash_1, 1_000_000);
+
+	let SpliceBumpOutcome::Bumped(contrib_1) = node_a
+		.bump_splice_out_fee(
+			&chan_a.user_channel_id,
+			node_b.node_id(),
+			vec![UserSpliceId(10)],
+			high_rate.into(),
+			UserSpliceId(11),
+		)
+		.unwrap()
+	else {
+		panic!("expected Bumped");
+	};
+	assert_eq!(contrib_1.user_splice_id, Some(UserSpliceId(11)));
+
+	assert_eq!(
+		node_a
+			.bump_splice_out_fee(
+				&chan_a.user_channel_id,
+				node_b.node_id(),
+				vec![UserSpliceId(10), UserSpliceId(11)],
+				FeeRate::from_sat_per_kwu(3_000).into(),
+				UserSpliceId(12),
+			)
+			.unwrap(),
+		SpliceBumpOutcome::NegotiationInProgress
+	);
+
+	node_b.bolt11_payment().claim_for_id(inbound_1, preimage_1).unwrap();
+	expect_payment_received_event!(node_b, 1_000_000);
+
+	let mut saw_payment_successful = false;
+	let mut txo_a_v1 = None;
+	tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), async {
+		while !saw_payment_successful || txo_a_v1.is_none() {
+			let event = node_a.next_event_async().await;
+			node_a.event_handled().unwrap();
+			match event {
+				Event::PaymentSuccessful { payment_id, .. } if payment_id == sent_1 => {
+					saw_payment_successful = true;
+				},
+				Event::SpliceNegotiated {
+					counterparty_node_id,
+					new_funding_txo,
+					user_splice_id,
+					..
+				} => {
+					assert_eq!(counterparty_node_id, node_b.node_id());
+					assert_eq!(user_splice_id, Some(UserSpliceId(11)));
+					txo_a_v1 = Some(new_funding_txo);
+				},
+				_ => {},
+			}
+		}
+	})
+	.await
+	.expect("timed out waiting for PaymentSuccessful and SpliceNegotiated with bump_id");
+	let txo_a_v1 = txo_a_v1.unwrap();
+	assert_ne!(txo_a_v1.txid, txo_a_v0.txid);
+	wait_for_tx(&electrsd.client, txo_a_v1.txid).await;
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+	assert_eq!(node_a.list_channels()[0].funding_txo, Some(txo_a_v1));
+	assert_eq!(
+		node_a
+			.bump_splice_out_fee(
+				&chan_a.user_channel_id,
+				node_b.node_id(),
+				vec![UserSpliceId(10), UserSpliceId(11)],
+				FeeRate::from_sat_per_kwu(3_000).into(),
+				UserSpliceId(13),
+			)
+			.unwrap(),
+		SpliceBumpOutcome::NotBumpable
+	);
+
+	node_a
+		.splice_out(
+			&chan_a.user_channel_id,
+			node_b.node_id(),
+			&out_addr_a,
+			50_000,
+			Some(low_rate.into()),
+			Some(low_rate.into()),
+			UserSpliceId(20),
+		)
+		.unwrap();
+	let _txo_a_2 = expect_splice_negotiated_event!(node_a, node_b.node_id());
+
+	let preimage_2 = PaymentPreimage([0x72; 32]);
+	let hash_2 = PaymentHash(Sha256Hash::hash(&preimage_2.0).to_byte_array());
+	let desc_2 = Bolt11InvoiceDescription::Direct(Description::new("hold-2".into()).unwrap());
+	let inv_2 =
+		node_b.bolt11_payment().receive_for_hash(1_000_000, &desc_2.into(), 3600, hash_2).unwrap();
+	let _sent_2 = node_a.bolt11_payment().send(&inv_2, None).unwrap();
+	let _ = expect_payment_claimable_event!(node_b, hash_2, 1_000_000);
+
+	assert!(matches!(
+		node_a
+			.bump_splice_out_fee(
+				&chan_a.user_channel_id,
+				node_b.node_id(),
+				vec![UserSpliceId(20)],
+				high_rate.into(),
+				UserSpliceId(21),
+			)
+			.unwrap(),
+		SpliceBumpOutcome::Bumped(contrib) if contrib.user_splice_id == Some(UserSpliceId(21))
+	));
+
+	node_a.force_close_channel(&chan_a.user_channel_id, node_b.node_id(), None).unwrap();
+	tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), async {
+		loop {
+			let event = node_a.next_event_async().await;
+			node_a.event_handled().unwrap();
+			if let Event::SpliceNegotiationFailed {
+				counterparty_node_id,
+				reason,
+				user_splice_id,
+				..
+			} = event
+			{
+				assert_eq!(counterparty_node_id, node_b.node_id());
+				assert_eq!(reason, Some(SpliceFailureReason::ChannelClosing));
+				assert_eq!(user_splice_id, Some(UserSpliceId(21)));
+				return;
+			}
+		}
+	})
+	.await
+	.expect("timed out waiting for SpliceNegotiationFailed with bump_id");
 
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();

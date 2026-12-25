@@ -35,6 +35,11 @@ pub fn maybe_wrap<T>(ldk_type: impl Into<T>) -> std::sync::Arc<T> {
 pub(crate) type FfiFeeRate = std::sync::Arc<bitcoin::FeeRate>;
 
 #[cfg(feature = "uniffi")]
+pub(crate) fn maybe_map_fee_rate(fee_rate: FfiFeeRate) -> bitcoin::FeeRate {
+	*fee_rate
+}
+
+#[cfg(feature = "uniffi")]
 pub(crate) fn maybe_map_fee_rate_opt(fee_rate: Option<FfiFeeRate>) -> Option<bitcoin::FeeRate> {
 	fee_rate.map(|f| *f)
 }
@@ -56,6 +61,11 @@ pub fn maybe_wrap<T>(value: T) -> T {
 
 #[cfg(not(feature = "uniffi"))]
 pub(crate) type FfiFeeRate = bitcoin::FeeRate;
+
+#[cfg(not(feature = "uniffi"))]
+pub(crate) fn maybe_map_fee_rate(fee_rate: FfiFeeRate) -> bitcoin::FeeRate {
+	fee_rate
+}
 
 #[cfg(not(feature = "uniffi"))]
 pub(crate) fn maybe_map_fee_rate_opt(fee_rate: Option<FfiFeeRate>) -> Option<bitcoin::FeeRate> {

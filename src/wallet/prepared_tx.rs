@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use bitcoin::{FeeRate, ScriptBuf, Transaction};
+use bitcoin::{FeeRate, ScriptBuf, Transaction, Txid};
 use lightning::chain::chaininterface::FEERATE_FLOOR_SATS_PER_KW;
 use lightning::ln::msgs::DecodeError;
 use lightning::util::ser::Readable;
@@ -19,6 +19,7 @@ use crate::payment::{OnchainOperationId, PreparedOnchainTx};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PreparedTxDecodeError {
 	Decode(DecodeError),
+	EmptyReplacesTxids,
 	FeerateBelowFloor(u64),
 	RequestedFeerateBelowFloor(u64),
 	TrailingBytes(usize),
@@ -29,6 +30,7 @@ impl fmt::Display for PreparedTxDecodeError {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
 			Self::Decode(err) => write!(f, "TLV decode failed: {:?}", err),
+			Self::EmptyReplacesTxids => write!(f, "replaces_txids must not be empty"),
 			Self::FeerateBelowFloor(rate) => {
 				write!(f, "resolved feerate {} sat/kWu is below floor", rate)
 			},
@@ -45,10 +47,11 @@ pub(crate) fn prepared_tx_key(op_id: OnchainOperationId) -> String {
 	format!("{}_{:08x}", hex_utils::to_string(&op_id.payment_id.0), op_id.version)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PreparedSendKind {
 	All,
 	Exact { amount_sats: u64 },
+	BumpRbf { replaces_txids: Vec<Txid> },
 }
 
 // Fork-private TLV tags: enum variants start at 253 and fields at 1_000_002.
@@ -56,6 +59,9 @@ impl_writeable_tlv_based_enum!(PreparedSendKind,
 	(253, All) => {},
 	(254, Exact) => {
 		(1_000_002, amount_sats, required),
+	},
+	(255, BumpRbf) => {
+		(1_000_002, replaces_txids, required_vec),
 	},
 );
 
@@ -121,6 +127,12 @@ impl PreparedOnchainTxRecord {
 		}
 		if record.request.min_confirmations == Some(0) {
 			return Err(PreparedTxDecodeError::ZeroMinConfirmations);
+		}
+		if matches!(
+			&record.request.kind,
+			PreparedSendKind::BumpRbf { replaces_txids } if replaces_txids.is_empty()
+		) {
+			return Err(PreparedTxDecodeError::EmptyReplacesTxids);
 		}
 		Ok(record)
 	}
@@ -259,6 +271,49 @@ mod tests {
 		assert_eq!(
 			PreparedOnchainTxRecord::decode(&zero_confs.encode()),
 			Err(PreparedTxDecodeError::ZeroMinConfirmations)
+		);
+	}
+
+	#[test]
+	fn round_trips_bump_rbf_and_rejects_empty_replaces_txids() {
+		let txid_a = Txid::from_byte_array([1; 32]);
+		let txid_b = Txid::from_byte_array([2; 32]);
+
+		for replaces_txids in [vec![txid_a], vec![txid_a, txid_b]] {
+			let tx = sample_tx();
+			let record = PreparedOnchainTxRecord {
+				tx,
+				request: PreparedSendRequest::new(
+					ScriptBuf::new(),
+					PreparedSendKind::BumpRbf { replaces_txids: replaces_txids.clone() },
+					Some(FeeRate::from_sat_per_kwu(750)),
+					Some(1),
+				),
+				amount_sats: 10_000,
+				fee_sats: 500,
+				feerate_sat_per_kwu: 750,
+			};
+			let decoded = PreparedOnchainTxRecord::decode(&record.encode()).unwrap();
+			assert_eq!(decoded, record);
+			assert_eq!(decoded.request.script_pubkey, ScriptBuf::new());
+			assert_eq!(decoded.request.kind, PreparedSendKind::BumpRbf { replaces_txids });
+		}
+
+		let empty = PreparedOnchainTxRecord {
+			tx: sample_tx(),
+			request: PreparedSendRequest::new(
+				ScriptBuf::new(),
+				PreparedSendKind::BumpRbf { replaces_txids: Vec::new() },
+				Some(FeeRate::from_sat_per_kwu(750)),
+				Some(1),
+			),
+			amount_sats: 10_000,
+			fee_sats: 500,
+			feerate_sat_per_kwu: 750,
+		};
+		assert_eq!(
+			PreparedOnchainTxRecord::decode(&empty.encode()),
+			Err(PreparedTxDecodeError::EmptyReplacesTxids)
 		);
 	}
 }

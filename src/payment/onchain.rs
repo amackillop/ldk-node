@@ -15,11 +15,11 @@ use lightning::ln::channelmanager::PaymentId;
 use crate::config::Config;
 use crate::error::Error;
 use crate::fail_stop::FailStopCell;
-use crate::ffi::{maybe_map_fee_rate_opt, FfiFeeRate};
+use crate::ffi::{maybe_map_fee_rate, maybe_map_fee_rate_opt, FfiFeeRate};
 use crate::logger::{log_info, LdkLogger, Logger};
 use crate::payment::ConfirmationStatus;
 use crate::runtime::Runtime;
-use crate::types::{ChannelManager, Wallet};
+use crate::types::{ChannelManager, SpliceContribution, Wallet};
 use crate::wallet::{OnchainSendAmount, PreparedSendAmount};
 
 /// Caller-supplied durable operation identifier for a prepared direct on-chain send.
@@ -44,6 +44,60 @@ pub struct PreparedOnchainTx {
 	pub fee_sats: u64,
 	/// Resolved fee rate used to build the transaction, in sat/kWu.
 	pub feerate_sat_per_kwu: u64,
+}
+
+/// Outcome of [`OnchainPayment::prepare_bump_fee_rbf`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum DirectBumpOutcome {
+	/// The replacement transaction was signed, validated, persisted, and applied to the wallet
+	/// unless already resolved or blocked by a conflict or missing parent, without broadcasting.
+	Prepared(PreparedOnchainTx),
+	/// The requested fee rate was below the minimum required for replacement under BIP 125.
+	FeeRateTooLow {
+		/// Lower bound on the required fee rate, in sat/kWu.
+		///
+		/// Reflects the minimum known at the check that refused this request; a retry at this
+		/// rate may still require a higher rate once built (for example, if dropping a change
+		/// output triggers BIP 125 Rule 4).
+		min_fee_rate_sat_per_kwu: u64,
+	},
+}
+
+/// Outcome of [`OnchainPayment::broadcast_prepared_onchain_tx`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum PreparedBroadcastOutcome {
+	/// The prepared transaction was queued for broadcast.
+	Broadcast {
+		/// The transaction identifier that was queued for broadcast.
+		txid: Txid,
+	},
+	/// The prepared transaction was not broadcast because it is already resolved, conflicts with
+	/// a canonical transaction, or is missing a known parent.
+	Skipped {
+		/// The transaction identifier that was skipped.
+		txid: Txid,
+	},
+}
+
+/// Outcome of [`Node::bump_splice_out_fee`].
+///
+/// [`Node::bump_splice_out_fee`]: crate::Node::bump_splice_out_fee
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum SpliceBumpOutcome {
+	/// The replacement contribution was handed off to LDK for negotiation.
+	Bumped(SpliceContribution),
+	/// The requested fee rate was below the minimum required to replace the pending splice.
+	FeeRateTooLow {
+		/// Minimum required fee rate, in sat/kWu.
+		min_fee_rate_sat_per_kwu: u64,
+	},
+	/// Another splice or RBF negotiation is already active or queued on the channel.
+	NegotiationInProgress,
+	/// The channel has no eligible unconfirmed pure splice-out candidate to bump.
+	NotBumpable,
 }
 
 /// An unspent output of the on-chain wallet, as returned by [`OnchainPayment::list_unspent`].
@@ -214,6 +268,44 @@ impl OnchainPayment {
 		))
 	}
 
+	/// Builds, signs, and persists an RBF replacement for an unconfirmed direct on-chain send
+	/// without immediately enqueuing a broadcast.
+	///
+	/// Persisting the prepared record and payment/tracker entries commits the replacement so a
+	/// later chain-tip update may rebroadcast it and it cannot be cancelled.
+	///
+	/// `replaces_txids` lists all prior versions of the direct send, oldest first, and must not
+	/// be empty. The latest canonical unconfirmed version is bumped without shrinking recipient
+	/// outputs, while respecting anchor reserves and BIP 125 Rules 3 and 4 for transactions known
+	/// to the wallet (the wallet cannot observe an unconfirmed child created by a recipient).
+	/// Targets with an in-view unconfirmed descendant or a locked output are refused with
+	/// [`crate::NodeError::InvalidPaymentId`].
+	///
+	/// Calling again with the same `op_id` and matching parameters is idempotent and ensures the
+	/// replacement is applied to the wallet and payment stores unless already resolved or blocked
+	/// by a conflict or missing parent. Mismatched parameters fail with
+	/// [`crate::NodeError::PreparedOnchainTxMismatch`].
+	pub fn prepare_bump_fee_rbf(
+		&self, op_id: OnchainOperationId, replaces_txids: Vec<Txid>, fee_rate: FfiFeeRate,
+		min_confirmations: Option<u32>,
+	) -> Result<DirectBumpOutcome, Error> {
+		self.fail_stop.admit()?;
+		if !*self.is_running.read().expect("lock") {
+			return Err(Error::NotRunning);
+		}
+
+		let cur_anchor_reserve_sats =
+			crate::total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
+		let fee_rate = maybe_map_fee_rate(fee_rate);
+		self.runtime.block_on(self.wallet.prepare_bump_fee_rbf(
+			op_id,
+			replaces_txids,
+			fee_rate,
+			cur_anchor_reserve_sats,
+			min_confirmations,
+		))
+	}
+
 	/// Reads the metadata of a prepared direct on-chain transaction, if persisted.
 	///
 	/// Callable before [`crate::Node::start`] and after a fail-stop.
@@ -229,7 +321,9 @@ impl OnchainPayment {
 	///
 	/// Callable before [`crate::Node::start`]. Refused with [`crate::NodeError::FailStopped`]
 	/// once the node has fail-stopped.
-	pub fn broadcast_prepared_onchain_tx(&self, op_id: OnchainOperationId) -> Result<Txid, Error> {
+	pub fn broadcast_prepared_onchain_tx(
+		&self, op_id: OnchainOperationId,
+	) -> Result<PreparedBroadcastOutcome, Error> {
 		self.fail_stop.admit()?;
 		self.runtime.block_on(self.wallet.broadcast_prepared_onchain_tx(op_id))
 	}

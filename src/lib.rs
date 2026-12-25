@@ -156,14 +156,16 @@ use gossip::GossipSource;
 use graph::NetworkGraph;
 use io::utils::update_and_persist_node_metrics;
 pub use lightning;
+use lightning::chain::chaininterface::ConfirmationTarget as LdkConfirmationTarget;
 use lightning::chain::BlockLocator;
+use lightning::events::NegotiationFailureReason;
 use lightning::impl_writeable_tlv_based;
 use lightning::ln::channel_state::ChannelDetails as LdkChannelDetails;
 pub use lightning::ln::channel_state::{
 	ChannelShutdownState, ConfirmedSpliceCandidate, InboundHTLCDetails, InboundHTLCStateDetails,
 	OutboundHTLCDetails, OutboundHTLCStateDetails, SpliceCandidateStatus,
 };
-use lightning::ln::channelmanager::PaymentId;
+use lightning::ln::channelmanager::{PaymentId, SpliceContributionError};
 use lightning::ln::funding::{
 	FundingBuilder, FundingContribution, FundingContributionError, FundingTemplate,
 };
@@ -171,6 +173,7 @@ use lightning::ln::msgs::{BaseMessageHandler, SocketAddress};
 use lightning::ln::peer_handler::CustomMessageHandler;
 use lightning::routing::gossip::NodeAlias;
 use lightning::sign::EntropySource;
+use lightning::util::errors::APIError;
 use lightning::util::persist::KVStore;
 use lightning::util::wallet_utils::{ConfirmedUtxo, Wallet as LdkWallet};
 use lightning_background_processor::process_events_async;
@@ -195,9 +198,12 @@ use payment::{
 	NodeOffersMessageHandler, OnchainPayment, PaymentDetails, PaymentDetailsPage, PaymentDirection,
 	PaymentKind, PaymentRecord, SpontaneousPayment,
 };
+pub use payment::{
+	DirectBumpOutcome, OnchainOperationId, PreparedBroadcastOutcome, PreparedOnchainTx,
+	SpliceBumpOutcome,
+};
 #[cfg(feature = "unified-payments")]
 use payment::{HRNResolver, UnifiedPayment};
-pub use payment::{OnchainOperationId, PreparedOnchainTx};
 use peer_store::{PeerInfo, PeerStore};
 #[cfg(feature = "uniffi")]
 pub use probing::ArcedProbingConfigBuilder as ProbingConfigBuilder;
@@ -222,7 +228,7 @@ pub use vss_client;
 pub use wallet::input_owners::{InputOwnersReport, LostRecord};
 
 use crate::config::{LIQUIDITY_DISCOVERY_RETRY_INITIAL_DELAY, LIQUIDITY_DISCOVERY_RETRY_MAX_DELAY};
-use crate::ffi::{maybe_deref, maybe_map_fee_rate_opt, maybe_wrap, FfiFeeRate};
+use crate::ffi::{maybe_deref, maybe_map_fee_rate, maybe_map_fee_rate_opt, maybe_wrap, FfiFeeRate};
 use crate::liquidity::Liquidity;
 use crate::scoring::setup_background_pathfinding_scores_sync;
 use crate::wallet::input_owners::{read_channels, read_monitors};
@@ -2730,6 +2736,25 @@ impl Node {
 		channel_id: &lightning::ln::types::ChannelId, counterparty_node_id: PublicKey,
 		contribution: FundingContribution, user_splice_id: Option<UserSpliceId>, operation: &str,
 	) -> Result<SpliceContribution, Error> {
+		self.contribute_splice_typed(
+			selection,
+			channel_id,
+			counterparty_node_id,
+			contribution,
+			user_splice_id,
+			operation,
+		)
+		.map_err(|err| match err {
+			SpliceHandoverError::Node(e) => e,
+			SpliceHandoverError::Ldk(_) => Error::ChannelSplicingFailed,
+		})
+	}
+
+	fn contribute_splice_typed(
+		&self, selection: Option<&wallet::SelectionGuard<'_>>,
+		channel_id: &lightning::ln::types::ChannelId, counterparty_node_id: PublicKey,
+		contribution: FundingContribution, user_splice_id: Option<UserSpliceId>, operation: &str,
+	) -> Result<SpliceContribution, SpliceHandoverError> {
 		let contribution = match user_splice_id {
 			Some(id) => contribution.with_user_splice_id(id.0),
 			None => contribution,
@@ -2751,7 +2776,7 @@ impl Node {
 				{
 					log_error!(self.logger, "Failed to release an unreserved contribution: {}", e);
 				}
-				return Err(e.into());
+				return Err(SpliceHandoverError::Node(e.into()));
 			}
 		} else if !inputs.is_empty() {
 			log_error!(
@@ -2759,7 +2784,7 @@ impl Node {
 				"Failed to {} channel: inputs selected outside a selection",
 				operation
 			);
-			return Err(Error::ChannelSplicingFailed);
+			return Err(SpliceHandoverError::Node(Error::ChannelSplicingFailed));
 		}
 		let handed_over = {
 			log_debug!(
@@ -2768,7 +2793,10 @@ impl Node {
 				operation,
 				channel_id
 			);
-			let _hand_over = self.runtime.block_on(self.wallet.begin_hand_over())?;
+			let _hand_over = self
+				.runtime
+				.block_on(self.wallet.begin_hand_over())
+				.map_err(|e| SpliceHandoverError::Node(e.into()))?;
 			self.channel_manager.funding_contributed(
 				channel_id,
 				&counterparty_node_id,
@@ -2790,13 +2818,29 @@ impl Node {
 						e
 					);
 					if e == wallet::OwnerError::FailStopped {
-						return Err(Error::FailStopped);
+						return Err(SpliceHandoverError::Node(Error::FailStopped));
 					}
 				}
 			}
-			return Err(Error::ChannelSplicingFailed);
+			return Err(SpliceHandoverError::Ldk(e));
 		}
 		Ok(reported)
+	}
+
+	fn channel_has_active_splice_candidate(
+		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
+	) -> bool {
+		self.channel_manager
+			.list_channels_with_counterparty(&counterparty_node_id)
+			.into_iter()
+			.find(|c| c.user_channel_id == user_channel_id.0)
+			.and_then(|c| c.splice_details)
+			.is_some_and(|details| {
+				details
+					.candidates
+					.iter()
+					.any(|candidate| is_active_splice_candidate_status(&candidate.status))
+			})
 	}
 
 	fn splice_channel_details(
@@ -3069,6 +3113,152 @@ impl Node {
 				counterparty_node_id
 			);
 			Err(Error::ChannelSplicingFailed)
+		}
+	}
+
+	/// Fee-bumps a pending pure splice-out using only channel balance, never selecting or locking
+	/// on-chain wallet coins.
+	///
+	/// The replacement is handed off to LDK under `user_splice_id`, which is carried by the
+	/// returned contribution and any resulting [`Event::SpliceNegotiated`] or
+	/// [`Event::SpliceNegotiationFailed`]. If `expected_prior_ids` is non-empty, only a pending
+	/// negotiated pure splice-out carrying one of those IDs is eligible.
+	///
+	/// Returns [`NodeError::InsufficientFunds`] when the channel balance cannot cover the higher
+	/// fee, and [`NodeError::ChannelSplicingFailed`] if the channel cannot accept the bump for a
+	/// retryable or closing reason.
+	pub fn bump_splice_out_fee(
+		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
+		expected_prior_ids: Vec<UserSpliceId>, fee_rate: FfiFeeRate, user_splice_id: UserSpliceId,
+	) -> Result<SpliceBumpOutcome, Error> {
+		self.fail_stop.admit()?;
+		if !*self.is_running.read().expect("lock") {
+			return Err(Error::NotRunning);
+		}
+
+		let feerate = maybe_map_fee_rate(fee_rate);
+		if u32::try_from(feerate.to_sat_per_kwu()).is_err() {
+			return Err(Error::InsufficientFunds);
+		}
+
+		let Some(channel_details) = self
+			.channel_manager
+			.list_channels_with_counterparty(&counterparty_node_id)
+			.into_iter()
+			.find(|c| c.user_channel_id == user_channel_id.0)
+		else {
+			return Ok(SpliceBumpOutcome::NotBumpable);
+		};
+
+		let Some(splice_details) = &channel_details.splice_details else {
+			return Ok(SpliceBumpOutcome::NotBumpable);
+		};
+		if splice_details
+			.candidates
+			.iter()
+			.any(|candidate| is_active_splice_candidate_status(&candidate.status))
+		{
+			return Ok(SpliceBumpOutcome::NegotiationInProgress);
+		}
+		if splice_details.confirmed_candidate.is_some() {
+			return Ok(SpliceBumpOutcome::NotBumpable);
+		}
+		if !expected_prior_ids.is_empty()
+			&& !splice_details.candidates.iter().any(|candidate| {
+				matches!(candidate.status, SpliceCandidateStatus::Negotiated { .. })
+					&& candidate
+						.contribution
+						.as_ref()
+						.and_then(|c| c.user_splice_id())
+						.map(UserSpliceId)
+						.is_some_and(|id| expected_prior_ids.contains(&id))
+			}) {
+			return Ok(SpliceBumpOutcome::NotBumpable);
+		}
+
+		let funding_template = match self
+			.channel_manager
+			.splice_channel(&channel_details.channel_id, &counterparty_node_id)
+		{
+			Ok(template) => template,
+			Err(e) => {
+				match &e {
+					APIError::APIMisuseError { err } => {
+						log_debug!(self.logger, "Failed to RBF splice-out channel: {}", err);
+					},
+					_ => {
+						log_error!(self.logger, "Failed to RBF splice-out channel: {:?}", e);
+					},
+				}
+				return map_splice_channel_api_error(e, || {
+					self.channel_has_active_splice_candidate(user_channel_id, counterparty_node_id)
+				});
+			},
+		};
+
+		let Some(min_rbf_feerate) = funding_template.min_rbf_feerate() else {
+			return Ok(SpliceBumpOutcome::NotBumpable);
+		};
+		let Some(prior) = funding_template.prior_contribution() else {
+			return Ok(SpliceBumpOutcome::NotBumpable);
+		};
+		if !prior.inputs().is_empty() || prior.outputs().is_empty() {
+			return Ok(SpliceBumpOutcome::NotBumpable);
+		}
+		if !expected_prior_ids.is_empty()
+			&& !prior
+				.user_splice_id()
+				.map(UserSpliceId)
+				.is_some_and(|id| expected_prior_ids.contains(&id))
+		{
+			return Ok(SpliceBumpOutcome::NotBumpable);
+		}
+		if feerate < min_rbf_feerate {
+			return Ok(SpliceBumpOutcome::FeeRateTooLow {
+				min_fee_rate_sat_per_kwu: min_rbf_feerate.to_sat_per_kwu(),
+			});
+		}
+
+		let contribution = match funding_template.with_prior_contribution(feerate, feerate).build()
+		{
+			Ok(contribution) => contribution,
+			Err(FundingContributionError::FeeRateBelowRbfMinimum { min_rbf_feerate, .. }) => {
+				return Ok(SpliceBumpOutcome::FeeRateTooLow {
+					min_fee_rate_sat_per_kwu: min_rbf_feerate.to_sat_per_kwu(),
+				});
+			},
+			Err(
+				FundingContributionError::MissingCoinSelectionSource
+				| FundingContributionError::InvalidSpliceValue,
+			) => {
+				return Err(Error::InsufficientFunds);
+			},
+			Err(e) => {
+				log_error!(self.logger, "Failed to build channel-only splice-out RBF: {}", e);
+				return Err(Error::ChannelSplicingFailed);
+			},
+		};
+
+		match self.contribute_splice_typed(
+			None,
+			&channel_details.channel_id,
+			counterparty_node_id,
+			contribution,
+			Some(user_splice_id),
+			"RBF splice-out",
+		) {
+			Ok(reported) => Ok(SpliceBumpOutcome::Bumped(reported)),
+			Err(SpliceHandoverError::Node(e)) => Err(e),
+			Err(SpliceHandoverError::Ldk(err)) => map_splice_bump_contribution_error(
+				err,
+				min_rbf_feerate,
+				|| {
+					self.fee_estimator.estimate_fee_rate(ConfirmationTarget::Lightning(
+						LdkConfirmationTarget::NonAnchorChannelFee,
+					))
+				},
+				|| self.channel_has_active_splice_candidate(user_channel_id, counterparty_node_id),
+			),
 		}
 	}
 
@@ -3613,6 +3803,62 @@ struct SpliceOut {
 	output: bitcoin::TxOut,
 	feerate: bitcoin::FeeRate,
 	max_feerate: bitcoin::FeeRate,
+}
+
+enum SpliceHandoverError {
+	Node(Error),
+	Ldk(SpliceContributionError),
+}
+
+fn is_active_splice_candidate_status(status: &SpliceCandidateStatus) -> bool {
+	match status {
+		SpliceCandidateStatus::AwaitingAck { .. }
+		| SpliceCandidateStatus::AwaitingSignatures { .. }
+		| SpliceCandidateStatus::ConstructingTransaction { .. }
+		| SpliceCandidateStatus::WaitingOnLock
+		| SpliceCandidateStatus::WaitingOnQuiescence => true,
+		SpliceCandidateStatus::Negotiated { .. } => false,
+	}
+}
+
+fn map_splice_channel_api_error(
+	err: APIError, has_active_candidate: impl FnOnce() -> bool,
+) -> Result<SpliceBumpOutcome, Error> {
+	match err {
+		APIError::APIMisuseError { .. } if has_active_candidate() => {
+			Ok(SpliceBumpOutcome::NegotiationInProgress)
+		},
+		_ => Err(Error::ChannelSplicingFailed),
+	}
+}
+
+fn map_splice_bump_contribution_error(
+	err: SpliceContributionError, min_rbf_feerate: bitcoin::FeeRate,
+	non_anchor_feerate: impl FnOnce() -> bitcoin::FeeRate,
+	has_active_candidate: impl FnOnce() -> bool,
+) -> Result<SpliceBumpOutcome, Error> {
+	match err {
+		SpliceContributionError::ChannelUnavailable => Ok(SpliceBumpOutcome::NotBumpable),
+		SpliceContributionError::ContributionPending => {
+			Ok(SpliceBumpOutcome::NegotiationInProgress)
+		},
+		SpliceContributionError::NegotiationFailed { reason } => match reason {
+			NegotiationFailureReason::FeeRateTooLow => {
+				let min_kwu = min_rbf_feerate
+					.to_sat_per_kwu()
+					.max(non_anchor_feerate().to_sat_per_kwu());
+				Ok(SpliceBumpOutcome::FeeRateTooLow { min_fee_rate_sat_per_kwu: min_kwu })
+			},
+			NegotiationFailureReason::CannotInitiateRbf => {
+				if has_active_candidate() {
+					Ok(SpliceBumpOutcome::NegotiationInProgress)
+				} else {
+					Ok(SpliceBumpOutcome::NotBumpable)
+				}
+			},
+			_ => Err(Error::ChannelSplicingFailed),
+		},
+	}
 }
 
 // TODO: Replace this helper with upstream LDK drain-output construction so the contribution
@@ -4759,7 +5005,26 @@ mod fail_stop_tests {
 			Err(Error::FailStopped)
 		);
 		assert_eq!(
+			node.onchain_payment().prepare_bump_fee_rbf(
+				op_id,
+				vec![<bitcoin::Txid as bitcoin::hashes::Hash>::from_byte_array([1; 32])],
+				maybe_wrap(bitcoin::FeeRate::from_sat_per_kwu(500)),
+				None,
+			),
+			Err(Error::FailStopped)
+		);
+		assert_eq!(
 			node.onchain_payment().broadcast_prepared_onchain_tx(op_id),
+			Err(Error::FailStopped)
+		);
+		assert_eq!(
+			node.bump_splice_out_fee(
+				&UserChannelId(1),
+				payee_id,
+				Vec::new(),
+				maybe_wrap(bitcoin::FeeRate::from_sat_per_kwu(500)),
+				UserSpliceId(1),
+			),
 			Err(Error::FailStopped)
 		);
 		assert_eq!(node.onchain_payment().prepared_onchain_tx(op_id), Ok(None));
@@ -6174,5 +6439,119 @@ mod fail_stop_tests {
 				assert_eq!(released(&stale, id), vec![None]);
 			}
 		}
+	}
+}
+
+#[cfg(test)]
+mod splice_bump_mapping_tests {
+	use super::*;
+
+	#[test]
+	fn maps_splice_contribution_and_api_errors() {
+		assert_eq!(
+			map_splice_bump_contribution_error(
+				SpliceContributionError::ChannelUnavailable,
+				bitcoin::FeeRate::from_sat_per_kwu(300),
+				|| unreachable!(),
+				|| unreachable!(),
+			),
+			Ok(SpliceBumpOutcome::NotBumpable)
+		);
+		assert_eq!(
+			map_splice_bump_contribution_error(
+				SpliceContributionError::ContributionPending,
+				bitcoin::FeeRate::from_sat_per_kwu(300),
+				|| unreachable!(),
+				|| unreachable!(),
+			),
+			Ok(SpliceBumpOutcome::NegotiationInProgress)
+		);
+		assert_eq!(
+			map_splice_bump_contribution_error(
+				SpliceContributionError::NegotiationFailed {
+					reason: NegotiationFailureReason::FeeRateTooLow,
+				},
+				bitcoin::FeeRate::from_sat_per_kwu(300),
+				|| bitcoin::FeeRate::from_sat_per_kwu(1_000),
+				|| unreachable!(),
+			),
+			Ok(SpliceBumpOutcome::FeeRateTooLow { min_fee_rate_sat_per_kwu: 1_000 })
+		);
+		assert_eq!(
+			map_splice_bump_contribution_error(
+				SpliceContributionError::NegotiationFailed {
+					reason: NegotiationFailureReason::FeeRateTooLow,
+				},
+				bitcoin::FeeRate::from_sat_per_kwu(1_200),
+				|| bitcoin::FeeRate::from_sat_per_kwu(1_000),
+				|| unreachable!(),
+			),
+			Ok(SpliceBumpOutcome::FeeRateTooLow { min_fee_rate_sat_per_kwu: 1_200 })
+		);
+		assert_eq!(
+			map_splice_bump_contribution_error(
+				SpliceContributionError::NegotiationFailed {
+					reason: NegotiationFailureReason::CannotInitiateRbf,
+				},
+				bitcoin::FeeRate::from_sat_per_kwu(300),
+				|| unreachable!(),
+				|| true,
+			),
+			Ok(SpliceBumpOutcome::NegotiationInProgress)
+		);
+		assert_eq!(
+			map_splice_bump_contribution_error(
+				SpliceContributionError::NegotiationFailed {
+					reason: NegotiationFailureReason::CannotInitiateRbf,
+				},
+				bitcoin::FeeRate::from_sat_per_kwu(300),
+				|| unreachable!(),
+				|| false,
+			),
+			Ok(SpliceBumpOutcome::NotBumpable)
+		);
+		assert_eq!(
+			map_splice_bump_contribution_error(
+				SpliceContributionError::NegotiationFailed {
+					reason: NegotiationFailureReason::ContributionInvalid,
+				},
+				bitcoin::FeeRate::from_sat_per_kwu(300),
+				|| unreachable!(),
+				|| unreachable!(),
+			),
+			Err(Error::ChannelSplicingFailed)
+		);
+		assert_eq!(
+			map_splice_bump_contribution_error(
+				SpliceContributionError::NegotiationFailed {
+					reason: NegotiationFailureReason::ChannelClosing,
+				},
+				bitcoin::FeeRate::from_sat_per_kwu(300),
+				|| unreachable!(),
+				|| unreachable!(),
+			),
+			Err(Error::ChannelSplicingFailed)
+		);
+		assert_eq!(
+			map_splice_channel_api_error(
+				APIError::APIMisuseError { err: "busy".to_string() },
+				|| true,
+			),
+			Ok(SpliceBumpOutcome::NegotiationInProgress)
+		);
+		assert_eq!(
+			map_splice_channel_api_error(
+				APIError::APIMisuseError { err: "closing".to_string() },
+				|| false,
+			),
+			Err(Error::ChannelSplicingFailed)
+		);
+		assert_eq!(
+			map_splice_channel_api_error(
+				APIError::ChannelUnavailable { err: "unavailable".to_string() },
+				|| true,
+			),
+			Err(Error::ChannelSplicingFailed)
+		);
 	}
 }

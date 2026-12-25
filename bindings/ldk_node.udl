@@ -110,6 +110,8 @@ interface Node {
 	[Throws=NodeError]
 	SpliceContribution bump_channel_funding_fee([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, FeeRate? min_fee_rate, FeeRate? max_fee_rate, UserSpliceId? user_splice_id);
 	[Throws=NodeError]
+	SpliceBumpOutcome bump_splice_out_fee([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, sequence<UserSpliceId> expected_prior_ids, FeeRate fee_rate, UserSpliceId user_splice_id);
+	[Throws=NodeError]
 	void close_channel([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id);
 	[Throws=NodeError]
 	void force_close_channel([ByRef]UserChannelId user_channel_id, PublicKey counterparty_node_id, string? reason);
@@ -345,6 +347,8 @@ typedef dictionary ChannelDetails;
 typedef dictionary ExpectedSpliceInContribution;
 
 typedef dictionary SpliceContribution;
+
+typedef enum SpliceBumpOutcome;
 
 typedef enum SpliceTxStatus;
 
