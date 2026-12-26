@@ -5,6 +5,7 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
+use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -26,7 +27,7 @@ use lightning_types::string::UntrustedString;
 
 use crate::data_store::{
 	DataStore, DataStorePage, DataStoreReadError, DataStoreUpdateResult, KeepLeastRecentlyUsed,
-	Removal, StorableObject, StorableObjectId, StorableObjectUpdate, UpdatableObject,
+	PeekRead, Removal, StorableObject, StorableObjectId, StorableObjectUpdate, UpdatableObject,
 };
 use crate::fail_stop::{FailStopCell, FailStopOperation};
 use crate::logger::{LdkLogger, Logger};
@@ -406,6 +407,24 @@ where
 		&self, id: &PaymentId,
 	) -> Result<Option<PaymentDetails>, DataStoreReadError> {
 		self.0.get_classified(id).await.map(|opt| opt.map(|stored| stored.details))
+	}
+
+	/// See [`DataStore::peek_many_classified`].
+	pub(crate) async fn peek_many_classified(
+		&self, ids: &[PaymentId],
+	) -> Result<HashMap<PaymentId, PeekRead<PaymentDetails>>, Error> {
+		let reads = self.0.peek_many_classified(ids).await?;
+		Ok(reads
+			.into_iter()
+			.map(|(id, read)| {
+				let read = match read {
+					PeekRead::Absent => PeekRead::Absent,
+					PeekRead::Corrupt => PeekRead::Corrupt,
+					PeekRead::Found(stored) => PeekRead::Found(stored.details),
+				};
+				(id, read)
+			})
+			.collect())
 	}
 
 	pub(crate) async fn get_stored(

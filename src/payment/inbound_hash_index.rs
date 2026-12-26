@@ -5,7 +5,7 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
@@ -15,8 +15,9 @@ use lightning::util::persist::KVStore;
 use lightning_types::payment::PaymentHash;
 
 use crate::builder::BuildError;
-use crate::data_store::DataStoreReadError;
+use crate::data_store::{DataStoreReadError, PeekRead};
 use crate::hex_utils;
+use crate::io::utils::process_kv_store_reads;
 use crate::io::{
 	INBOUND_PAYMENT_HASH_INDEX_META_SECONDARY_NAMESPACE,
 	INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE, INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
@@ -53,6 +54,20 @@ pub enum InboundPaymentLookup {
 	/// No claimed inbound BOLT11 payment, active barrier, or pending LDK inbound claim exists for
 	/// this hash.
 	None,
+}
+
+/// The result for one payment hash in [`Node::inbound_payments_by_hash`].
+///
+/// [`Node::inbound_payments_by_hash`]: crate::Node::inbound_payments_by_hash
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InboundPaymentBatchItem {
+	/// The index entry or a payment record checked for this hash could not be decrypted or
+	/// decoded (matching [`Error::CorruptPaymentRecord`] on [`Node::inbound_payment_by_hash`]).
+	///
+	/// [`Node::inbound_payment_by_hash`]: crate::Node::inbound_payment_by_hash
+	CorruptRecord,
+	/// The lookup succeeded for this payment hash.
+	Lookup(InboundPaymentLookup),
 }
 
 pub(crate) fn is_qualifying_inbound_bolt11_claim(
@@ -94,6 +109,11 @@ impl HashLruCache {
 		Some(payment_id)
 	}
 
+	/// Like [`Self::get`], without marking the entry as used.
+	fn peek(&self, hash: &PaymentHash) -> Option<PaymentId> {
+		self.entries.get(hash).map(|&(payment_id, _)| payment_id)
+	}
+
 	fn insert(&mut self, hash: PaymentHash, payment_id: PaymentId) {
 		let seq = self.take_seq();
 		if let Some((_, prev_seq)) = self.entries.insert(hash, (payment_id, seq)) {
@@ -112,6 +132,40 @@ impl HashLruCache {
 			self.recency.remove(&seq);
 		}
 	}
+}
+
+/// The payment records that can show `payment_hash` as claimed, in the order they are decisive.
+fn claim_candidates(
+	payment_hash: &PaymentHash, indexed_id: Option<PaymentId>,
+) -> impl Iterator<Item = PaymentId> {
+	let legacy_id = PaymentId(payment_hash.0);
+	indexed_id.into_iter().chain((indexed_id != Some(legacy_id)).then_some(legacy_id))
+}
+
+/// Decides one hash from reads taken under `claim_lock`. `payments` must hold every one of its
+/// [`claim_candidates`].
+fn classify_locked_reads<F: Fn(&PaymentHash) -> bool>(
+	payment_hash: &PaymentHash, indexed_id: Option<PaymentId>,
+	payments: &HashMap<PaymentId, PeekRead<PaymentDetails>>, has_pending_inbound_payment: &F,
+) -> InboundPaymentBatchItem {
+	for id in claim_candidates(payment_hash, indexed_id) {
+		match &payments[&id] {
+			PeekRead::Corrupt => return InboundPaymentBatchItem::CorruptRecord,
+			PeekRead::Found(details)
+				if is_qualifying_inbound_bolt11_claim(details, payment_hash) =>
+			{
+				let details = details.clone();
+				return InboundPaymentBatchItem::Lookup(InboundPaymentLookup::Claimed { details });
+			},
+			PeekRead::Found(_) | PeekRead::Absent => {},
+		}
+	}
+
+	InboundPaymentBatchItem::Lookup(if has_pending_inbound_payment(payment_hash) {
+		InboundPaymentLookup::ClaimInProgress { payment_id: indexed_id }
+	} else {
+		InboundPaymentLookup::None
+	})
 }
 
 /// Persistent `payment_hash -> PaymentId` index and pre-`claim_funds` barrier for inbound BOLT11
@@ -185,6 +239,86 @@ impl InboundPaymentHashIndex {
 		let payment_id = PaymentId(id_bytes);
 		self.cache.lock().expect("lock").insert(*payment_hash, payment_id);
 		Ok(Some(payment_id))
+	}
+
+	/// Reads the entries for `hashes` concurrently without filling the cache or touching its
+	/// recency, and without requiring `claim_lock`.
+	async fn peek_many(
+		&self, hashes: &[PaymentHash],
+	) -> Result<HashMap<PaymentHash, PeekRead<PaymentId>>, Error> {
+		let mut seen = HashSet::with_capacity(hashes.len());
+		let unique_hashes: Vec<PaymentHash> =
+			hashes.iter().copied().filter(|hash| seen.insert(*hash)).collect();
+
+		let mut slots: Vec<PeekRead<PaymentId>> = Vec::with_capacity(unique_hashes.len());
+		let mut missing = Vec::new();
+		{
+			let locked_cache = self.cache.lock().expect("lock");
+			for (idx, hash) in unique_hashes.iter().enumerate() {
+				match locked_cache.peek(hash) {
+					Some(payment_id) => slots.push(PeekRead::Found(payment_id)),
+					None => {
+						// Also the placeholder for a slot the reads below overwrite.
+						slots.push(PeekRead::Absent);
+						missing.push((idx, hex_utils::to_string(&hash.0)));
+					},
+				}
+			}
+		}
+
+		process_kv_store_reads(
+			&*self.kv_store,
+			INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+			INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+			missing,
+			|idx: usize, key, read_res| {
+				slots[idx] = match read_res {
+					Ok(bytes) => match <[u8; 32]>::try_from(bytes) {
+						Ok(id_bytes) => PeekRead::Found(PaymentId(id_bytes)),
+						Err(bad) => {
+							log_error!(
+								self.logger,
+								"Malformed inbound payment hash index value for {}/{}/{}: expected 32 bytes, got {}",
+								INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+								INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+								key,
+								bad.len()
+							);
+							PeekRead::Corrupt
+						},
+					},
+					Err(e) if e.kind() == ErrorKind::NotFound => PeekRead::Absent,
+					Err(e) => {
+						log_error!(
+							self.logger,
+							"Failed to read inbound payment hash index key {}/{}/{}: {}",
+							INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+							INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+							key,
+							e
+						);
+						match DataStoreReadError::from_io_error_kind(e.kind()) {
+							DataStoreReadError::Corrupt => PeekRead::Corrupt,
+							DataStoreReadError::PersistenceFailed => {
+								return Err(Error::PersistenceFailed)
+							},
+						}
+					},
+				};
+				Ok(())
+			},
+			|e| {
+				log_error!(
+					self.logger,
+					"Failed to join inbound payment hash index read task: {}",
+					e
+				);
+				Error::PersistenceFailed
+			},
+		)
+		.await?;
+
+		Ok(unique_hashes.into_iter().zip(slots).collect())
 	}
 
 	pub(crate) async fn put_locked(
@@ -340,6 +474,97 @@ impl InboundPaymentHashIndex {
 		Ok(InboundPaymentLookup::None)
 	}
 
+	/// The read-only, batched form of [`Self::lookup`]: returns one item per element of
+	/// `payment_hashes`, in order, and leaves dangling barriers in place.
+	pub(crate) async fn lookup_many(
+		&self, payment_store: &PaymentStore, channel_manager: &ChannelManager,
+		payment_hashes: &[PaymentHash],
+	) -> Result<Vec<InboundPaymentBatchItem>, Error> {
+		self.lookup_many_with_pending_check(payment_store, payment_hashes, |hash| {
+			channel_manager.has_pending_inbound_payment(hash)
+		})
+		.await
+	}
+
+	async fn lookup_many_with_pending_check<F>(
+		&self, payment_store: &PaymentStore, payment_hashes: &[PaymentHash],
+		has_pending_inbound_payment: F,
+	) -> Result<Vec<InboundPaymentBatchItem>, Error>
+	where
+		F: Fn(&PaymentHash) -> bool,
+	{
+		if payment_hashes.is_empty() {
+			return Ok(Vec::new());
+		}
+
+		// Without `claim_lock` only `Claimed` can be concluded: a record seen as claimed did
+		// qualify during this call, while any miss may predate an in-progress claim.
+		let index_reads = self.peek_many(payment_hashes).await?;
+		let indexed_ids: Vec<PaymentId> = index_reads
+			.values()
+			.filter_map(|read| match read {
+				PeekRead::Found(id) => Some(*id),
+				PeekRead::Absent | PeekRead::Corrupt => None,
+			})
+			.collect();
+		let payment_reads = payment_store.peek_many_classified(&indexed_ids).await?;
+
+		let mut resolved = HashMap::with_capacity(index_reads.len());
+		let mut unresolved = Vec::new();
+		for (hash, index_read) in index_reads {
+			let claimed = match index_read {
+				PeekRead::Found(id) => match &payment_reads[&id] {
+					PeekRead::Found(details)
+						if is_qualifying_inbound_bolt11_claim(details, &hash) =>
+					{
+						Some(details.clone())
+					},
+					PeekRead::Found(_) | PeekRead::Absent | PeekRead::Corrupt => None,
+				},
+				PeekRead::Absent | PeekRead::Corrupt => None,
+			};
+			match claimed {
+				Some(details) => {
+					let lookup = InboundPaymentLookup::Claimed { details };
+					resolved.insert(hash, InboundPaymentBatchItem::Lookup(lookup));
+				},
+				None => unresolved.push(hash),
+			}
+		}
+
+		if !unresolved.is_empty() {
+			// Every read below is fresh: a claim may have landed since the reads above.
+			let _claim_guard = self.lock_claim().await;
+			let index_reads = self.peek_many(&unresolved).await?;
+
+			let mut indexed = Vec::with_capacity(unresolved.len());
+			for (hash, index_read) in index_reads {
+				match index_read {
+					PeekRead::Found(id) => indexed.push((hash, Some(id))),
+					PeekRead::Absent => indexed.push((hash, None)),
+					PeekRead::Corrupt => {
+						resolved.insert(hash, InboundPaymentBatchItem::CorruptRecord);
+					},
+				}
+			}
+
+			let candidate_ids: Vec<PaymentId> =
+				indexed.iter().flat_map(|(hash, id)| claim_candidates(hash, *id)).collect();
+			let payment_reads = payment_store.peek_many_classified(&candidate_ids).await?;
+			for (hash, indexed_id) in indexed {
+				let item = classify_locked_reads(
+					&hash,
+					indexed_id,
+					&payment_reads,
+					&has_pending_inbound_payment,
+				);
+				resolved.insert(hash, item);
+			}
+		}
+
+		Ok(payment_hashes.iter().map(|hash| resolved[hash].clone()).collect())
+	}
+
 	pub(crate) async fn backfill_if_needed(
 		&self, payment_store: &PaymentStore,
 	) -> Result<(), BuildError> {
@@ -468,11 +693,13 @@ mod tests {
 	use std::future::Future;
 	use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 	use std::sync::Arc;
+	use std::time::Duration;
 
 	use lightning::io;
 	use lightning::offers::offer::OfferId;
 	use lightning::util::persist::{KVStore, PageToken, PaginatedKVStore, PaginatedListResponse};
 	use lightning_types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
+	use tokio::sync::Notify;
 
 	use super::*;
 	use crate::data_store::KeepLeastRecentlyUsed;
@@ -492,6 +719,15 @@ mod tests {
 		fail_version_writes: Arc<AtomicBool>,
 		fail_removes: Arc<AtomicBool>,
 		payment_list_calls: Arc<AtomicUsize>,
+		read_gates: Arc<Mutex<HashMap<(String, String), ReadGate>>>,
+		reads: Arc<AtomicUsize>,
+	}
+
+	/// Holds one read after it has taken its value, so the caller sees it as of `entered`.
+	#[derive(Clone, Default)]
+	struct ReadGate {
+		entered: Arc<Notify>,
+		release: Arc<Notify>,
 	}
 
 	impl FailingStore {
@@ -504,7 +740,19 @@ mod tests {
 				fail_version_writes: Arc::new(AtomicBool::new(false)),
 				fail_removes: Arc::new(AtomicBool::new(false)),
 				payment_list_calls: Arc::new(AtomicUsize::new(0)),
+				read_gates: Arc::new(Mutex::new(HashMap::new())),
+				reads: Arc::new(AtomicUsize::new(0)),
 			}
+		}
+
+		/// Gates the next read of `key`, and only that one.
+		fn gate_read(&self, primary_namespace: &str, key: &str) -> ReadGate {
+			let gate = ReadGate::default();
+			self.read_gates
+				.lock()
+				.expect("lock")
+				.insert((primary_namespace.to_string(), key.to_string()), gate.clone());
+			gate
 		}
 
 		fn fail_read(&self, primary_namespace: &str, key: &str, kind: ErrorKind) {
@@ -530,6 +778,12 @@ mod tests {
 				.expect("lock")
 				.get(&(primary_namespace.to_string(), key.to_string()))
 				.copied();
+			self.reads.fetch_add(1, Ordering::SeqCst);
+			let gate = self
+				.read_gates
+				.lock()
+				.expect("lock")
+				.remove(&(primary_namespace.to_string(), key.to_string()));
 			let inner = Arc::clone(&self.inner);
 			let primary = primary_namespace.to_string();
 			let secondary = secondary_namespace.to_string();
@@ -541,7 +795,12 @@ mod tests {
 				if fail {
 					return Err(io::Error::new(io::ErrorKind::Other, "injected read failure"));
 				}
-				inner.read(&primary, &secondary, &key).await
+				let value = inner.read(&primary, &secondary, &key).await;
+				if let Some(gate) = gate {
+					gate.entered.notify_one();
+					gate.release.notified().await;
+				}
+				value
 			}
 		}
 
@@ -1346,5 +1605,439 @@ mod tests {
 		.await
 		.unwrap();
 		assert_eq!(index.backfill_if_needed(&payment_store).await, Err(BuildError::ReadFailed));
+	}
+
+	const STALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+	fn claimed_item(details: &PaymentDetails) -> InboundPaymentBatchItem {
+		InboundPaymentBatchItem::Lookup(InboundPaymentLookup::Claimed { details: details.clone() })
+	}
+
+	fn none_item() -> InboundPaymentBatchItem {
+		InboundPaymentBatchItem::Lookup(InboundPaymentLookup::None)
+	}
+
+	fn claimed_payment(id: PaymentId, hash: PaymentHash) -> PaymentDetails {
+		bolt11_payment(id, hash, PaymentDirection::Inbound, PaymentStatus::Succeeded)
+	}
+
+	/// A payment store over `store` with an empty cache.
+	fn payment_store_over(store: &FailingStore, capacity: usize) -> Arc<PaymentStore> {
+		Arc::new(PaymentStore::new(
+			Vec::new(),
+			KeepLeastRecentlyUsed::new(NonZeroUsize::new(capacity).unwrap()),
+			PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+			PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+			Arc::new(DynStoreWrapper(store.clone())),
+			Arc::new(Logger::new_log_facade()),
+		))
+	}
+
+	async fn lookup_batch(
+		index: &InboundPaymentHashIndex, payment_store: &PaymentStore, hashes: &[PaymentHash],
+	) -> Result<Vec<InboundPaymentBatchItem>, Error> {
+		index.lookup_many_with_pending_check(payment_store, hashes, |_| false).await
+	}
+
+	fn spawn_batch(
+		index: &Arc<InboundPaymentHashIndex>, payment_store: &Arc<PaymentStore>,
+		hashes: Vec<PaymentHash>, pending: Arc<AtomicBool>,
+	) -> tokio::task::JoinHandle<Result<Vec<InboundPaymentBatchItem>, Error>> {
+		let index = Arc::clone(index);
+		let payment_store = Arc::clone(payment_store);
+		tokio::spawn(async move {
+			index
+				.lookup_many_with_pending_check(&payment_store, &hashes, |_| {
+					pending.load(Ordering::SeqCst)
+				})
+				.await
+		})
+	}
+
+	#[tokio::test]
+	async fn batch_answers_empty_and_duplicate_hashes_in_order() {
+		let (raw_store, payment_store, index) = make_stores(8);
+		let claimed_hash = PaymentHash([90; 32]);
+		let id = PaymentId([91; 32]);
+		let unknown_hash = PaymentHash([92; 32]);
+		let payment = claimed_payment(id, claimed_hash);
+		payment_store.insert(payment.clone()).await.unwrap();
+		seed_index_entry(&raw_store, &claimed_hash, id).await;
+
+		let reads_before = raw_store.reads.load(Ordering::SeqCst);
+		let guard = index.lock_claim().await;
+		let empty =
+			tokio::time::timeout(STALL_TIMEOUT, lookup_batch(&index, &payment_store, &[])).await;
+		assert_eq!(empty.unwrap(), Ok(Vec::new()));
+		assert_eq!(raw_store.reads.load(Ordering::SeqCst), reads_before);
+		drop(guard);
+
+		let hashes = [claimed_hash, unknown_hash, claimed_hash, unknown_hash];
+		assert_eq!(
+			lookup_batch(&index, &payment_store, &hashes).await,
+			Ok(vec![claimed_item(&payment), none_item(), claimed_item(&payment), none_item()])
+		);
+	}
+
+	#[tokio::test]
+	async fn all_claimed_batch_never_takes_claim_lock() {
+		let (raw_store, payment_store, index) = make_stores(8);
+		let cached_hash = PaymentHash([93; 32]);
+		let cached = claimed_payment(PaymentId([94; 32]), cached_hash);
+		let uncached_hash = PaymentHash([95; 32]);
+		let uncached = claimed_payment(PaymentId([96; 32]), uncached_hash);
+		payment_store_over(&raw_store, 16).insert(uncached.clone()).await.unwrap();
+		payment_store.insert(cached.clone()).await.unwrap();
+
+		let guard = index.lock_claim().await;
+		index.put_locked(&guard, &cached_hash, cached.id).await.unwrap();
+		seed_index_entry(&raw_store, &uncached_hash, uncached.id).await;
+
+		let batch = tokio::time::timeout(
+			STALL_TIMEOUT,
+			lookup_batch(&index, &payment_store, &[cached_hash, uncached_hash]),
+		)
+		.await
+		.expect("an all-claimed batch must not wait for claim_lock");
+		assert_eq!(batch, Ok(vec![claimed_item(&cached), claimed_item(&uncached)]));
+		drop(guard);
+	}
+
+	#[tokio::test]
+	async fn batch_leaves_caches_recency_and_barriers_untouched() {
+		let (raw_store, _, index) = make_stores(2);
+		let payment_store = payment_store_over(&raw_store, 2);
+		let hashes = [PaymentHash([97; 32]), PaymentHash([98; 32]), PaymentHash([99; 32])];
+		let [h1, h2, h3] = hashes;
+		let payments = [
+			claimed_payment(PaymentId([100; 32]), h1),
+			claimed_payment(PaymentId([101; 32]), h2),
+			claimed_payment(PaymentId([102; 32]), h3),
+		];
+		let [p1, p2, p3] = &payments;
+
+		let guard = index.lock_claim().await;
+		index.put_locked(&guard, &h1, p1.id).await.unwrap();
+		index.put_locked(&guard, &h2, p2.id).await.unwrap();
+		drop(guard);
+		payment_store.insert(p1.clone()).await.unwrap();
+		payment_store.insert(p2.clone()).await.unwrap();
+
+		let uncached_hash = PaymentHash([103; 32]);
+		let uncached = claimed_payment(PaymentId([104; 32]), uncached_hash);
+		payment_store_over(&raw_store, 1).insert(uncached.clone()).await.unwrap();
+		seed_index_entry(&raw_store, &uncached_hash, uncached.id).await;
+		let dangling_hash = PaymentHash([105; 32]);
+		seed_index_entry(&raw_store, &dangling_hash, PaymentId([106; 32])).await;
+
+		assert_eq!(
+			lookup_batch(&index, &payment_store, &[h1, uncached_hash, dangling_hash]).await,
+			Ok(vec![claimed_item(p1), claimed_item(&uncached), none_item()])
+		);
+
+		{
+			let cache = index.cache.lock().expect("lock");
+			assert_eq!(cache.peek(&uncached_hash), None);
+			assert_eq!(cache.peek(&dangling_hash), None);
+		}
+		let barrier = KVStore::read(
+			&raw_store,
+			INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+			INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+			&hex_utils::to_string(&dangling_hash.0),
+		)
+		.await
+		.unwrap();
+		assert_eq!(barrier, vec![106; 32]);
+
+		// The batch hit on `h1` must leave it the least recently used entry of both caches.
+		let guard = index.lock_claim().await;
+		index.put_locked(&guard, &h3, p3.id).await.unwrap();
+		drop(guard);
+		{
+			let cache = index.cache.lock().expect("lock");
+			assert_eq!(cache.peek(&h1), None);
+			assert_eq!(cache.peek(&h2), Some(p2.id));
+		}
+		payment_store.insert(p3.clone()).await.unwrap();
+		raw_store.fail_reads.store(true, Ordering::SeqCst);
+		assert_eq!(payment_store.get(&p1.id).await, Err(Error::PersistenceFailed));
+		assert_eq!(payment_store.get(&p2.id).await, Ok(Some(p2.clone())));
+		assert_eq!(payment_store.get(&uncached.id).await, Err(Error::PersistenceFailed));
+	}
+
+	#[tokio::test]
+	async fn claim_landing_between_phases_is_not_reported_as_none() {
+		// Stall the first phase on the index miss, then on a not-yet-succeeded payment record.
+		for stall_on_payment in [false, true] {
+			let (raw_store, payment_store, index) = make_stores(8);
+			let payment_store_cold = payment_store_over(&raw_store, 16);
+			let hash = PaymentHash([107; 32]);
+			let id = PaymentId([108; 32]);
+			let gate = if stall_on_payment {
+				payment_store
+					.insert(bolt11_payment(
+						id,
+						hash,
+						PaymentDirection::Inbound,
+						PaymentStatus::Pending,
+					))
+					.await
+					.unwrap();
+				seed_index_entry(&raw_store, &hash, id).await;
+				raw_store.gate_read(
+					PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+					&hex_utils::to_string(&id.0),
+				)
+			} else {
+				raw_store.gate_read(
+					INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+					&hex_utils::to_string(&hash.0),
+				)
+			};
+			let pending = Arc::new(AtomicBool::new(true));
+			let batch = spawn_batch(&index, &payment_store_cold, vec![hash], Arc::clone(&pending));
+			tokio::time::timeout(STALL_TIMEOUT, gate.entered.notified()).await.unwrap();
+
+			let claimed = claimed_payment(id, hash);
+			let guard = index.lock_claim().await;
+			payment_store_cold.insert(claimed.clone()).await.unwrap();
+			index.put_locked(&guard, &hash, id).await.unwrap();
+			pending.store(false, Ordering::SeqCst);
+			drop(guard);
+			gate.release.notify_one();
+
+			assert_eq!(batch.await.unwrap(), Ok(vec![claimed_item(&claimed)]));
+		}
+	}
+
+	#[tokio::test]
+	async fn removal_during_a_stalled_batch_read_is_seen_by_the_next_batch() {
+		let (raw_store, _, index) = make_stores(8);
+		let hash = PaymentHash([109; 32]);
+		let id = PaymentId([110; 32]);
+		let payment = claimed_payment(id, hash);
+		payment_store_over(&raw_store, 1).insert(payment.clone()).await.unwrap();
+		seed_index_entry(&raw_store, &hash, id).await;
+		let payment_store = payment_store_over(&raw_store, 16);
+
+		let gate = raw_store
+			.gate_read(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE, &hex_utils::to_string(&id.0));
+		let batch =
+			spawn_batch(&index, &payment_store, vec![hash], Arc::new(AtomicBool::new(false)));
+		tokio::time::timeout(STALL_TIMEOUT, gate.entered.notified()).await.unwrap();
+
+		tokio::time::timeout(STALL_TIMEOUT, async {
+			let guard = index.lock_claim().await;
+			payment_store.remove(&id).await.unwrap();
+			index.remove_if_pointing_to_locked(&guard, &hash, id).await.unwrap();
+		})
+		.await
+		.expect("removal must not wait for a batch read");
+		gate.release.notify_one();
+
+		// The stalled read saw the record, so the first batch is ordered before the removal.
+		assert_eq!(batch.await.unwrap(), Ok(vec![claimed_item(&payment)]));
+		assert_eq!(lookup_batch(&index, &payment_store, &[hash]).await, Ok(vec![none_item()]));
+	}
+
+	#[tokio::test]
+	async fn outbound_write_completes_while_a_batch_read_is_stalled() {
+		let (raw_store, payment_store, index) = make_stores(8);
+		let hash = PaymentHash([111; 32]);
+		let gate = raw_store
+			.gate_read(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE, &hex_utils::to_string(&hash.0));
+		let batch =
+			spawn_batch(&index, &payment_store, vec![hash], Arc::new(AtomicBool::new(false)));
+		tokio::time::timeout(STALL_TIMEOUT, gate.entered.notified()).await.unwrap();
+
+		let outbound = bolt11_payment(
+			PaymentId([112; 32]),
+			PaymentHash([113; 32]),
+			PaymentDirection::Outbound,
+			PaymentStatus::Pending,
+		);
+		tokio::time::timeout(STALL_TIMEOUT, payment_store.insert(outbound))
+			.await
+			.expect("a payment write must not wait for a batch read")
+			.unwrap();
+		gate.release.notify_one();
+
+		assert_eq!(batch.await.unwrap(), Ok(vec![none_item()]));
+	}
+
+	#[derive(Clone, Copy, Debug)]
+	enum IndexState {
+		Absent,
+		Malformed,
+		InvalidData,
+		Other,
+		Legacy,
+	}
+
+	#[derive(Clone, Copy, Debug)]
+	enum RecordState {
+		Absent,
+		Undecodable,
+		InvalidData,
+		Claimed,
+		Pending,
+	}
+
+	const RECORD_STATES: [RecordState; 5] = [
+		RecordState::Absent,
+		RecordState::Undecodable,
+		RecordState::InvalidData,
+		RecordState::Claimed,
+		RecordState::Pending,
+	];
+
+	async fn seed_record(
+		raw_store: &FailingStore, seeder: &PaymentStore, id: PaymentId, hash: PaymentHash,
+		state: RecordState,
+	) {
+		let key = hex_utils::to_string(&id.0);
+		match state {
+			RecordState::Absent => {},
+			RecordState::Undecodable => KVStore::write(
+				raw_store,
+				PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+				PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+				&key,
+				vec![0xff; 4],
+			)
+			.await
+			.unwrap(),
+			RecordState::InvalidData => raw_store.fail_read(
+				PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+				&key,
+				ErrorKind::InvalidData,
+			),
+			RecordState::Claimed => seeder.insert(claimed_payment(id, hash)).await.unwrap(),
+			RecordState::Pending => seeder
+				.insert(bolt11_payment(id, hash, PaymentDirection::Inbound, PaymentStatus::Pending))
+				.await
+				.unwrap(),
+		}
+	}
+
+	#[tokio::test]
+	async fn batch_matches_single_lookup_across_stored_states() {
+		let mut cases = Vec::new();
+		for pending in [false, true] {
+			for legacy in RECORD_STATES {
+				for index_state in
+					[IndexState::Absent, IndexState::Malformed, IndexState::InvalidData]
+				{
+					cases.push((index_state, RecordState::Absent, legacy, pending));
+				}
+				cases.push((IndexState::Legacy, RecordState::Absent, legacy, pending));
+				for indexed in RECORD_STATES {
+					cases.push((IndexState::Other, indexed, legacy, pending));
+				}
+			}
+		}
+
+		let (raw_store, _, index) = make_stores(8);
+		let seeder = payment_store_over(&raw_store, 16);
+		let mut hashes = Vec::new();
+		let mut pending_hashes = HashSet::new();
+		for (case, &(index_state, indexed, legacy, pending)) in cases.iter().enumerate() {
+			let case = u8::try_from(case).unwrap();
+			let hash = PaymentHash([case; 32]);
+			let indexed_id = PaymentId([case + 128; 32]);
+			let key = hex_utils::to_string(&hash.0);
+			match index_state {
+				IndexState::Absent => {},
+				IndexState::Malformed => KVStore::write(
+					&raw_store,
+					INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+					INBOUND_PAYMENT_HASH_INDEX_SECONDARY_NAMESPACE,
+					&key,
+					vec![1, 2, 3],
+				)
+				.await
+				.unwrap(),
+				IndexState::InvalidData => raw_store.fail_read(
+					INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE,
+					&key,
+					ErrorKind::InvalidData,
+				),
+				IndexState::Other => seed_index_entry(&raw_store, &hash, indexed_id).await,
+				IndexState::Legacy => seed_index_entry(&raw_store, &hash, PaymentId(hash.0)).await,
+			}
+			seed_record(&raw_store, &seeder, indexed_id, hash, indexed).await;
+			seed_record(&raw_store, &seeder, PaymentId(hash.0), hash, legacy).await;
+			hashes.push(hash);
+			if pending {
+				pending_hashes.insert(hash);
+			}
+		}
+
+		let payment_store = payment_store_over(&raw_store, 16);
+		let batch = index
+			.lookup_many_with_pending_check(&payment_store, &hashes, |hash| {
+				pending_hashes.contains(hash)
+			})
+			.await
+			.unwrap();
+		assert_eq!(batch.len(), cases.len());
+
+		let mut masked_legacy_claims = 0;
+		for ((case, hash), item) in cases.iter().zip(&hashes).zip(batch) {
+			let single = index
+				.lookup_with_pending_check(&payment_store, hash, || pending_hashes.contains(hash))
+				.await;
+			let expected = match single {
+				Ok(lookup) => InboundPaymentBatchItem::Lookup(lookup),
+				Err(Error::CorruptPaymentRecord) => InboundPaymentBatchItem::CorruptRecord,
+				Err(e) => panic!("unexpected error for {case:?}: {e}"),
+			};
+			assert_eq!(item, expected, "{case:?}");
+
+			if matches!(
+				case,
+				(IndexState::Malformed | IndexState::InvalidData, _, RecordState::Claimed, _)
+					| (
+						IndexState::Other,
+						RecordState::Undecodable | RecordState::InvalidData,
+						RecordState::Claimed,
+						_
+					)
+			) {
+				assert_eq!(item, InboundPaymentBatchItem::CorruptRecord, "{case:?}");
+				masked_legacy_claims += 1;
+			}
+		}
+		assert_eq!(masked_legacy_claims, 8);
+	}
+
+	#[tokio::test]
+	async fn batch_fails_as_a_whole_on_a_store_outage() {
+		let hash = PaymentHash([114; 32]);
+		let id = PaymentId([115; 32]);
+		let healthy_hash = PaymentHash([116; 32]);
+		let healthy = claimed_payment(PaymentId([117; 32]), healthy_hash);
+		let failing_reads = [
+			(INBOUND_PAYMENT_HASH_INDEX_PRIMARY_NAMESPACE, hash.0),
+			(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE, id.0),
+			// The legacy record, only read under `claim_lock`.
+			(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE, hash.0),
+		];
+
+		for (primary_namespace, key) in failing_reads {
+			let (raw_store, _, index) = make_stores(8);
+			payment_store_over(&raw_store, 1).insert(healthy.clone()).await.unwrap();
+			seed_index_entry(&raw_store, &healthy_hash, healthy.id).await;
+			seed_index_entry(&raw_store, &hash, id).await;
+			raw_store.fail_read(primary_namespace, &hex_utils::to_string(&key), ErrorKind::Other);
+
+			let payment_store = payment_store_over(&raw_store, 16);
+			assert_eq!(
+				lookup_batch(&index, &payment_store, &[healthy_hash, hash]).await,
+				Err(Error::PersistenceFailed),
+				"{primary_namespace}"
+			);
+		}
 	}
 }

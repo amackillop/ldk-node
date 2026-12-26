@@ -195,9 +195,9 @@ use payment::forwarding_store::{run_forwarded_payment_aggregation, ForwardingSto
 use payment::inbound_hash_index::InboundPaymentHashIndex;
 use payment::reservation::Reservations;
 use payment::{
-	Bolt11Payment, Bolt12Payment, ForwardingAnalytics, InboundPaymentLookup,
-	NodeOffersMessageHandler, OnchainPayment, PaymentDetails, PaymentDetailsPage, PaymentDirection,
-	PaymentKind, PaymentRecord, SpontaneousPayment,
+	Bolt11Payment, Bolt12Payment, ForwardingAnalytics, InboundPaymentBatchItem,
+	InboundPaymentLookup, NodeOffersMessageHandler, OnchainPayment, PaymentDetails,
+	PaymentDetailsPage, PaymentDirection, PaymentKind, PaymentRecord, SpontaneousPayment,
 };
 pub use payment::{
 	DirectBumpOutcome, OnchainOperationId, PreparedBroadcastOutcome, PreparedOnchainTx,
@@ -3545,6 +3545,25 @@ impl Node {
 		))
 	}
 
+	/// Looks up many inbound BOLT11 payments at once, returning one item per element of
+	/// `payment_hashes`, in order.
+	///
+	/// Each item is what [`Self::inbound_payment_by_hash`] would report, except that this is
+	/// read-only: a stale pre-claim barrier is left in place. A corrupt entry only affects its own
+	/// item. Returns [`Error::PersistenceFailed`] for the whole batch if the store fails, including
+	/// on a record that a single lookup would not have needed to read.
+	///
+	/// The items are not a point-in-time snapshot of the store.
+	pub fn inbound_payments_by_hash(
+		&self, payment_hashes: &[PaymentHash],
+	) -> Result<Vec<InboundPaymentBatchItem>, Error> {
+		self.runtime.block_on(self.inbound_payment_hash_index.lookup_many(
+			&self.payment_store,
+			&self.channel_manager,
+			payment_hashes,
+		))
+	}
+
 	/// Remove the payment with the given id from the store.
 	///
 	/// An outbound Lightning payment still in flight is refused with
@@ -5302,6 +5321,20 @@ mod fail_stop_tests {
 			io::ErrorKind::Other,
 		);
 		assert_eq!(node.inbound_payment_by_hash(&other_legacy_hash), Err(Error::PersistenceFailed));
+		store.reset_faults();
+
+		let unknown_hash = PaymentHash([0x2d; 32]);
+		let batch = [bad_index_hash, unknown_hash, bad_indexed_hash];
+		assert_eq!(
+			node.inbound_payments_by_hash(&batch),
+			Ok(vec![
+				InboundPaymentBatchItem::CorruptRecord,
+				InboundPaymentBatchItem::Lookup(InboundPaymentLookup::None),
+				InboundPaymentBatchItem::CorruptRecord,
+			])
+		);
+		store.fail_read(PAYMENTS_NS, &hex_utils::to_string(&unknown_hash.0), io::ErrorKind::Other);
+		assert_eq!(node.inbound_payments_by_hash(&batch), Err(Error::PersistenceFailed));
 		store.reset_faults();
 
 		node.stop().unwrap();

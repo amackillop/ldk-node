@@ -5,7 +5,7 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
@@ -61,6 +61,14 @@ impl std::fmt::Display for DataStoreReadError {
 			Self::PersistenceFailed => write!(f, "failed to read from store"),
 		}
 	}
+}
+
+/// The outcome for one id of [`DataStore::peek_many_classified`].
+pub(crate) enum PeekRead<T> {
+	Absent,
+	/// Stored bytes could not be decrypted or decoded (including `ErrorKind::InvalidData`).
+	Corrupt,
+	Found(T),
 }
 
 /// An object a store can read, write and delete as a whole, keyed by its own id.
@@ -501,6 +509,85 @@ where
 		self.lock_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 		let _guard = self.mutation_lock.read().await;
 		self.lookup(id).await
+	}
+
+	/// Reads `ids` concurrently without filling the cache or touching its recency. A corrupt
+	/// object is reported per id; any other read failure fails the whole call.
+	///
+	/// The mutation lock is released before reading from the [`KVStore`], so the result is not a
+	/// point-in-time snapshot.
+	pub(crate) async fn peek_many_classified(
+		&self, ids: &[SO::Id],
+	) -> Result<HashMap<SO::Id, PeekRead<SO>>, Error> {
+		if ids.is_empty() {
+			return Ok(HashMap::new());
+		}
+		let mut seen = HashSet::with_capacity(ids.len());
+		let unique_ids: Vec<SO::Id> = ids.iter().filter(|id| seen.insert(*id)).cloned().collect();
+
+		let mut slots: Vec<PeekRead<SO>> = Vec::with_capacity(unique_ids.len());
+		let mut missing = Vec::new();
+		{
+			#[cfg(test)]
+			self.lock_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+			let _guard = self.mutation_lock.read().await;
+			let locked_cache = self.cache.lock().expect("lock");
+			for (idx, id) in unique_ids.iter().enumerate() {
+				match locked_cache.peek(id) {
+					Some(object) => slots.push(PeekRead::Found(object)),
+					None => {
+						// Also the placeholder for a slot the reads below overwrite.
+						slots.push(PeekRead::Absent);
+						if !locked_cache.is_keep_all() {
+							missing.push((idx, id.encode_to_hex_str()));
+						}
+					},
+				}
+			}
+		}
+
+		process_kv_store_reads(
+			&*self.kv_store,
+			&self.primary_namespace,
+			&self.secondary_namespace,
+			missing,
+			|idx: usize, key, read_res| {
+				slots[idx] = match read_res {
+					Ok(bytes) => match self.decode(&unique_ids[idx], &bytes) {
+						Ok(object) => PeekRead::Found(object),
+						Err(DataStoreReadError::Corrupt) => PeekRead::Corrupt,
+						Err(DataStoreReadError::PersistenceFailed) => {
+							return Err(Error::PersistenceFailed)
+						},
+					},
+					Err(e) if e.kind() == ErrorKind::NotFound => PeekRead::Absent,
+					Err(e) => {
+						log_error!(
+							self.logger,
+							"Read for key {}/{}/{} failed due to: {}",
+							&self.primary_namespace,
+							&self.secondary_namespace,
+							key,
+							e
+						);
+						match DataStoreReadError::from_io_error_kind(e.kind()) {
+							DataStoreReadError::Corrupt => PeekRead::Corrupt,
+							DataStoreReadError::PersistenceFailed => {
+								return Err(Error::PersistenceFailed)
+							},
+						}
+					},
+				};
+				Ok(())
+			},
+			|e| {
+				log_error!(self.logger, "Failed to join object read task: {}", e);
+				Error::PersistenceFailed
+			},
+		)
+		.await?;
+
+		Ok(unique_ids.into_iter().zip(slots).collect())
 	}
 
 	/// Like [`Self::get`], for a payment-path read (J11): refused with [`Error::FailStopped`]

@@ -36,7 +36,7 @@ pub use forwarding::{
 };
 #[cfg(feature = "unified-payments")]
 pub(crate) use hrn::HRNResolver;
-pub use inbound_hash_index::InboundPaymentLookup;
+pub use inbound_hash_index::{InboundPaymentBatchItem, InboundPaymentLookup};
 pub(crate) use metadata::PaymentMetadata;
 pub use onchain::{
 	DirectBumpOutcome, OnchainOperationId, OnchainPayment, OnchainTxStatus,
