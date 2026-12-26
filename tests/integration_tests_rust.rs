@@ -1779,6 +1779,132 @@ async fn multi_hop_sending() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn routing_fee_estimate_matches_the_fee_a_send_pays() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let node_a = setup_node(&chain_source, random_config());
+	let node_b = setup_node(&chain_source, random_config());
+	let node_c = setup_node(&chain_source, random_config());
+
+	let addresses =
+		[&node_a, &node_b].iter().map(|n| n.onchain_payment().new_address().unwrap()).collect();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		addresses,
+		Amount::from_sat(5_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	open_channel(&node_a, &node_b, 1_000_000, true, &electrsd).await;
+	open_channel(&node_b, &node_c, 1_000_000, true, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	for node in [&node_a, &node_b, &node_c] {
+		node.sync_wallets().unwrap();
+	}
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_events!(node_b, node_a.node_id(), node_c.node_id());
+	expect_channel_ready_event!(node_c, node_b.node_id());
+
+	// A can route to C only once gossip brought it B's policy for the B-C channel.
+	let c_id = NodeId::from_pubkey(&node_c.node_id());
+	tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), async {
+		let graph = node_a.network_graph();
+		while !graph.list_channels().iter().any(|scid| {
+			graph.channel(*scid).is_some_and(|channel| {
+				(channel.node_one == c_id || channel.node_two == c_id)
+					&& channel.one_to_two.is_some()
+					&& channel.two_to_one.is_some()
+			})
+		}) {
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+	})
+	.await
+	.expect("A never learned of the B-C channel");
+
+	let description: Bolt11InvoiceDescription =
+		Bolt11InvoiceDescription::Direct(Description::new(String::from("fee")).unwrap());
+	let amount_msat = 10_000_000;
+	let fixed =
+		node_c.bolt11_payment().receive(amount_msat, &description.clone().into(), 3600).unwrap();
+	let open = node_c.bolt11_payment().receive_variable_amount(&description.into(), 3600).unwrap();
+	let payments_before = node_a.list_payments(None).unwrap().payments;
+
+	let fixed_fee = node_a.bolt11_payment().estimate_routing_fee(&fixed, None).unwrap();
+	assert!(fixed_fee > 0);
+	let open_fee = node_a
+		.bolt11_payment()
+		.estimate_routing_fee_using_amount(&open, amount_msat, None)
+		.unwrap();
+
+	let limit = |max_total_routing_fee_msat| {
+		Some(RouteParametersConfig {
+			max_total_routing_fee_msat: Some(max_total_routing_fee_msat),
+			..Default::default()
+		})
+	};
+	assert_eq!(
+		node_a.bolt11_payment().estimate_routing_fee(&fixed, limit(fixed_fee)),
+		Ok(fixed_fee)
+	);
+	assert_eq!(
+		node_a.bolt11_payment().estimate_routing_fee(&fixed, limit(fixed_fee - 1)),
+		Err(NodeError::RouteNotFound)
+	);
+
+	assert_eq!(
+		node_a.bolt11_payment().estimate_routing_fee(&open, None),
+		Err(NodeError::InvalidInvoice)
+	);
+	assert_eq!(
+		node_a.bolt11_payment().estimate_routing_fee_using_amount(&open, 0, None),
+		Err(NodeError::InvalidAmount)
+	);
+	assert_eq!(
+		node_a.bolt11_payment().estimate_routing_fee_using_amount(&fixed, amount_msat - 1, None),
+		Err(NodeError::InvalidAmount)
+	);
+
+	let mainnet = lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Bitcoin)
+		.description("mainnet".to_owned())
+		.payment_hash(PaymentHash([1; 32]))
+		.payment_secret(lightning_types::payment::PaymentSecret([2; 32]))
+		.amount_milli_satoshis(amount_msat)
+		.current_timestamp()
+		.min_final_cltv_expiry_delta(144)
+		.build_signed(|hash| {
+			let key = bitcoin::secp256k1::SecretKey::from_slice(&[3; 32]).unwrap();
+			bitcoin::secp256k1::Secp256k1::new().sign_ecdsa_recoverable(hash, &key)
+		})
+		.unwrap();
+	#[cfg(feature = "uniffi")]
+	let mainnet = Arc::new(mainnet.into());
+	assert_eq!(
+		node_a.bolt11_payment().estimate_routing_fee(&mainnet, None),
+		Err(NodeError::InvalidNetwork)
+	);
+
+	assert_eq!(node_a.list_payments(None).unwrap().payments, payments_before);
+
+	let fixed_id = node_a.bolt11_payment().send(&fixed, None).unwrap();
+	expect_payment_successful_event!(node_a, fixed_id, Some(Some(fixed_fee)));
+	expect_payment_received_event!(node_c, amount_msat);
+
+	let open_id = node_a.bolt11_payment().send_using_amount(&open, amount_msat, None).unwrap();
+	expect_payment_successful_event!(node_a, open_id, Some(Some(open_fee)));
+	expect_payment_received_event!(node_c, amount_msat);
+
+	node_a.stop().unwrap();
+	assert_eq!(
+		node_a.bolt11_payment().estimate_routing_fee(&fixed, None),
+		Err(NodeError::NotRunning)
+	);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn forwarding_to_unannounced_channels() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);

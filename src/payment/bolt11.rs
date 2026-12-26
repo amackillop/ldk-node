@@ -16,8 +16,12 @@ use bitcoin::hashes::Hash;
 use lightning::ln::channelmanager::{
 	Bolt11InvoiceParameters, OptionalBolt11PaymentParams, PaymentId,
 };
-use lightning::ln::outbound_payment::{Bolt11PaymentError, RetryableSendFailure};
-use lightning::routing::router::{PaymentParameters, RouteParameters, RouteParametersConfig};
+use lightning::ln::outbound_payment::{
+	Bolt11PaymentError, RecipientOnionFields, RetryableSendFailure,
+};
+use lightning::routing::router::{
+	PaymentParameters, RouteParameters, RouteParametersConfig, Router as _,
+};
 use lightning_invoice::{
 	Bolt11Invoice as LdkBolt11Invoice, Bolt11InvoiceDescription as LdkBolt11InvoiceDescription,
 };
@@ -30,7 +34,7 @@ use crate::error::Error;
 use crate::fail_stop::FailStopCell;
 use crate::ffi::{maybe_deref, maybe_try_convert_enum, maybe_wrap};
 use crate::liquidity::{LSPS2Offer, LiquiditySource};
-use crate::logger::{log_error, log_info, LdkLogger, Logger};
+use crate::logger::{log_debug, log_error, log_info, LdkLogger, Logger};
 use crate::payment::attempt::attempt_id;
 use crate::payment::inbound_hash_index::InboundPaymentHashIndex;
 use crate::payment::reservation::{refused_hand_off, Reservations};
@@ -40,7 +44,7 @@ use crate::payment::store::{
 use crate::payment::validate::{check_invoice, InvoiceRefusal};
 use crate::peer_store::{PeerInfo, PeerStore};
 use crate::runtime::Runtime;
-use crate::types::{ChannelManager, PaymentStore};
+use crate::types::{ChannelManager, PaymentStore, Router};
 
 #[cfg(not(feature = "uniffi"))]
 type Bolt11Invoice = LdkBolt11Invoice;
@@ -67,6 +71,7 @@ pub struct Bolt11Payment {
 	payment_store: Arc<PaymentStore>,
 	reservations: Arc<Reservations>,
 	inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
+	router: Arc<Router>,
 	peer_store: Arc<PeerStore<Arc<Logger>>>,
 	config: Arc<Config>,
 	is_running: Arc<RwLock<bool>>,
@@ -87,7 +92,7 @@ impl Bolt11Payment {
 		connection_manager: Arc<ConnectionManager<Arc<Logger>>>,
 		liquidity_source: Arc<LiquiditySource<Arc<Logger>>>, payment_store: Arc<PaymentStore>,
 		reservations: Arc<Reservations>, inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
-		peer_store: Arc<PeerStore<Arc<Logger>>>, config: Arc<Config>,
+		router: Arc<Router>, peer_store: Arc<PeerStore<Arc<Logger>>>, config: Arc<Config>,
 		is_running: Arc<RwLock<bool>>, fail_stop: Arc<FailStopCell>, logger: Arc<Logger>,
 	) -> Self {
 		Self {
@@ -98,6 +103,7 @@ impl Bolt11Payment {
 			payment_store,
 			reservations,
 			inbound_payment_hash_index,
+			router,
 			peer_store,
 			config,
 			is_running,
@@ -265,6 +271,61 @@ impl Bolt11Payment {
 				)))
 			},
 		}
+	}
+
+	fn estimate_routing_fee_internal(
+		&self, invoice: &LdkBolt11Invoice, amount_msat: Option<u64>,
+		route_parameters: Option<RouteParametersConfig>,
+	) -> Result<u64, Error> {
+		if !*self.is_running.read().expect("lock") {
+			return Err(Error::NotRunning);
+		}
+
+		let payment_amount_msat = check_invoice(invoice, self.config.network, amount_msat, None)
+			.map_err(|refusal| {
+				log_error!(self.logger, "Failed to estimate routing fee: {:?}", refusal);
+				Error::from(refusal)
+			})?;
+		if payment_amount_msat == 0 {
+			log_error!(self.logger, "Failed to estimate routing fee: the amount is zero");
+			return Err(Error::InvalidAmount);
+		}
+
+		let payment_params = PaymentParameters::from_bolt11_invoice(invoice);
+		let mut route_params =
+			RouteParameters::from_payment_params_and_value(payment_params, payment_amount_msat);
+		if let Some(config) = route_parameters.as_ref().or(self.config.route_parameters.as_ref()) {
+			apply_route_parameters_config(&mut route_params, config);
+		}
+
+		let mut recipient_onion =
+			RecipientOnionFields::secret_only(*invoice.payment_secret(), payment_amount_msat);
+		recipient_onion.payment_metadata = invoice.payment_metadata().cloned();
+		let best_block_height = self.channel_manager.current_best_block().height;
+		route_params.set_max_path_length(&recipient_onion, false, best_block_height).map_err(
+			|()| {
+				log_error!(
+					self.logger,
+					"Failed to estimate routing fee: the onion has no room for a path"
+				);
+				Error::RouteNotFound
+			},
+		)?;
+
+		let usable_channels = self.channel_manager.list_usable_channels();
+		let first_hops: Vec<_> = usable_channels.iter().collect();
+		self.router
+			.find_route(
+				&self.channel_manager.get_our_node_id(),
+				&route_params,
+				Some(&first_hops),
+				self.channel_manager.compute_inflight_htlcs(),
+			)
+			.map(|route| route.get_total_fees())
+			.map_err(|e| {
+				log_debug!(self.logger, "Failed to estimate routing fee: {}", e);
+				Error::RouteNotFound
+			})
 	}
 }
 
@@ -863,6 +924,49 @@ impl Bolt11Payment {
 			None,
 		)?;
 		Ok(maybe_wrap(invoice))
+	}
+
+	/// Returns the routing fee, in millisatoshis, of a route that would pay the given invoice now.
+	///
+	/// This is a read-only dry run: nothing is sent, reserved or recorded. A later [`Self::send`]
+	/// may take another route or fail, as liquidity and the network graph change.
+	///
+	/// An expired invoice is not rejected.
+	///
+	/// `route_parameters`, if given, replace the node-wide [`Config::route_parameters`].
+	pub fn estimate_routing_fee(
+		&self, invoice: &Bolt11Invoice, route_parameters: Option<RouteParametersConfig>,
+	) -> Result<u64, Error> {
+		let invoice = maybe_deref(invoice);
+		self.estimate_routing_fee_internal(invoice, None, route_parameters)
+	}
+
+	/// Like [`Self::estimate_routing_fee`], for a payment of `amount_msat` millisatoshis, as
+	/// [`Self::send_using_amount`] would make it.
+	///
+	/// This will fail if the amount given is less than the value required by the given invoice.
+	pub fn estimate_routing_fee_using_amount(
+		&self, invoice: &Bolt11Invoice, amount_msat: u64,
+		route_parameters: Option<RouteParametersConfig>,
+	) -> Result<u64, Error> {
+		if !*self.is_running.read().expect("lock") {
+			return Err(Error::NotRunning);
+		}
+
+		let invoice = maybe_deref(invoice);
+		if let Some(invoice_amount_msat) = invoice.amount_milli_satoshis() {
+			if amount_msat < invoice_amount_msat {
+				log_error!(
+					self.logger,
+					"Failed to estimate routing fee as the given amount needs to be at least the invoice amount: required {}msat, gave {}msat.",
+					invoice_amount_msat,
+					amount_msat
+				);
+				return Err(Error::InvalidAmount);
+			}
+		}
+
+		self.estimate_routing_fee_internal(invoice, Some(amount_msat), route_parameters)
 	}
 
 	/// Sends payment probes over all paths of a route that would be used to pay the given invoice.
