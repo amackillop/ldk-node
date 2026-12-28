@@ -360,6 +360,11 @@ pub enum Event {
 		amount_msat: u64,
 		/// Custom TLV records received on the payment
 		custom_records: Vec<CustomTlvRecord>,
+		/// The id of the claim behind this event, which tells apart repeat payments sharing a
+		/// `payment_id`.
+		///
+		/// This will be `None` for events queued before it was recorded.
+		claim_id: Option<PaymentId>,
 	},
 	/// An inbound payment was failed back to the payer instead of being claimed.
 	///
@@ -633,6 +638,8 @@ impl_writeable_tlv_based_enum!(Event,
 		(1, payment_id, required),
 		(2, amount_msat, required),
 		(3, custom_records, optional_vec),
+		// Fork-private: odd so older readers skip it, high so upstream will not take it.
+		(1_000_001, claim_id, option),
 	},
 	(3, ChannelReady) => {
 		(0, channel_id, required),
@@ -881,9 +888,10 @@ where
 		self.add_events(std::iter::once(event)).await
 	}
 
-	/// Persists `event` (unless already published for `claim_id` in this process or loaded on disk
-	/// for `payment_id == claim_id`), runs `after_persist`, then publishes to memory and wakes
-	/// waiters once persisted even if `after_persist` fails.
+	/// Persists `event` (unless already published for `claim_id` in this process or queued for that
+	/// claim, where a queued event without one matches only if `payment_id == claim_id`), runs
+	/// `after_persist`, then publishes to memory and wakes waiters once persisted even if
+	/// `after_persist` fails.
 	pub(crate) async fn add_event_then<F, Fut, E>(
 		&self, event: Event, claim_id: PaymentId, after_persist: F,
 	) -> Result<(), EventQueueCommitError<E>>
@@ -900,19 +908,30 @@ where
 			let locked_queue = self.queue.lock().expect("lock");
 			let in_queue_exact = matches!(
 				&event,
-				Event::PaymentReceived { payment_id, payment_hash, amount_msat, .. }
-					if *payment_id == claim_id
-						&& locked_queue.iter().any(|queued| matches!(
-							queued,
-							Event::PaymentReceived {
-								payment_id: q_id,
-								payment_hash: q_hash,
-								amount_msat: q_amt,
-								..
-							} if q_id == payment_id
+				Event::PaymentReceived {
+					payment_id,
+					payment_hash,
+					amount_msat,
+					claim_id: event_claim_id,
+					..
+				} if locked_queue.iter().any(|queued| matches!(
+					queued,
+					Event::PaymentReceived {
+						payment_id: q_id,
+						payment_hash: q_hash,
+						amount_msat: q_amt,
+						claim_id: q_claim_id,
+						..
+					} if match (event_claim_id, q_claim_id) {
+						(Some(event_claim_id), Some(q_claim_id)) => q_claim_id == event_claim_id,
+						_ => {
+							*payment_id == claim_id
+								&& q_id == payment_id
 								&& q_hash == payment_hash
 								&& q_amt == amount_msat
-						))
+						},
+					}
+				))
 			);
 			if in_queue_exact {
 				None
@@ -2600,6 +2619,7 @@ where
 					custom_records: onion_fields
 						.map(|cf| cf.custom_tlvs().into_iter().map(|tlv| tlv.into()).collect())
 						.unwrap_or_default(),
+					claim_id: Some(claim_id),
 				};
 				let payment_store = &self.payment_store;
 				let logger = &self.logger;
@@ -7080,6 +7100,21 @@ pub(crate) mod tests {
 	}
 
 	#[test]
+	fn payment_received_round_trips_claim_id_and_decodes_legacy_as_none() {
+		let event = |claim_id| Event::PaymentReceived {
+			payment_id: PaymentId([0x01; 32]),
+			payment_hash: PaymentHash([0x02; 32]),
+			amount_msat: 1_000,
+			custom_records: Vec::new(),
+			claim_id,
+		};
+		for claim_id in [Some(PaymentId([0x03; 32])), None] {
+			let encoded = event(claim_id).encode();
+			assert_eq!(Event::read(&mut &encoded[..]).unwrap(), event(claim_id));
+		}
+	}
+
+	#[test]
 	fn onchain_synced_tx_round_trips_payment_id_and_decodes_legacy_as_none() {
 		use bitcoin::hashes::Hash as _;
 		use lightning::util::ser::{Readable, Writeable};
@@ -7164,6 +7199,7 @@ pub(crate) mod tests {
 				payment_hash: hash,
 				amount_msat,
 				custom_records: Vec::new(),
+				claim_id: Some(payment_id),
 			}),
 		);
 		assert_eq!(node.payment(&payment_id).unwrap().unwrap().status, PaymentStatus::Succeeded);
@@ -7210,6 +7246,7 @@ pub(crate) mod tests {
 				payment_hash: b12_offer_hash,
 				amount_msat: 40_000,
 				custom_records: Vec::new(),
+				claim_id: Some(b12_offer_id),
 			}),
 		);
 		node.event_handled().unwrap();
@@ -7241,6 +7278,7 @@ pub(crate) mod tests {
 				payment_hash: b12_refund_hash,
 				amount_msat: 45_000,
 				custom_records: Vec::new(),
+				claim_id: Some(b12_refund_id),
 			}),
 		);
 		node.event_handled().unwrap();
@@ -7268,6 +7306,7 @@ pub(crate) mod tests {
 				payment_hash: spont_hash,
 				amount_msat: 50_000,
 				custom_records: Vec::new(),
+				claim_id: Some(spont_id),
 			}),
 		);
 		node.event_handled().unwrap();
@@ -7312,6 +7351,7 @@ pub(crate) mod tests {
 				payment_hash: keysend_hash,
 				amount_msat: 30_000,
 				custom_records: Vec::new(),
+				claim_id: Some(keysend_claim_id),
 			}),
 		);
 		node.event_handled().unwrap();
@@ -7368,6 +7408,7 @@ pub(crate) mod tests {
 			payment_hash: hash,
 			amount_msat,
 			custom_records: Vec::new(),
+			claim_id: Some(payment_id),
 		};
 
 		let (upgraded, upgraded_handler) = node_and_event_handler_with_store(store.clone());
@@ -7464,6 +7505,7 @@ pub(crate) mod tests {
 			payment_hash: hash,
 			amount_msat,
 			custom_records: Vec::new(),
+			claim_id: Some(payment_id),
 		};
 
 		// (a) Unacked replays leave 1 copy in memory and on disk.
@@ -7576,6 +7618,7 @@ pub(crate) mod tests {
 			payment_hash: legacy_hash,
 			amount_msat,
 			custom_records: Vec::new(),
+			claim_id: Some(legacy_claim_id),
 		};
 
 		store.fail_payment_writes.store(true, Ordering::SeqCst);
@@ -7644,6 +7687,7 @@ pub(crate) mod tests {
 			payment_hash: hash,
 			amount_msat,
 			custom_records: Vec::new(),
+			claim_id: Some(payment_id),
 		};
 
 		store.fail_payment_writes_after_commit.store(true, Ordering::SeqCst);
@@ -7669,6 +7713,7 @@ pub(crate) mod tests {
 			payment_hash: miss_hash,
 			amount_msat,
 			custom_records: Vec::new(),
+			claim_id: Some(miss_id),
 		};
 		store.fail_payment_writes_after_commit.store(true, Ordering::SeqCst);
 		assert!(node.runtime.block_on(event_handler.handle_event(miss_ev.clone())).is_err());
@@ -7720,6 +7765,7 @@ pub(crate) mod tests {
 			payment_hash: evict_hash,
 			amount_msat,
 			custom_records: Vec::new(),
+			claim_id: Some(evict_id),
 		};
 		store.fail_payment_writes_after_commit.store(true, Ordering::SeqCst);
 		assert!(node.runtime.block_on(event_handler.handle_event(evict_ev.clone())).is_err());
@@ -7772,6 +7818,7 @@ pub(crate) mod tests {
 			payment_hash: crash_hash,
 			amount_msat,
 			custom_records: Vec::new(),
+			claim_id: Some(crash_id),
 		};
 
 		store.fail_payment_writes_after_commit.store(true, Ordering::SeqCst);
@@ -7875,6 +7922,7 @@ pub(crate) mod tests {
 							payment_hash: hash,
 							amount_msat,
 							custom_records: Vec::new(),
+							claim_id: Some(claim_id),
 						};
 
 						match (target, fault) {
@@ -7937,13 +7985,7 @@ pub(crate) mod tests {
 						}
 
 						let expected_delivered = match (shape, target, fault, ack) {
-							(
-								Shape::Normal,
-								Target::Events,
-								Fault::CrashAfterCommit,
-								AckTiming::BeforeReplay,
-							) => 2,
-							(Shape::Legacy, Target::Events, Fault::CrashAfterCommit, _) => 2,
+							(_, Target::Events, Fault::CrashAfterCommit, AckTiming::BeforeReplay) => 2,
 							_ => 1,
 						};
 						assert_eq!(
@@ -7982,6 +8024,7 @@ pub(crate) mod tests {
 			payment_hash: hash,
 			amount_msat,
 			custom_records: Vec::new(),
+			claim_id: Some(payment_id),
 		};
 		node.runtime.block_on(handler.handle_event(ev.clone())).unwrap();
 		assert_eq!(node.next_event(), Some(expected.clone()));
@@ -8047,6 +8090,7 @@ pub(crate) mod tests {
 				payment_hash: hash,
 				amount_msat,
 				custom_records: Vec::new(),
+				claim_id: Some(legacy_id),
 			}),
 		);
 		node.event_handled().unwrap();
@@ -8085,6 +8129,7 @@ pub(crate) mod tests {
 				payment_hash: hash,
 				amount_msat,
 				custom_records: Vec::new(),
+				claim_id: Some(first_claim_id),
 			}),
 		);
 		node.event_handled().unwrap();
@@ -8095,6 +8140,7 @@ pub(crate) mod tests {
 				payment_hash: hash,
 				amount_msat,
 				custom_records: Vec::new(),
+				claim_id: Some(second_claim_id),
 			}),
 		);
 		node.event_handled().unwrap();
@@ -8105,6 +8151,7 @@ pub(crate) mod tests {
 				payment_hash: hash,
 				amount_msat: third_amount_msat,
 				custom_records: Vec::new(),
+				claim_id: Some(third_claim_id),
 			}),
 		);
 		node.event_handled().unwrap();
@@ -8166,12 +8213,43 @@ pub(crate) mod tests {
 				payment_hash: pending_hash,
 				amount_msat,
 				custom_records: Vec::new(),
+				claim_id: Some(pending_claim_id),
 			}),
 		);
 		restarted.event_handled().unwrap();
 
 		let (restarted2, restarted2_handler) = node_and_event_handler_with_store(store);
 		restarted2.runtime.block_on(restarted2_handler.handle_event(pending_ev)).unwrap();
+		assert_eq!(restarted2.next_event(), None);
+
+		let repeat = |claim_id: Option<PaymentId>| Event::PaymentReceived {
+			payment_id: legacy_id,
+			payment_hash: hash,
+			amount_msat,
+			custom_records: Vec::new(),
+			claim_id,
+		};
+		let commit = |claim_id: PaymentId| {
+			restarted2
+				.runtime
+				.block_on(restarted2.event_queue.add_event_then(
+					repeat(Some(claim_id)),
+					claim_id,
+					|| async { Ok::<(), Error>(()) },
+				))
+				.unwrap()
+		};
+		let fifth_claim_id = PaymentId([0xd5; 32]);
+		let sixth_claim_id = PaymentId([0xd6; 32]);
+		restarted2.runtime.block_on(restarted2.event_queue.add_event(repeat(None))).unwrap();
+		commit(legacy_id);
+		commit(fifth_claim_id);
+		commit(fifth_claim_id);
+		commit(sixth_claim_id);
+		for claim_id in [None, Some(fifth_claim_id), Some(sixth_claim_id)] {
+			assert_eq!(restarted2.next_event(), Some(repeat(claim_id)));
+			restarted2.event_handled().unwrap();
+		}
 		assert_eq!(restarted2.next_event(), None);
 	}
 
@@ -8196,6 +8274,7 @@ pub(crate) mod tests {
 			payment_hash: hash,
 			amount_msat,
 			custom_records: Vec::new(),
+			claim_id: Some(payment_id),
 		};
 
 		let entered = Arc::new(tokio::sync::Notify::new());
