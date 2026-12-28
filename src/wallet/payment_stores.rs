@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use lightning::ln::channelmanager::PaymentId;
 
+use crate::data_store::DataStoreReadError;
 use crate::fail_stop::FailStopCell;
 use crate::payment::PaymentDetails;
 use crate::types::{OnchainPaymentTracker, PaymentStore, TombstoneStore};
@@ -62,6 +63,13 @@ impl PaymentStores {
 	/// The payment record stored under `id`, if any.
 	pub(super) async fn payment(&self, id: &PaymentId) -> Result<Option<PaymentDetails>, Error> {
 		self.payment_store.get(id).await
+	}
+
+	/// Like [`Self::payment`], telling a corrupt record apart from a failed read.
+	pub(super) async fn payment_classified(
+		&self, id: &PaymentId,
+	) -> Result<Option<PaymentDetails>, DataStoreReadError> {
+		self.payment_store.get_classified(id).await
 	}
 
 	/// The tracker entry stored under `id`, if any.

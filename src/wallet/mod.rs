@@ -64,6 +64,7 @@ use crate::config::{
 	Config, ADDRESS_POOL_SIZE, CHANNEL_TX_FACTS_MAX_RECORDS, CHANNEL_TX_FACTS_PRUNE_PAGES_PER_TIP,
 	CHANNEL_TX_FACTS_RETENTION_BLOCKS,
 };
+use crate::data_store::DataStoreReadError;
 #[cfg(test)]
 use crate::data_store::{KeepAllEntries, KeepLeastRecentlyUsed};
 use crate::data_store::{StorableObject, UpdatableObject};
@@ -889,7 +890,7 @@ impl Wallet {
 		let update: Update = update.into();
 		let reported: Vec<Txid> = update.tx_update.seen_ats.iter().map(|(txid, _)| *txid).collect();
 		let mut locked_persister = self.persister.lock().await;
-		let pending_sends = self.pending_send_txids().await;
+		let pending_sends = self.pending_send_txids().await?;
 		let (events, tip_height) = {
 			let mut locked_wallet = self.inner.lock().expect("lock");
 			let applied = locked_wallet.events_helper(|wallet| {
@@ -936,22 +937,32 @@ impl Wallet {
 	/// The transactions of this node's own on-chain sends that have yet to confirm, each with the
 	/// transactions it replaced.
 	///
-	/// A record that cannot be read is left out, so that its send is merely not returned to the
-	/// wallet's view by this sync.
-	async fn pending_send_txids(&self) -> Vec<(Txid, Vec<Txid>)> {
+	/// The transaction of a corrupt record counts as a send, as the record cannot rule it out.
+	/// Errors if a record cannot be read at all.
+	async fn pending_send_txids(&self) -> Result<Vec<(Txid, Vec<Txid>)>, Error> {
 		let mut sends = Vec::new();
 		for pending in self.payment_stores.tracked_payments(|p| p.txid.is_some()).await {
-			let record = match self.payment_stores.payment(&pending.id()).await {
+			let Some(tracked_txid) = pending.txid else { continue };
+			let record = match self.payment_stores.payment_classified(&pending.id()).await {
 				Ok(Some(record)) => record,
 				Ok(None) => continue,
 				Err(e) => {
 					log_error!(
 						self.logger,
-						"Failed to read payment {} to check for a pending send: {}",
+						"Failed to read payment {} to check transaction {} for a pending send: {}",
 						pending.id(),
+						tracked_txid,
 						e
 					);
-					continue;
+					match e {
+						DataStoreReadError::Corrupt => {
+							sends.push((tracked_txid, pending.conflicting_txids.clone()));
+							continue;
+						},
+						DataStoreReadError::PersistenceFailed => {
+							return Err(Error::PersistenceFailed)
+						},
+					}
 				},
 			};
 			if record.direction != PaymentDirection::Outbound
@@ -969,7 +980,7 @@ impl Wallet {
 				sends.push((txid, pending.conflicting_txids.clone()));
 			}
 		}
-		sends
+		Ok(sends)
 	}
 
 	/// Returns the given sends to the wallet's view if a chain source update evicted them.
@@ -1069,7 +1080,16 @@ impl Wallet {
 
 		let reported: Vec<Txid> = unconfirmed_txs.iter().map(|(tx, _)| tx.compute_txid()).collect();
 		let mut locked_persister = self.persister.lock().await;
-		let pending_sends = self.pending_send_txids().await;
+		// An eviction cannot apply without the sends it might have to return. The unconfirmed
+		// transactions still do, as the mempool poll emits each only once.
+		let (pending_sends, evicted_txids, pending_read) = if evicted_txids.is_empty() {
+			(Vec::new(), evicted_txids, Ok(()))
+		} else {
+			match self.pending_send_txids().await {
+				Ok(pending_sends) => (pending_sends, evicted_txids, Ok(())),
+				Err(e) => (Vec::new(), Vec::new(), Err(e)),
+			}
+		};
 		let (events, tip_height) = {
 			let mut locked_wallet = self.inner.lock().expect("lock");
 			let events = locked_wallet
@@ -1102,7 +1122,7 @@ impl Wallet {
 		})?;
 		self.wake_retirement();
 
-		Ok(())
+		pending_read
 	}
 
 	async fn update_payment_store(
@@ -6778,6 +6798,7 @@ mod tests {
 		EsploraSyncConfig, CHANNEL_TX_FACTS_CACHE_CAPACITY, CHANNEL_TX_FACTS_MAX_RECORD_BYTES,
 		PAYMENT_CACHE_CAPACITY,
 	};
+	use crate::data_store::StorableObjectId;
 	use crate::io::test_utils::InMemoryStore;
 	use crate::io::{
 		BDK_WALLET_ADDRESS_POOL_KEY, BDK_WALLET_ADDRESS_POOL_PRIMARY_NAMESPACE,
@@ -10914,7 +10935,7 @@ mod tests {
 
 		let (spend, id) = replaceable_spend(&wallet, 0x31, None).await;
 		let txid = spend.compute_txid();
-		assert!(wallet.pending_send_txids().await.iter().any(|(t, _)| *t == txid));
+		assert!(wallet.pending_send_txids().await.unwrap().iter().any(|(t, _)| *t == txid));
 
 		wallet
 			.record_channel_tx_facts(ChannelTxFacts::new(txid).with_self_role(
@@ -10935,7 +10956,7 @@ mod tests {
 		assert_eq!(entry.funding_channels(), &[channel]);
 		assert!(tracks_channel(&entry, channel_id));
 		assert!(
-			!wallet.pending_send_txids().await.iter().any(|(t, _)| *t == txid),
+			!wallet.pending_send_txids().await.unwrap().iter().any(|(t, _)| *t == txid),
 			"a funding transaction is LDK's to rebroadcast",
 		);
 	}
@@ -15372,6 +15393,95 @@ mod tests {
 
 	fn is_in_wallet_view(wallet: &Wallet, txid: Txid) -> bool {
 		wallet.inner.lock().unwrap().get_tx(txid).is_some()
+	}
+
+	/// A wallet holding an unconfirmed send that the tracker knows and whose payment record the
+	/// payment store has not cached, so that the next read of it reaches `store`.
+	async fn wallet_with_an_uncached_send(store: Arc<DynStore>) -> (Arc<Wallet>, Txid, PaymentId) {
+		let wallet = new_test_wallet(store, false).await;
+		let coin = fund_confirmed_wallet(&wallet, 0x54).await;
+		let send = tx_spending(&wallet, OutPoint::new(coin.compute_txid(), 0));
+		let txid = send.compute_txid();
+		insert_unconfirmed_tx(&wallet, send);
+		let change_set = wallet.inner.lock().unwrap().take_staged().unwrap_or_default();
+		wallet.persister.lock().await.persist_changeset(change_set).await.unwrap();
+		let pid = PaymentId(txid.to_byte_array());
+		insert_entry(&wallet, TrackedOnchainPayment::new(pid, txid, Vec::new())).await;
+		(wallet, txid, pid)
+	}
+
+	#[tokio::test]
+	async fn an_update_that_cannot_read_a_pending_send_does_not_evict_it() {
+		let fail_store = FailSwitchStore::new();
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+		let (wallet, txid, pid) = wallet_with_an_uncached_send(Arc::clone(&store)).await;
+		fail_store
+			.failing_reads_of
+			.lock()
+			.unwrap()
+			.insert(pid.encode_to_hex_str(), io::ErrorKind::Other);
+
+		let mut tx_update = bdk_chain::TxUpdate::default();
+		tx_update.evicted_ats = [(txid, 1_000_000_000)].into();
+		assert_eq!(
+			wallet.apply_update(Update { tx_update, ..Default::default() }).await,
+			Err(Error::PersistenceFailed)
+		);
+		assert!(is_in_wallet_view(&wallet, txid));
+
+		fail_store.failing_reads_of.lock().unwrap().clear();
+		let reloaded = new_test_wallet(store, true).await;
+		assert!(is_in_wallet_view(&reloaded, txid));
+	}
+
+	#[cfg(feature = "chain-bitcoind")]
+	#[tokio::test]
+	async fn a_sync_that_cannot_read_a_pending_send_does_not_evict_it() {
+		let fail_store = FailSwitchStore::new();
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+		let (wallet, txid, pid) = wallet_with_an_uncached_send(Arc::clone(&store)).await;
+		fail_store
+			.failing_reads_of
+			.lock()
+			.unwrap()
+			.insert(pid.encode_to_hex_str(), io::ErrorKind::Other);
+		let incoming = wallet_paying_tx(&wallet, 0x55);
+		let incoming_txid = incoming.compute_txid();
+
+		assert_eq!(
+			wallet.apply_mempool_txs(vec![(incoming, 200)], vec![(txid, 1_000_000_000)]).await,
+			Err(Error::PersistenceFailed)
+		);
+		assert!(is_in_wallet_view(&wallet, txid));
+		assert!(is_in_wallet_view(&wallet, incoming_txid));
+
+		// A poll without evictions has no use for the pending sends, so it reads none.
+		let unevicting = wallet_paying_tx(&wallet, 0x56);
+		assert_eq!(wallet.apply_mempool_txs(vec![(unevicting, 300)], Vec::new()).await, Ok(()));
+
+		fail_store.failing_reads_of.lock().unwrap().clear();
+		let reloaded = new_test_wallet(store, true).await;
+		assert!(is_in_wallet_view(&reloaded, txid));
+		assert!(is_in_wallet_view(&reloaded, incoming_txid));
+	}
+
+	#[cfg(feature = "chain-bitcoind")]
+	#[tokio::test]
+	async fn a_sync_keeps_the_send_of_a_corrupt_payment_record() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let (wallet, txid, pid) = wallet_with_an_uncached_send(Arc::clone(&store)).await;
+		KVStore::write(
+			&*store,
+			PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+			PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+			&pid.encode_to_hex_str(),
+			vec![0xff, 0x02, 0x03],
+		)
+		.await
+		.unwrap();
+
+		assert_eq!(wallet.apply_mempool_txs(Vec::new(), vec![(txid, 1_000_000_000)]).await, Ok(()));
+		assert!(is_in_wallet_view(&wallet, txid));
 	}
 
 	/// A chain source that has yet to see a send the node just made reports it as gone, which
@@ -19877,7 +19987,7 @@ mod tests {
 			assert!(locked.transactions().any(|tx| tx.tx_node.txid == v0.txid));
 			assert!(!locked.transactions().any(|tx| tx.tx_node.txid == v1.txid));
 		}
-		let pending = wallet.pending_send_txids().await;
+		let pending = wallet.pending_send_txids().await.unwrap();
 		assert_eq!(pending, vec![(v1.txid, vec![v0.txid])]);
 		Wallet::restore_evicted_sends(&mut wallet.inner.lock().unwrap(), &pending);
 		assert!(wallet.inner.lock().unwrap().transactions().any(|tx| tx.tx_node.txid == v1.txid));
@@ -19918,7 +20028,7 @@ mod tests {
 			assert!(locked.transactions().any(|tx| tx.tx_node.txid == v1.txid));
 			assert!(!locked.transactions().any(|tx| tx.tx_node.txid == v2.txid));
 		}
-		let pending_v2 = wallet.pending_send_txids().await;
+		let pending_v2 = wallet.pending_send_txids().await.unwrap();
 		assert_eq!(pending_v2, vec![(v2.txid, vec![v0.txid, v1.txid])]);
 		Wallet::restore_evicted_sends(&mut wallet.inner.lock().unwrap(), &pending_v2);
 		assert!(wallet.inner.lock().unwrap().transactions().any(|tx| tx.tx_node.txid == v2.txid));
