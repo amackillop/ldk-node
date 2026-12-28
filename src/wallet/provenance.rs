@@ -447,6 +447,10 @@ pub(crate) trait ChannelLiveness: Send + Sync {
 	/// Spendable output `(OutPoint, TxOut)` pairs tracked by the output sweeper, or `None` when
 	/// the sweeper cannot be consulted.
 	fn spendable_txouts(&self) -> Option<Vec<(OutPoint, TxOut)>>;
+
+	/// Whether no channel is open while a monitor still has a claimable balance, or `None` when
+	/// the node's channel state cannot be consulted.
+	fn has_unresolved_close(&self) -> Option<bool>;
 }
 
 /// The node's own channel state, as [`ChannelLiveness`].
@@ -556,6 +560,22 @@ impl ChannelLiveness for NodeChannelLiveness {
 				})
 				.collect(),
 		)
+	}
+
+	fn has_unresolved_close(&self) -> Option<bool> {
+		let channel_manager = self.channel_manager.upgrade()?;
+		let chain_monitor = self.chain_monitor.upgrade()?;
+
+		// Listing monitors first keeps a channel opened in between from looking closed.
+		let monitors = chain_monitor.list_monitors();
+		if !channel_manager.list_channels().is_empty() {
+			return Some(false);
+		}
+		Some(monitors.into_iter().any(|channel_id| {
+			chain_monitor
+				.get_monitor(channel_id)
+				.is_ok_and(|monitor| !monitor.get_claimable_balances().is_empty())
+		}))
 	}
 }
 

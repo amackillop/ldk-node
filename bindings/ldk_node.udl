@@ -245,6 +245,7 @@ enum NodeError {
 	"CorruptPreparedOnchainTx",
 	"PreparedOnchainTxMismatch",
 	"CorruptPaymentRecord",
+	"ChannelCloseUnresolved",
 };
 
 typedef dictionary NodeStatus;

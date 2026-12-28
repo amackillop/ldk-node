@@ -177,6 +177,9 @@ pub enum Error {
 	/// A persisted payment record or its inbound hash index entry could not be decrypted or
 	/// decoded.
 	CorruptPaymentRecord,
+	/// No channel is open while a closed one still has an unresolved balance, so no new on-chain
+	/// send or fee bump is prepared.
+	ChannelCloseUnresolved,
 }
 
 impl fmt::Display for Error {
@@ -201,6 +204,9 @@ impl fmt::Display for Error {
 			},
 			Self::CorruptPaymentRecord => {
 				write!(f, "The persisted payment record is corrupt.")
+			},
+			Self::ChannelCloseUnresolved => {
+				write!(f, "A channel close has not resolved yet.")
 			},
 			Self::OnchainTxCreationFailed => {
 				write!(f, "On-chain transaction could not be created.")

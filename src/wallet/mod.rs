@@ -3860,6 +3860,24 @@ impl Wallet {
 		}
 	}
 
+	/// Must be called without `inner` held: the channel state locks are taken first.
+	fn refuse_unresolved_close(&self) -> Result<(), Error> {
+		match self.channel_liveness.get().and_then(|liveness| liveness.has_unresolved_close()) {
+			Some(false) => Ok(()),
+			Some(true) => {
+				log_error!(self.logger, "Cannot prepare a send: a channel close is unresolved");
+				Err(Error::ChannelCloseUnresolved)
+			},
+			None => {
+				log_error!(
+					self.logger,
+					"Cannot prepare a send: the node's channel state cannot be consulted"
+				);
+				Err(Error::WalletOperationFailed)
+			},
+		}
+	}
+
 	pub(crate) async fn prepare_send_to_address(
 		&self, op_id: OnchainOperationId, address: &bitcoin::Address,
 		prepared_amount: PreparedSendAmount, fee_rate: Option<FeeRate>,
@@ -3891,6 +3909,8 @@ impl Wallet {
 				.await?;
 			return Ok(existing.summary());
 		}
+
+		self.refuse_unresolved_close()?;
 
 		let (tx, amount_sats, fee_sats) = {
 			let mut locked_wallet = self.inner.lock().expect("lock");
@@ -4176,6 +4196,8 @@ impl Wallet {
 			.await?;
 			return Ok(DirectBumpOutcome::Prepared(existing.summary()));
 		}
+
+		self.refuse_unresolved_close()?;
 
 		let record = {
 			let mut locked_wallet = self.inner.lock().expect("lock");
@@ -14804,6 +14826,9 @@ mod tests {
 		tracked_outputs: Vec<Option<ChannelId>>,
 		channel_outputs: Vec<ChannelOutput>,
 		spendable_txouts: Vec<(OutPoint, TxOut)>,
+		unresolved_close: bool,
+		/// Leaves only [`ChannelLiveness::has_unresolved_close`] unanswered.
+		close_unknown: bool,
 	}
 
 	/// A stand-in for the node's channel state. Its contents are set whether or not it can be
@@ -14820,6 +14845,10 @@ mod tests {
 
 		fn empty() -> Arc<Self> {
 			Self::of(TestChannelState::default())
+		}
+
+		fn with_unresolved_close(unresolved_close: bool) -> Arc<Self> {
+			Self::of(TestChannelState { unresolved_close, ..Default::default() })
 		}
 
 		/// Has `state` but does not answer for it until [`Self::reach`] is called.
@@ -14861,6 +14890,14 @@ mod tests {
 				return None;
 			}
 			Some(self.state.lock().unwrap().spendable_txouts.clone())
+		}
+
+		fn has_unresolved_close(&self) -> Option<bool> {
+			if !self.reachable.load(Ordering::Acquire) {
+				return None;
+			}
+			let state = self.state.lock().unwrap();
+			(!state.close_unknown).then_some(state.unresolved_close)
 		}
 	}
 
@@ -16992,6 +17029,7 @@ mod tests {
 		for with_change in [true, false] {
 			let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 			let wallet = new_test_wallet(store, false).await;
+			wallet.set_channel_liveness(TestLiveness::empty());
 			fund_confirmed_wallet(&wallet, 1).await;
 			let amount_sats = if with_change {
 				40_000
@@ -19218,6 +19256,7 @@ mod tests {
 	async fn prepare_send_persists_without_broadcasting_and_records_payment() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		fund_confirmed_wallet(&wallet, 1).await;
 
 		let op_id = test_op_id(0x11, 0);
@@ -19245,6 +19284,7 @@ mod tests {
 	async fn prepare_send_is_idempotent_across_estimate_change_and_zero_confs() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		fund_confirmed_wallet(&wallet, 2).await;
 
 		let mut cache = HashMap::new();
@@ -19275,6 +19315,7 @@ mod tests {
 	async fn prepare_send_rejects_mismatched_request_parameters() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		fund_confirmed_wallet(&wallet, 3).await;
 
 		let op_id = test_op_id(0x13, 0);
@@ -19373,6 +19414,7 @@ mod tests {
 		let (cell, _woken) = FailStopCell::new(None);
 		let wallet =
 			new_test_wallet_stopping_on(Arc::clone(&store), false, Arc::clone(&cell)).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		fund_confirmed_wallet(&wallet, 4).await;
 
 		let op_id = test_op_id(0x14, 1);
@@ -19396,6 +19438,7 @@ mod tests {
 		let (cell, _woken) = FailStopCell::new(None);
 		let wallet =
 			new_test_wallet_stopping_on(Arc::clone(&store), false, Arc::clone(&cell)).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		fund_confirmed_wallet(&wallet, 5).await;
 
 		let op_id = test_op_id(0x15, 0);
@@ -19462,6 +19505,7 @@ mod tests {
 	async fn broadcast_recovers_crash_before_bdk_persist() {
 		let store_a: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet_a = new_test_wallet(Arc::clone(&store_a), false).await;
+		wallet_a.set_channel_liveness(TestLiveness::empty());
 		let coin = fund_confirmed_wallet(&wallet_a, 6).await;
 
 		let op_id = test_op_id(0x16, 0);
@@ -19510,6 +19554,7 @@ mod tests {
 		for (remove_payment, remove_tracker) in [(true, true), (true, false), (false, true)] {
 			let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 			let wallet = new_test_wallet(Arc::clone(&store), false).await;
+			wallet.set_channel_liveness(TestLiveness::empty());
 			fund_confirmed_wallet(&wallet, 7).await;
 
 			let op_id = test_op_id(0x17, 0);
@@ -19542,6 +19587,7 @@ mod tests {
 
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		fund_confirmed_wallet(&wallet, 8).await;
 		let op_id = test_op_id(0x17, 1);
 		let dest = external_address(&wallet, 58);
@@ -19634,6 +19680,7 @@ mod tests {
 	async fn replay_repairs_records_but_skips_broadcast_of_a_send_spending_a_locked_input() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		let coin = fund_confirmed_wallet(&wallet, 0x53).await;
 		let op_id = test_op_id(0x53, 0);
 		let dest = external_address(&wallet, 72);
@@ -19665,6 +19712,7 @@ mod tests {
 	async fn broadcast_does_not_displace_conflict_or_broadcast_when_conflicted() {
 		let store_a: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet_a = new_test_wallet(Arc::clone(&store_a), false).await;
+		wallet_a.set_channel_liveness(TestLiveness::empty());
 		let coin = fund_confirmed_wallet(&wallet_a, 9).await;
 		let op_id = test_op_id(0x18, 0);
 		let dest = external_address(&wallet_a, 59);
@@ -19733,6 +19781,7 @@ mod tests {
 	async fn broadcast_does_not_resurrect_evicted_parent() {
 		let store_p1: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet_p1 = new_test_wallet(Arc::clone(&store_p1), false).await;
+		wallet_p1.set_channel_liveness(TestLiveness::empty());
 		let parent_coin = fund_confirmed_wallet(&wallet_p1, 10).await;
 		let parent_op = test_op_id(0x18, 10);
 		let parent_dest = external_address(&wallet_p1, 60);
@@ -19798,6 +19847,7 @@ mod tests {
 	async fn broadcast_skips_already_confirmed_prepared_tx() {
 		let store_c: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet_c = new_test_wallet(Arc::clone(&store_c), false).await;
+		wallet_c.set_channel_liveness(TestLiveness::empty());
 		fund_confirmed_wallet(&wallet_c, 11).await;
 		let conf_op = test_op_id(0x18, 2);
 		let conf_dest = external_address(&wallet_c, 61);
@@ -19825,6 +19875,7 @@ mod tests {
 	async fn broadcast_reapplies_evicted_prepared_tx_when_unconflicted() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		fund_confirmed_wallet(&wallet, 15).await;
 
 		let op_id = test_op_id(0x1b, 0);
@@ -19879,6 +19930,7 @@ mod tests {
 	async fn raw_tx_insert_io_error_fail_stops_with_persist_io() {
 		let store_a: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet_a = new_test_wallet(Arc::clone(&store_a), false).await;
+		wallet_a.set_channel_liveness(TestLiveness::empty());
 		let coin = fund_confirmed_wallet(&wallet_a, 16).await;
 		let op_id = test_op_id(0x1c, 0);
 		let dest = external_address(&wallet_a, 67);
@@ -20007,6 +20059,7 @@ mod tests {
 		let (cell, _woken) = FailStopCell::new(None);
 		let wallet =
 			new_test_wallet_stopping_on(Arc::clone(&store), false, Arc::clone(&cell)).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		fund_confirmed_wallet(&wallet, 17).await;
 
 		gated.gate_writes.store(true, Ordering::Release);
@@ -20406,6 +20459,7 @@ mod tests {
 		let (cell, _woken) = FailStopCell::new(None);
 		let wallet =
 			new_test_wallet_stopping_on(Arc::clone(&store), false, Arc::clone(&cell)).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		fund_confirmed_wallet(&wallet, 12).await;
 
 		let op_id = test_op_id(0x19, 0);
@@ -20427,6 +20481,7 @@ mod tests {
 		let cancel_wallet =
 			new_test_wallet_stopping_on(Arc::clone(&gated_dyn), false, Arc::clone(&cancel_cell))
 				.await;
+		cancel_wallet.set_channel_liveness(TestLiveness::empty());
 		fund_confirmed_wallet(&cancel_wallet, 13).await;
 
 		gated.gate_writes.store(true, Ordering::Release);
@@ -20465,6 +20520,7 @@ mod tests {
 			let (cell, _woken) = FailStopCell::new(None);
 			let wallet =
 				new_test_wallet_stopping_on(Arc::clone(&store), false, Arc::clone(&cell)).await;
+			wallet.set_channel_liveness(TestLiveness::empty());
 			fund_confirmed_wallet(&wallet, 14).await;
 
 			let op_id = test_op_id(0x1a, 0);
@@ -20645,6 +20701,76 @@ mod tests {
 
 		sync_evicting(&wallet, v2.txid, 1_000_000_000).await;
 		assert!(wallet.inner.lock().unwrap().transactions().any(|tx| tx.tx_node.txid == v2.txid));
+	}
+
+	#[tokio::test]
+	async fn prepare_send_to_address_refuses_an_unresolved_close() {
+		let cases = [
+			(TestLiveness::with_unresolved_close(true), Some(Error::ChannelCloseUnresolved)),
+			(TestLiveness::with_unresolved_close(false), None),
+			(TestLiveness::unreachable(), Some(Error::WalletOperationFailed)),
+		];
+		for (liveness, expected) in cases {
+			let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+			let wallet = new_test_wallet(store, false).await;
+			wallet.set_channel_liveness(liveness);
+			fund_confirmed_wallet(&wallet, 0x61).await;
+
+			let op_id = test_op_id(0x61, 0);
+			let result = wallet
+				.prepare_send_to_address(
+					op_id,
+					&non_wallet_address(0x61),
+					exact_send(20_000),
+					Some(FeeRate::from_sat_per_kwu(500)),
+					Some(1),
+				)
+				.await;
+			assert_eq!(result.as_ref().err(), expected.as_ref());
+			let persisted = wallet.prepared_onchain_tx(op_id).await.unwrap();
+			assert_eq!(persisted.is_some(), expected.is_none());
+		}
+	}
+
+	#[tokio::test]
+	async fn prepare_bump_fee_rbf_refuses_an_unresolved_close() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		let liveness = TestLiveness::with_unresolved_close(false);
+		wallet.set_channel_liveness(Arc::clone(&liveness) as Arc<dyn ChannelLiveness>);
+		fund_confirmed_wallet(&wallet, 0x62).await;
+
+		let v0 = wallet
+			.prepare_send_to_address(
+				test_op_id(0x62, 0),
+				&non_wallet_address(0x62),
+				exact_send(20_000),
+				Some(FeeRate::from_sat_per_kwu(500)),
+				Some(1),
+			)
+			.await
+			.unwrap();
+		let op_v1 = test_op_id(0x62, 1);
+		let bump = || {
+			wallet.prepare_bump_fee_rbf(
+				op_v1,
+				vec![v0.txid],
+				FeeRate::from_sat_per_kwu(1_000),
+				0,
+				Some(1),
+			)
+		};
+
+		liveness.state.lock().unwrap().unresolved_close = true;
+		assert_eq!(bump().await.err(), Some(Error::ChannelCloseUnresolved));
+		assert_eq!(wallet.prepared_onchain_tx(op_v1).await.unwrap(), None);
+
+		liveness.state.lock().unwrap().close_unknown = true;
+		assert_eq!(bump().await.err(), Some(Error::WalletOperationFailed));
+		assert_eq!(wallet.prepared_onchain_tx(op_v1).await.unwrap(), None);
+
+		*liveness.state.lock().unwrap() = TestChannelState::default();
+		assert!(matches!(bump().await.unwrap(), DirectBumpOutcome::Prepared(_)));
 	}
 
 	#[tokio::test]
