@@ -32,6 +32,16 @@ pub struct OnchainOperationId {
 	pub version: u32,
 }
 
+/// Amount and fee an on-chain send or splice-out would have if made now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct OnchainSendEstimate {
+	/// Value the destination would receive, in satoshis.
+	pub amount_sats: u64,
+	/// Estimated transaction fee, in satoshis.
+	pub fee_sats: u64,
+}
+
 /// Metadata of a signed, persisted direct on-chain transaction ready for idempotent broadcast.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
@@ -192,6 +202,14 @@ impl OnchainPayment {
 		let send_amount =
 			OnchainSendAmount::ExactRetainingReserve { amount_sats, cur_anchor_reserve_sats };
 		self.wallet.send_to_address(address, send_amount, fee_rate, min_confirmations).await
+	}
+
+	fn retained_reserve_sats(&self, retain_reserves: bool) -> u64 {
+		if retain_reserves {
+			crate::total_anchor_channels_reserve_sats(&self.channel_manager, &self.config)
+		} else {
+			0
+		}
 	}
 }
 
@@ -444,13 +462,78 @@ impl OnchainPayment {
 			return Err(Error::NotRunning);
 		}
 
-		let cur_anchor_reserve_sats = if retain_reserves {
-			crate::total_anchor_channels_reserve_sats(&self.channel_manager, &self.config)
-		} else {
-			0
-		};
+		let cur_anchor_reserve_sats = self.retained_reserve_sats(retain_reserves);
 		let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
 		self.wallet.max_send_amount(
+			address,
+			retain_reserves,
+			cur_anchor_reserve_sats,
+			fee_rate_opt,
+			min_confirmations,
+		)
+	}
+
+	/// Returns the estimated fee, in satoshis, of sending `amount_sats` to `address`, without
+	/// broadcasting or modifying wallet state.
+	///
+	/// `retain_reserves` additionally requires the spendable balance, net of
+	/// [`BalanceDetails::total_anchor_channels_reserve_sats`], to cover the amount and fee, as
+	/// [`OnchainPayment::send_to_address`] does. `fee_rate` and `min_confirmations` have the same
+	/// meaning as there.
+	///
+	/// Coin selection may be randomized, so a later send can pay a different fee.
+	///
+	/// Fails with [`NodeError::NotRunning`] if the node is not running,
+	/// [`NodeError::InvalidAddress`] if `address` is for another network,
+	/// [`NodeError::InvalidFeeRate`] if the fee rate is below the relay floor,
+	/// [`NodeError::OnchainTxCreationFailed`] if the amount is dust, and
+	/// [`NodeError::InsufficientFunds`] if the available funds cannot cover the send.
+	///
+	/// [`BalanceDetails::total_anchor_channels_reserve_sats`]: crate::BalanceDetails::total_anchor_channels_reserve_sats
+	/// [`NodeError::NotRunning`]: crate::NodeError::NotRunning
+	/// [`NodeError::InvalidAddress`]: crate::NodeError::InvalidAddress
+	/// [`NodeError::InvalidFeeRate`]: crate::NodeError::InvalidFeeRate
+	/// [`NodeError::OnchainTxCreationFailed`]: crate::NodeError::OnchainTxCreationFailed
+	/// [`NodeError::InsufficientFunds`]: crate::NodeError::InsufficientFunds
+	pub fn estimate_send_fee(
+		&self, address: &bitcoin::Address, amount_sats: u64, retain_reserves: bool,
+		fee_rate: Option<FfiFeeRate>, min_confirmations: Option<u32>,
+	) -> Result<u64, Error> {
+		if !*self.is_running.read().expect("lock") {
+			return Err(Error::NotRunning);
+		}
+
+		let cur_anchor_reserve_sats = self.retained_reserve_sats(retain_reserves);
+		let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
+		self.wallet.estimate_send_fee(
+			address,
+			amount_sats,
+			retain_reserves,
+			cur_anchor_reserve_sats,
+			fee_rate_opt,
+			min_confirmations,
+		)
+	}
+
+	/// Returns the amount [`OnchainPayment::send_all_to_address`] would send to `address` with the
+	/// same arguments and the fee it would pay, both read from one view of the wallet, without
+	/// broadcasting or modifying wallet state.
+	///
+	/// Fails like [`OnchainPayment::max_send_amount`], and with
+	/// [`NodeError::InvalidFeeRate`] if the fee rate is below the relay floor.
+	///
+	/// [`NodeError::InvalidFeeRate`]: crate::NodeError::InvalidFeeRate
+	pub fn estimate_send_all(
+		&self, address: &bitcoin::Address, retain_reserves: bool, fee_rate: Option<FfiFeeRate>,
+		min_confirmations: Option<u32>,
+	) -> Result<OnchainSendEstimate, Error> {
+		if !*self.is_running.read().expect("lock") {
+			return Err(Error::NotRunning);
+		}
+
+		let cur_anchor_reserve_sats = self.retained_reserve_sats(retain_reserves);
+		let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
+		self.wallet.estimate_send_all(
 			address,
 			retain_reserves,
 			cur_anchor_reserve_sats,

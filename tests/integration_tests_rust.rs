@@ -4997,6 +4997,18 @@ async fn do_splice_out_max(is_funder: bool, fee_rate: Option<FeeRate>, bump_fee:
 	let before = node.list_channels().remove(0);
 	let balance_before = node.list_balances();
 
+	let estimate = node
+		.estimate_splice_out(
+			&before.user_channel_id,
+			peer.node_id(),
+			&address,
+			fee_rate.map(Into::into),
+			None,
+		)
+		.unwrap();
+	assert!(estimate.fee_sats > 0);
+	assert_eq!(estimate.amount_sats + estimate.fee_sats, before.next_splice_out_maximum_sat);
+
 	// A fee that consumes the available balance must fail before submitting a contribution.
 	assert_eq!(
 		node.splice_out_max(
@@ -5049,6 +5061,7 @@ async fn do_splice_out_max(is_funder: bool, fee_rate: Option<FeeRate>, bump_fee:
 	assert_eq!(tx.output.len(), 2);
 	let output = tx.output.iter().find(|o| o.script_pubkey == address.script_pubkey()).unwrap();
 	let output_sat = output.value.to_sat();
+	assert_eq!(output_sat, estimate.amount_sats);
 	assert!(output.value >= output.script_pubkey.minimal_non_dust());
 	let fee_sat =
 		before.channel_value_sats - tx.output.iter().map(|o| o.value.to_sat()).sum::<u64>();
@@ -16010,8 +16023,15 @@ async fn onchain_max_send_amount_matches_send_all_and_exact_send_bound() {
 		Err(NodeError::InsufficientFunds)
 	);
 
+	let estimate =
+		node_b.onchain_payment().estimate_send_all(&addr_a, true, Some(fee_rate), None).unwrap();
+	assert_eq!(estimate.amount_sats, max_sats);
 	let txid =
 		node_b.onchain_payment().send_all_to_address(&addr_a, true, Some(fee_rate), None).unwrap();
+	assert_eq!(
+		node_b.onchain_payment().tx_wallet_delta(&txid).unwrap().fee_sats,
+		Some(estimate.fee_sats)
+	);
 	wait_for_tx(&electrsd.client, txid).await;
 	let tx = electrsd.client.transaction_get(&txid).unwrap();
 	let paid_sats: Vec<u64> = tx
@@ -16042,10 +16062,18 @@ async fn onchain_max_send_amount_matches_send_all_and_exact_send_bound() {
 		),
 		Err(NodeError::InsufficientFunds)
 	);
+	let return_fee = node_a
+		.onchain_payment()
+		.estimate_send_fee(&return_addr, return_max, true, Some(fee_rate), None)
+		.unwrap();
 	let return_txid = node_a
 		.onchain_payment()
 		.send_to_address(&return_addr, return_max, Some(fee_rate), None)
 		.unwrap();
+	assert_eq!(
+		node_a.onchain_payment().tx_wallet_delta(&return_txid).unwrap().fee_sats,
+		Some(return_fee)
+	);
 	wait_for_tx(&electrsd.client, return_txid).await;
 	let return_tx = electrsd.client.transaction_get(&return_txid).unwrap();
 	let returned_sats: Vec<u64> = return_tx
@@ -16060,6 +16088,14 @@ async fn onchain_max_send_amount_matches_send_all_and_exact_send_bound() {
 	node_b.stop().unwrap();
 	assert_eq!(
 		node_b.onchain_payment().max_send_amount(&addr_a, true, Some(fee_rate), None),
+		Err(NodeError::NotRunning)
+	);
+	assert_eq!(
+		node_b.onchain_payment().estimate_send_all(&addr_a, true, Some(fee_rate), None),
+		Err(NodeError::NotRunning)
+	);
+	assert_eq!(
+		node_b.onchain_payment().estimate_send_fee(&addr_a, 10_000, true, Some(fee_rate), None),
 		Err(NodeError::NotRunning)
 	);
 }

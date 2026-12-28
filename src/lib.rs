@@ -200,8 +200,8 @@ use payment::{
 	PaymentDetailsPage, PaymentDirection, PaymentKind, PaymentRecord, SpontaneousPayment,
 };
 pub use payment::{
-	DirectBumpOutcome, OnchainOperationId, PreparedBroadcastOutcome, PreparedOnchainTx,
-	SpliceBumpOutcome, WalletTxDelta,
+	DirectBumpOutcome, OnchainOperationId, OnchainSendEstimate, PreparedBroadcastOutcome,
+	PreparedOnchainTx, SpliceBumpOutcome, WalletTxDelta,
 };
 #[cfg(feature = "unified-payments")]
 use payment::{HRNResolver, UnifiedPayment};
@@ -2864,7 +2864,7 @@ impl Node {
 			})
 	}
 
-	/// Must stay free of side effects: [`Node::max_splice_out_amount`] calls it as a query.
+	/// Must stay free of side effects: [`Node::estimate_splice_out`] calls it as a query.
 	fn build_splice_out(
 		&self, channel_details: &LdkChannelDetails, address: &Address,
 		splice_amount: FundingAmount, min_fee_rate: Option<bitcoin::FeeRate>,
@@ -2941,6 +2941,24 @@ impl Node {
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey, address: &Address,
 		min_fee_rate: Option<FfiFeeRate>, max_fee_rate: Option<FfiFeeRate>,
 	) -> Result<u64, Error> {
+		self.estimate_splice_out(
+			user_channel_id,
+			counterparty_node_id,
+			address,
+			min_fee_rate,
+			max_fee_rate,
+		)
+		.map(|estimate| estimate.amount_sats)
+	}
+
+	/// Returns the amount [`Node::max_splice_out_amount`] would return and the estimated fee of
+	/// that splice-out, both read from one view of the channel.
+	///
+	/// The arguments and errors are those of [`Node::max_splice_out_amount`].
+	pub fn estimate_splice_out(
+		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey, address: &Address,
+		min_fee_rate: Option<FfiFeeRate>, max_fee_rate: Option<FfiFeeRate>,
+	) -> Result<OnchainSendEstimate, Error> {
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -2952,7 +2970,10 @@ impl Node {
 			maybe_map_fee_rate_opt(min_fee_rate),
 			maybe_map_fee_rate_opt(max_fee_rate),
 		)?;
-		Ok(output.value.to_sat())
+		let amount_sats = output.value.to_sat();
+		// `max_splice_out_output` returns the channel's maximum less the fee.
+		let fee_sats = channel_details.next_splice_out_maximum_sat - amount_sats;
+		Ok(OnchainSendEstimate { amount_sats, fee_sats })
 	}
 
 	/// Fee-bumps the pending splice on a channel by replacing its in-flight funding transaction

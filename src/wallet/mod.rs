@@ -73,9 +73,9 @@ use crate::fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator
 use crate::logger::{log_debug, log_error, log_info, log_trace, log_warn, LdkLogger, Logger};
 use crate::payment::store::{Channel, ConfirmationStatus, PaymentDetailsUpdate};
 use crate::payment::{
-	DirectBumpOutcome, OnchainOperationId, OnchainTxStatus, PaymentDetails, PaymentDirection,
-	PaymentKind, PaymentStatus, PreparedBroadcastOutcome, PreparedOnchainTx, TransactionType,
-	UnspentOutput, WalletTxDelta,
+	DirectBumpOutcome, OnchainOperationId, OnchainSendEstimate, OnchainTxStatus, PaymentDetails,
+	PaymentDirection, PaymentKind, PaymentStatus, PreparedBroadcastOutcome, PreparedOnchainTx,
+	TransactionType, UnspentOutput, WalletTxDelta,
 };
 use crate::runtime::Runtime;
 use crate::tx_broadcaster::BroadcastPackage;
@@ -2965,6 +2965,97 @@ impl Wallet {
 		&self, address: &bitcoin::Address, retain_reserves: bool, cur_anchor_reserve_sats: u64,
 		fee_rate: Option<FeeRate>, min_confirmations: Option<u32>,
 	) -> Result<u64, Error> {
+		self.drain_estimate(
+			address,
+			retain_reserves,
+			cur_anchor_reserve_sats,
+			fee_rate,
+			min_confirmations,
+		)
+		.map(|estimate| estimate.amount_sats)
+	}
+
+	pub(crate) fn estimate_send_all(
+		&self, address: &bitcoin::Address, retain_reserves: bool, cur_anchor_reserve_sats: u64,
+		fee_rate: Option<FeeRate>, min_confirmations: Option<u32>,
+	) -> Result<OnchainSendEstimate, Error> {
+		self.parse_and_validate_address(address)?;
+		let fee_rate = self.resolve_onchain_fee_rate(fee_rate)?;
+		self.drain_estimate(
+			address,
+			retain_reserves,
+			cur_anchor_reserve_sats,
+			Some(fee_rate),
+			min_confirmations,
+		)
+	}
+
+	pub(crate) fn estimate_send_fee(
+		&self, address: &bitcoin::Address, amount_sats: u64, retain_reserves: bool,
+		cur_anchor_reserve_sats: u64, fee_rate: Option<FeeRate>, min_confirmations: Option<u32>,
+	) -> Result<u64, Error> {
+		self.parse_and_validate_address(address)?;
+		let fee_rate = self.resolve_onchain_fee_rate(fee_rate)?;
+
+		let mut locked_wallet = self.inner.lock().expect("lock");
+		// A fixed drain script keeps BDK from revealing a change address.
+		let change_script =
+			locked_wallet.peek_address(KeychainKind::Internal, 0).address.script_pubkey();
+		let unreported = self.unreported_round_outputs(&locked_wallet);
+		let mut tx_builder = locked_wallet.build_tx();
+		tx_builder
+			.add_recipient(address.script_pubkey(), Amount::from_sat(amount_sats))
+			.drain_to(change_script)
+			.fee_rate(fee_rate);
+		if let Some(min_confirms) = min_confirmations.filter(|&n| n > 0) {
+			tx_builder.exclude_below_confirmations(min_confirms);
+		}
+		unreported.into_iter().for_each(|outpoint| {
+			tx_builder.add_unspendable(outpoint);
+		});
+
+		let psbt = tx_builder.finish().map_err(|err| {
+			log_error!(self.logger, "Failed to create temporary transaction: {err}");
+			err
+		})?;
+		let fee_sats = locked_wallet
+			.calculate_fee(&psbt.unsigned_tx)
+			.map_err(|e| {
+				log_error!(self.logger, "Failed to calculate fee of temporary transaction: {e}");
+				e
+			})?
+			.to_sat();
+
+		if retain_reserves {
+			let (_, spendable_amount_sats) =
+				self.get_balances_inner(&locked_wallet, cur_anchor_reserve_sats)?;
+			if spendable_amount_sats < amount_sats.saturating_add(fee_sats) {
+				log_error!(
+					self.logger,
+					"Unable to estimate fee due to insufficient funds. Available: {spendable_amount_sats}sats, Required: {amount_sats}sats + {fee_sats}sats fee",
+				);
+				return Err(Error::InsufficientFunds);
+			}
+		}
+
+		Ok(fee_sats)
+	}
+
+	/// Resolves an on-chain payment fee rate, rejecting one below the relay floor.
+	fn resolve_onchain_fee_rate(&self, fee_rate: Option<FeeRate>) -> Result<FeeRate, Error> {
+		let fee_rate = fee_rate.unwrap_or_else(|| {
+			self.fee_estimator.estimate_fee_rate(ConfirmationTarget::OnchainPayment)
+		});
+		if fee_rate.to_sat_per_kwu() < FEERATE_FLOOR_SATS_PER_KW as u64 {
+			return Err(Error::InvalidFeeRate);
+		}
+		Ok(fee_rate)
+	}
+
+	fn drain_estimate(
+		&self, address: &bitcoin::Address, retain_reserves: bool, cur_anchor_reserve_sats: u64,
+		fee_rate: Option<FeeRate>, min_confirmations: Option<u32>,
+	) -> Result<OnchainSendEstimate, Error> {
 		self.parse_and_validate_address(address)?;
 
 		let fee_rate = fee_rate.unwrap_or_else(|| {
@@ -3021,7 +3112,15 @@ impl Wallet {
 			}
 		}
 
-		Ok(max_amount)
+		let fee_sats = locked_wallet
+			.calculate_fee(&tmp_psbt.unsigned_tx)
+			.map_err(|e| {
+				log_error!(self.logger, "Failed to calculate fee of temporary transaction: {e}");
+				e
+			})?
+			.to_sat();
+
+		Ok(OnchainSendEstimate { amount_sats: max_amount, fee_sats })
 	}
 
 	pub(crate) fn list_unspent(&self) -> Vec<UnspentOutput> {
@@ -16499,6 +16598,135 @@ mod tests {
 		let max_with_unconfirmed =
 			wallet.max_send_amount(&dest, false, 0, Some(low_rate), None).unwrap();
 		assert!(max_with_unconfirmed > max_low);
+		assert!(wallet.inner.lock().unwrap().staged().is_none());
+	}
+
+	#[tokio::test]
+	async fn estimate_send_fee_matches_prepare_and_leaves_wallet_unchanged() {
+		let dest_script = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([4; 20]));
+		let dest = Address::from_script(&dest_script, bitcoin::Network::Regtest).unwrap();
+		let mainnet_dest = Address::from_script(&dest_script, bitcoin::Network::Bitcoin).unwrap();
+		let rate = FeeRate::from_sat_per_vb(2).unwrap();
+		let low_rate = FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64 - 1);
+
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		let estimate = |amount_sats, retain_reserves, reserve_sats, min_confirmations| {
+			let result = wallet.estimate_send_fee(
+				&dest,
+				amount_sats,
+				retain_reserves,
+				reserve_sats,
+				Some(rate),
+				min_confirmations,
+			);
+			assert!(wallet.inner.lock().unwrap().staged().is_none());
+			result
+		};
+
+		assert_eq!(estimate(10_000, false, 0, None), Err(Error::InsufficientFunds));
+
+		insert_unconfirmed_tx(&wallet, wallet_paying_tx(&wallet, 1));
+		let _ = wallet.inner.lock().unwrap().take_staged();
+		assert_eq!(estimate(10_000, false, 0, Some(1)), Err(Error::InsufficientFunds));
+
+		fund_confirmed_wallet(&wallet, 2).await;
+		assert_eq!(
+			wallet.estimate_send_fee(&mainnet_dest, 10_000, false, 0, Some(rate), None),
+			Err(Error::InvalidAddress)
+		);
+		assert_eq!(
+			wallet.estimate_send_fee(&dest, 10_000, false, 0, Some(low_rate), None),
+			Err(Error::InvalidFeeRate)
+		);
+		assert_eq!(estimate(1, false, 0, Some(1)), Err(Error::OnchainTxCreationFailed));
+		assert_eq!(estimate(90_000, false, 0, Some(1)), Err(Error::InsufficientFunds));
+		// Needs both coins, and an untrusted unconfirmed one is not spendable balance.
+		assert!(estimate(100_000, false, 0, None).is_ok());
+		assert_eq!(estimate(100_000, true, 0, None), Err(Error::InsufficientFunds));
+		assert!(estimate(80_000, true, 0, Some(1)).is_ok());
+		assert_eq!(estimate(80_000, true, 25_000, Some(1)), Err(Error::InsufficientFunds));
+		assert!(estimate(80_000, false, 25_000, Some(1)).is_ok());
+	}
+
+	#[tokio::test]
+	async fn estimate_send_fee_matches_prepare_with_and_without_change() {
+		let dest_script = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([5; 20]));
+		let dest = Address::from_script(&dest_script, bitcoin::Network::Regtest).unwrap();
+		let rate = FeeRate::from_sat_per_vb(2).unwrap();
+
+		for with_change in [true, false] {
+			let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+			let wallet = new_test_wallet(store, false).await;
+			fund_confirmed_wallet(&wallet, 1).await;
+			let amount_sats = if with_change {
+				40_000
+			} else {
+				// Leaves less than dust over after the fee, so no change output is created.
+				wallet.max_send_amount(&dest, false, 0, Some(rate), None).unwrap() - 100
+			};
+
+			let fee_sats =
+				wallet.estimate_send_fee(&dest, amount_sats, true, 0, Some(rate), None).unwrap();
+			assert!(wallet.inner.lock().unwrap().staged().is_none());
+
+			let prepared = wallet
+				.prepare_send_to_address(
+					test_op_id(1, 0),
+					&dest,
+					exact_send(amount_sats),
+					Some(rate),
+					None,
+				)
+				.await
+				.unwrap();
+			assert_eq!(fee_sats, prepared.fee_sats);
+			let outputs =
+				wallet.inner.lock().unwrap().tx_graph().get_tx(prepared.txid).unwrap().output.len();
+			assert_eq!(outputs, if with_change { 2 } else { 1 });
+		}
+	}
+
+	#[tokio::test]
+	async fn estimate_send_all_returns_amount_and_fee_of_one_drain() {
+		let dest_script = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([6; 20]));
+		let dest = Address::from_script(&dest_script, bitcoin::Network::Regtest).unwrap();
+		let mainnet_dest = Address::from_script(&dest_script, bitcoin::Network::Bitcoin).unwrap();
+		let rate = FeeRate::from_sat_per_vb(2).unwrap();
+		let low_rate = FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64 - 1);
+
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		assert_eq!(
+			wallet.estimate_send_all(&dest, false, 0, Some(rate), None),
+			Err(Error::InsufficientFunds)
+		);
+
+		fund_confirmed_wallet(&wallet, 1).await;
+		assert_eq!(
+			wallet.estimate_send_all(&mainnet_dest, false, 0, Some(rate), None),
+			Err(Error::InvalidAddress)
+		);
+		assert_eq!(
+			wallet.estimate_send_all(&dest, false, 0, Some(low_rate), None),
+			Err(Error::InvalidFeeRate)
+		);
+		assert_eq!(
+			wallet.estimate_send_all(&dest, true, 90_000, Some(rate), None),
+			Err(Error::InsufficientFunds)
+		);
+
+		for (retain_reserves, reserve_sats) in [(false, 0), (true, 25_000)] {
+			let estimate = wallet
+				.estimate_send_all(&dest, retain_reserves, reserve_sats, Some(rate), None)
+				.unwrap();
+			assert_eq!(
+				wallet.max_send_amount(&dest, retain_reserves, reserve_sats, Some(rate), None),
+				Ok(estimate.amount_sats)
+			);
+			assert!(estimate.fee_sats > 0);
+			assert_eq!(estimate.amount_sats + estimate.fee_sats + reserve_sats, 90_000);
+		}
 		assert!(wallet.inner.lock().unwrap().staged().is_none());
 	}
 

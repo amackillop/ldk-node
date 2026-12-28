@@ -39,7 +39,7 @@ pub(crate) use hrn::HRNResolver;
 pub use inbound_hash_index::{InboundPaymentBatchItem, InboundPaymentLookup};
 pub(crate) use metadata::PaymentMetadata;
 pub use onchain::{
-	DirectBumpOutcome, OnchainOperationId, OnchainPayment, OnchainTxStatus,
+	DirectBumpOutcome, OnchainOperationId, OnchainPayment, OnchainSendEstimate, OnchainTxStatus,
 	PreparedBroadcastOutcome, PreparedOnchainTx, SpliceBumpOutcome, UnspentOutput, WalletTxDelta,
 };
 pub use spontaneous::SpontaneousPayment;
