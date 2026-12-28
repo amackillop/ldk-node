@@ -5,12 +5,14 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use bdk_chain::Merge;
-use bdk_wallet::{AsyncWalletPersister, ChangeSet};
+use bdk_wallet::{AsyncWalletPersister, ChangeSet, WalletEvent};
+use bitcoin::Txid;
 use lightning::impl_writeable_tlv_based;
 use lightning::util::persist::KVStore;
 use lightning::util::ser::{Readable, Writeable};
@@ -47,16 +49,39 @@ impl_writeable_tlv_based!(AddressPoolRecord, {
 	(0, indices, required_vec),
 });
 
+/// A sync the in-memory wallet has applied but whose events have yet to reach the payment store
+/// and the event queue.
+///
+/// `change_set` must not be staged before they have: a restart replays the events of a sync only
+/// while the persisted wallet does not contain it.
+pub(super) struct UnfinishedSync {
+	pub events: Vec<WalletEvent>,
+	/// The transactions to report, or `None` if the sync changed nothing.
+	pub txids: Option<Vec<Txid>>,
+	pub tip_height: u32,
+	/// Whether the sync may have confirmed transactions whose inputs are still locked.
+	pub unlock_confirmed: bool,
+	pub change_set: ChangeSet,
+}
+
 pub(crate) struct KVStoreWalletPersister {
 	latest_change_set: Option<ChangeSet>,
 	pending_change_set: ChangeSet,
+	/// In the order the wallet applied them, which is the order they must finish in.
+	pub(super) unfinished_syncs: VecDeque<UnfinishedSync>,
 	kv_store: Arc<DynStore>,
 	logger: Arc<Logger>,
 }
 
 impl KVStoreWalletPersister {
 	pub(crate) fn new(kv_store: Arc<DynStore>, logger: Arc<Logger>) -> Self {
-		Self { latest_change_set: None, pending_change_set: ChangeSet::default(), kv_store, logger }
+		Self {
+			latest_change_set: None,
+			pending_change_set: ChangeSet::default(),
+			unfinished_syncs: VecDeque::new(),
+			kv_store,
+			logger,
+		}
 	}
 
 	async fn initialize_inner(&mut self) -> Result<ChangeSet, std::io::Error> {
@@ -236,6 +261,17 @@ impl KVStoreWalletPersister {
 	/// Whether a change set is pending, staged or kept from a failed persist.
 	pub(super) fn has_pending(&self) -> bool {
 		!self.pending_change_set.is_empty()
+	}
+
+	/// Queues a sync the in-memory wallet has just applied. Must be called under the wallet lock
+	/// its change set was taken under, so that no abort can drop the change set in between.
+	pub(super) fn push_unfinished_sync(&mut self, sync: UnfinishedSync) {
+		self.unfinished_syncs.push_back(sync);
+	}
+
+	/// Whether the in-memory wallet is ahead of the persisted one by a sync that has yet to finish.
+	pub(super) fn has_unfinished_sync(&self) -> bool {
+		!self.unfinished_syncs.is_empty()
 	}
 
 	/// Persists the pending change set, retaining it for retry on failure.

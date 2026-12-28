@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bdk_chain::spk_client::{FullScanRequest, SyncRequest};
-use bdk_chain::{ChainPosition, TxUpdate};
+use bdk_chain::{ChainPosition, Merge, TxUpdate};
 use bdk_wallet::descriptor::ExtendedDescriptor;
 use bdk_wallet::error::{BuildFeeBumpError, CreateTxError};
 use bdk_wallet::signer::SignersContainer;
@@ -58,7 +58,7 @@ use lightning::util::wallet_utils::{
 };
 use lightning_invoice::RawBolt11Invoice;
 use payment_stores::{PaymentStores, PaymentStoresGuard};
-use persist::KVStoreWalletPersister;
+use persist::{KVStoreWalletPersister, UnfinishedSync};
 
 use crate::config::{
 	Config, ADDRESS_POOL_SIZE, CHANNEL_TX_FACTS_MAX_RECORDS, CHANNEL_TX_FACTS_PRUNE_PAGES_PER_TIP,
@@ -578,7 +578,7 @@ impl Wallet {
 				latest.push(tx);
 			}
 		}
-		let (applied, events, change_set) = {
+		let (applied, events, tip_height, change_set) = {
 			let mut locked_wallet = self.inner.lock().expect("lock");
 			let unseen: Vec<Transaction> = latest
 				.into_iter()
@@ -598,7 +598,8 @@ impl Wallet {
 				.lock()
 				.expect("lock")
 				.extend(applied.iter().map(|(txid, _)| *txid));
-			(applied, events, locked_wallet.take_staged().unwrap_or_default())
+			let tip_height = locked_wallet.latest_checkpoint().height();
+			(applied, events, tip_height, locked_wallet.take_staged().unwrap_or_default())
 		};
 		for (txid, _) in &applied {
 			log_debug!(self.logger, "Applied broadcast funding round {} to the wallet", txid);
@@ -611,7 +612,7 @@ impl Wallet {
 		};
 		// The wallet is written first, as for a send.
 		let recorded = match locked_persister.persist_changeset(change_set).await {
-			Ok(()) => self.update_payment_store(events).await.map_err(|e| {
+			Ok(()) => self.update_payment_store(events, tip_height).await.map_err(|e| {
 				log_error!(self.logger, "Failed to update payment store: {}", e);
 			}),
 			Err(e) => Err(log_error!(self.logger, "Failed to persist wallet: {}", e)),
@@ -893,50 +894,90 @@ impl Wallet {
 		let update: Update = update.into();
 		let reported: Vec<Txid> = update.tx_update.seen_ats.iter().map(|(txid, _)| *txid).collect();
 		let mut locked_persister = self.persister.lock().await;
+		self.drain_unfinished_syncs(&mut locked_persister).await?;
 		let pending_sends = self.pending_send_txids().await?;
-		let (events, tip_height) = {
+		{
 			let mut locked_wallet = self.inner.lock().expect("lock");
+			if let Some(staged) = locked_wallet.take_staged() {
+				locked_persister.stage(staged);
+			}
 			let applied = locked_wallet.events_helper(|wallet| {
 				wallet.apply_update(update)?;
 				Self::restore_evicted_sends(wallet, &pending_sends);
 				Ok::<_, bdk_chain::local_chain::CannotConnectError>(())
 			});
-			match applied {
-				Ok(events) => {
-					self.drop_unreported(&locked_wallet, reported);
-					(events, locked_wallet.latest_checkpoint().height())
-				},
-				Err(e) => {
-					log_error!(self.logger, "Sync failed due to chain connection error: {}", e);
-					return Err(Error::WalletOperationFailed);
-				},
-			}
-		};
-		let txids = synced_event_txids(&events);
-		let (synced_txs, settled_ids) = self.update_payment_store(events).await.map_err(|e| {
-			log_error!(self.logger, "Failed to update payment store: {}", e);
-			Error::PersistenceFailed
-		})?;
-		let synced = onchain_wallet_synced(txids, &synced_txs, tip_height);
-		self.report_sync(synced).await.map_err(|e| {
-			log_error!(self.logger, "Failed to raise the on-chain sync event: {}", e);
-			Error::PersistenceFailed
-		})?;
-
-		let change_set = {
-			let mut locked_wallet = self.inner.lock().expect("lock");
-			let owned = self.owned_outpoints();
-			Self::unlock_confirmed_spends(&mut locked_wallet, owned.as_ref());
-			locked_wallet.take_staged().unwrap_or_default()
-		};
-		locked_persister.persist_changeset(change_set).await.map_err(|e| {
-			log_error!(self.logger, "Failed to persist wallet: {}", e);
-			Error::PersistenceFailed
-		})?;
-		for id in settled_ids {
-			self.remove_entry_of_settled_payment(id).await;
+			let events = applied.map_err(|e| {
+				log_error!(self.logger, "Sync failed due to chain connection error: {}", e);
+				Error::WalletOperationFailed
+			})?;
+			self.drop_unreported(&locked_wallet, reported);
+			locked_persister.push_unfinished_sync(UnfinishedSync {
+				txids: synced_event_txids(&events),
+				events,
+				tip_height: locked_wallet.latest_checkpoint().height(),
+				unlock_confirmed: true,
+				change_set: locked_wallet.take_staged().unwrap_or_default(),
+			});
 		}
-		self.wake_retirement();
+		self.drain_unfinished_syncs(&mut locked_persister).await
+	}
+
+	/// Finishes the queued syncs in the order the wallet applied them: brings the payment store up
+	/// to date, reports the sync, and then persists the wallet. Stops at the first failure.
+	///
+	/// A sync stays queued until both stores have it, so a failure or an abort before then leaves
+	/// it for the next call to repeat. An abort while it is being reported may report it twice.
+	/// Once dequeued its change set is staged, so a failed wallet write repeats that write alone.
+	async fn drain_unfinished_syncs(
+		&self, locked_persister: &mut KVStoreWalletPersister,
+	) -> Result<(), Error> {
+		while let Some(sync) = locked_persister.unfinished_syncs.front() {
+			let (txids, tip_height) = (sync.txids.clone(), sync.tip_height);
+			let events = sync.events.clone();
+			let (synced_txs, settled_ids) =
+				self.update_payment_store(events, tip_height).await.map_err(|e| {
+					log_error!(self.logger, "Failed to update payment store: {}", e);
+					Error::PersistenceFailed
+				})?;
+			let synced = onchain_wallet_synced(txids, &synced_txs, tip_height);
+			self.report_sync(synced).await.map_err(|e| {
+				log_error!(self.logger, "Failed to raise the on-chain sync event: {}", e);
+				Error::PersistenceFailed
+			})?;
+
+			// No await between dequeuing the sync and staging its change set, or an abort there
+			// would lose it.
+			let mut sync = locked_persister.unfinished_syncs.pop_front().expect("front exists");
+			// The live graph includes every queued sync, so unlocking before the last of them
+			// would free coins whose confirmed spend is not persisted.
+			if sync.unlock_confirmed
+				&& !locked_persister.unfinished_syncs.iter().any(|queued| queued.unlock_confirmed)
+			{
+				let mut locked_wallet = self.inner.lock().expect("lock");
+				let owned = self.owned_outpoints();
+				Self::unlock_confirmed_spends(&mut locked_wallet, owned.as_ref());
+				if let Some(staged) = locked_wallet.take_staged() {
+					sync.change_set.merge(staged);
+				}
+			}
+			locked_persister.stage(sync.change_set);
+			locked_persister.persist_staged().await.map_err(|e| {
+				log_error!(self.logger, "Failed to persist wallet: {}", e);
+				Error::PersistenceFailed
+			})?;
+			for id in settled_ids {
+				self.remove_entry_of_settled_payment(id).await;
+			}
+			self.wake_retirement();
+		}
+		// A dequeued sync whose wallet write failed is only staged.
+		if locked_persister.has_pending() {
+			locked_persister.persist_staged().await.map_err(|e| {
+				log_error!(self.logger, "Failed to persist wallet: {}", e);
+				Error::PersistenceFailed
+			})?;
+			self.wake_retirement();
+		}
 		Ok(())
 	}
 
@@ -1080,12 +1121,12 @@ impl Wallet {
 	pub(crate) async fn apply_mempool_txs(
 		&self, unconfirmed_txs: Vec<(Transaction, u64)>, evicted_txids: Vec<(Txid, u64)>,
 	) -> Result<(), Error> {
+		let mut locked_persister = self.persister.lock().await;
 		if unconfirmed_txs.is_empty() && evicted_txids.is_empty() {
-			return Ok(());
+			return self.drain_unfinished_syncs(&mut locked_persister).await;
 		}
 
 		let reported: Vec<Txid> = unconfirmed_txs.iter().map(|(tx, _)| tx.compute_txid()).collect();
-		let mut locked_persister = self.persister.lock().await;
 		// An eviction cannot apply without the sends it might have to return. The unconfirmed
 		// transactions still do, as the mempool poll emits each only once.
 		let (pending_sends, evicted_txids, pending_read) = if evicted_txids.is_empty() {
@@ -1096,8 +1137,11 @@ impl Wallet {
 				Err(e) => (Vec::new(), Vec::new(), Err(e)),
 			}
 		};
-		let (events, tip_height) = {
+		if !(unconfirmed_txs.is_empty() && evicted_txids.is_empty()) {
 			let mut locked_wallet = self.inner.lock().expect("lock");
+			if let Some(staged) = locked_wallet.take_staged() {
+				locked_persister.stage(staged);
+			}
 			let events = locked_wallet
 				.events_helper(|wallet| -> Result<(), std::convert::Infallible> {
 					wallet.apply_unconfirmed_txs(unconfirmed_txs);
@@ -1107,29 +1151,15 @@ impl Wallet {
 				})
 				.expect("applying mempool updates cannot fail");
 			self.drop_unreported(&locked_wallet, reported);
-			(events, locked_wallet.latest_checkpoint().height())
-		};
-
-		let txids = synced_event_txids(&events);
-		let (synced_txs, settled_ids) = self.update_payment_store(events).await.map_err(|e| {
-			log_error!(self.logger, "Failed to update payment store: {}", e);
-			Error::PersistenceFailed
-		})?;
-		let synced = onchain_wallet_synced(txids, &synced_txs, tip_height);
-		self.report_sync(synced).await.map_err(|e| {
-			log_error!(self.logger, "Failed to raise the on-chain sync event: {}", e);
-			Error::PersistenceFailed
-		})?;
-
-		let change_set = self.inner.lock().expect("lock").take_staged().unwrap_or_default();
-		locked_persister.persist_changeset(change_set).await.map_err(|e| {
-			log_error!(self.logger, "Failed to persist wallet: {}", e);
-			Error::PersistenceFailed
-		})?;
-		for id in settled_ids {
-			self.remove_entry_of_settled_payment(id).await;
+			locked_persister.push_unfinished_sync(UnfinishedSync {
+				txids: synced_event_txids(&events),
+				events,
+				tip_height: locked_wallet.latest_checkpoint().height(),
+				unlock_confirmed: false,
+				change_set: locked_wallet.take_staged().unwrap_or_default(),
+			});
 		}
-		self.wake_retirement();
+		self.drain_unfinished_syncs(&mut locked_persister).await?;
 
 		pending_read
 	}
@@ -1138,8 +1168,9 @@ impl Wallet {
 	/// found settled, whose entries the caller must remove with
 	/// [`Self::remove_entry_of_settled_payment`] only once the change set behind `events` is
 	/// persisted: a replay of `events` resolves a replacement's payment through its entry.
+	/// `tip_height` is the wallet's tip when `events` were raised, which may since have moved.
 	async fn update_payment_store(
-		&self, mut events: Vec<WalletEvent>,
+		&self, mut events: Vec<WalletEvent>, tip_height: u32,
 	) -> Result<(HashMap<Txid, OnchainSyncedTx>, Vec<PaymentId>), Error> {
 		let mut synced_txs = HashMap::new();
 		let mut settled_ids = Vec::new();
@@ -1170,9 +1201,8 @@ impl Wallet {
 		for event in events {
 			match event {
 				WalletEvent::TxConfirmed { txid, tx, block_time, .. } => {
-					let cur_height = self.inner.lock().expect("lock").latest_checkpoint().height();
 					let confirmation_height = block_time.block_id.height;
-					let payment_status = if cur_height >= confirmation_height + ANTI_REORG_DELAY - 1
+					let payment_status = if tip_height >= confirmation_height + ANTI_REORG_DELAY - 1
 					{
 						PaymentStatus::Succeeded
 					} else {
@@ -3696,19 +3726,20 @@ impl Wallet {
 					.arm(FailStopOperation::PreparedOnchainTxPersist, op_id.payment_id);
 				let persist_res: Result<(), lightning::io::Error> = async {
 					if need_bdk_apply {
-						let (events, change_set) = {
+						let (events, tip_height, change_set) = {
 							let mut locked_wallet = self.inner.lock().expect("lock");
 							let seen_at = Self::next_seen_at(&locked_wallet, tx);
 							let events =
 								locked_wallet.apply_unconfirmed_txs_events([(tx.clone(), seen_at)]);
-							(events, locked_wallet.take_staged().unwrap_or_default())
+							let tip_height = locked_wallet.latest_checkpoint().height();
+							(events, tip_height, locked_wallet.take_staged().unwrap_or_default())
 						};
 						locked_persister
 							.persist_changeset(change_set)
 							.await
 							.map_err(lightning::io::Error::from)?;
 						let (_, settled_ids) =
-							self.update_payment_store(events).await.map_err(to_io)?;
+							self.update_payment_store(events, tip_height).await.map_err(to_io)?;
 						for id in settled_ids {
 							self.remove_entry_of_settled_payment(id).await;
 						}
@@ -4406,7 +4437,7 @@ impl Wallet {
 
 		let mut locked_persister = self.persister.lock().await;
 		self.input_owners.fail_stop().admit()?;
-		let (tx, seen_at, events, change_set) = {
+		let (tx, seen_at, events, tip_height, change_set) = {
 			let mut locked_wallet = self.inner.lock().expect("lock");
 			let (tx, _, _) = self.build_and_sign_send_tx(
 				&mut locked_wallet,
@@ -4419,7 +4450,8 @@ impl Wallet {
 			// nothing built before then spends the same inputs.
 			let seen_at = Self::next_seen_at(&locked_wallet, &tx);
 			let events = locked_wallet.apply_unconfirmed_txs_events([(tx.clone(), seen_at)]);
-			(tx, seen_at, events, locked_wallet.take_staged().unwrap_or_default())
+			let tip_height = locked_wallet.latest_checkpoint().height();
+			(tx, seen_at, events, tip_height, locked_wallet.take_staged().unwrap_or_default())
 		};
 		let txid = tx.compute_txid();
 		// The wallet is written first: a crash in between then leaves a transaction the next sync
@@ -4429,7 +4461,7 @@ impl Wallet {
 				log_error!(self.logger, "Failed to persist wallet: {}", e);
 				Error::PersistenceFailed
 			})?;
-			self.update_payment_store(events).await.map_err(|e| {
+			self.update_payment_store(events, tip_height).await.map_err(|e| {
 				log_error!(self.logger, "Failed to update payment store: {}", e);
 				Error::PersistenceFailed
 			})
@@ -6481,8 +6513,11 @@ impl Listen for Wallet {
 	fn block_connected(&self, block: &bitcoin::Block, height: u32) {
 		self.runtime.block_on(async {
 			let mut locked_persister = self.persister.lock().await;
-			let (events, tip_height) = {
+			{
 				let mut locked_wallet = self.inner.lock().expect("lock");
+				if let Some(staged) = locked_wallet.take_staged() {
+					locked_persister.stage(staged);
+				}
 
 				let pre_checkpoint = locked_wallet.latest_checkpoint();
 				if pre_checkpoint.height() != height - 1
@@ -6518,7 +6553,13 @@ impl Listen for Wallet {
 				match locked_wallet.apply_block_events(block, height) {
 					Ok(events) => {
 						self.drop_unreported(&locked_wallet, std::iter::empty());
-						(events, locked_wallet.latest_checkpoint().height())
+						locked_persister.push_unfinished_sync(UnfinishedSync {
+							txids: synced_event_txids(&events),
+							events,
+							tip_height: locked_wallet.latest_checkpoint().height(),
+							unlock_confirmed: true,
+							change_set: locked_wallet.take_staged().unwrap_or_default(),
+						});
 					},
 					Err(e) => {
 						log_error!(
@@ -6529,36 +6570,16 @@ impl Listen for Wallet {
 						return;
 					},
 				}
-			};
-
-			let txids = synced_event_txids(&events);
-			let (synced_txs, settled_ids) = match self.update_payment_store(events).await {
-				Ok(updated) => updated,
-				Err(e) => {
-					log_error!(self.logger, "Failed to update payment store: {}", e);
-					return;
-				},
-			};
-			let synced = onchain_wallet_synced(txids, &synced_txs, tip_height);
-			if let Err(e) = self.report_sync(synced).await {
-				log_error!(self.logger, "Failed to raise the on-chain sync event: {}", e);
-				return;
 			}
 
-			let change_set = {
-				let mut locked_wallet = self.inner.lock().expect("lock");
-				let owned = self.owned_outpoints();
-				Self::unlock_confirmed_spends(&mut locked_wallet, owned.as_ref());
-				locked_wallet.take_staged().unwrap_or_default()
-			};
-			if let Err(e) = locked_persister.persist_changeset(change_set).await {
-				log_error!(self.logger, "Failed to persist on-chain wallet: {}", e);
-				return;
+			if let Err(e) = self.drain_unfinished_syncs(&mut locked_persister).await {
+				log_error!(
+					self.logger,
+					"Failed to finish syncing the on-chain wallet to height {}, the next sync tries again: {}",
+					height,
+					e
+				);
 			}
-			for id in settled_ids {
-				self.remove_entry_of_settled_payment(id).await;
-			}
-			self.wake_retirement();
 		});
 	}
 
@@ -7156,8 +7177,14 @@ mod tests {
 	async fn new_test_wallet_stopping_on(
 		store: Arc<DynStore>, load_existing: bool, fail_stop: Arc<FailStopCell>,
 	) -> Arc<Wallet> {
+		new_test_wallet_with_config(store, load_existing, fail_stop, Config::default()).await
+	}
+
+	/// Like [`new_test_wallet_stopping_on`], with `config` on regtest.
+	async fn new_test_wallet_with_config(
+		store: Arc<DynStore>, load_existing: bool, fail_stop: Arc<FailStopCell>, mut config: Config,
+	) -> Arc<Wallet> {
 		let logger = Arc::new(Logger::new_log_facade());
-		let mut config = Config::default();
 		config.network = Network::Regtest;
 		let config = Arc::new(config);
 
@@ -8467,7 +8494,7 @@ mod tests {
 			tx: Arc::new(tx.clone()),
 			old_block_time: None,
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 	}
 
 	/// Records the payment wallet sync creates for `tx` without the wallet taking the transaction
@@ -8479,7 +8506,7 @@ mod tests {
 			tx: Arc::new(tx.clone()),
 			old_block_time: None,
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 	}
 
 	/// Signs a splice round and lets wallet sync observe its transaction, as the node does: the
@@ -8926,7 +8953,10 @@ mod tests {
 			block_time: confirmed_block_time(confirmation_height),
 			old_block_time: None,
 		};
-		let (_, settled_ids) = wallet.update_payment_store(vec![event]).await.unwrap();
+		let (_, settled_ids) = wallet
+			.update_payment_store(vec![event], wallet.latest_checkpoint_height())
+			.await
+			.unwrap();
 		remove_settled_entries(&wallet, settled_ids, &[id]).await;
 
 		let payment = record_of(&wallet, &id).await.expect("record");
@@ -9048,7 +9078,7 @@ mod tests {
 			block_time: confirmed_block_time(confirmation_height),
 			old_block_time: None,
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 		let payment = record_of(&wallet, &id).await.expect("record");
 		assert!(matches!(
 			payment.kind,
@@ -9724,7 +9754,7 @@ mod tests {
 			block_time: confirmed_block_time(100),
 			old_block_time: None,
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 
 		let payments = wallet.payment_stores.payment_store().list_page(None).await.unwrap().objects;
 		assert_eq!(payments.len(), 1);
@@ -9792,7 +9822,7 @@ mod tests {
 			block_time: confirmed_block_time(100),
 			old_block_time: None,
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 
 		let payments = wallet.payment_stores.payment_store().list_page(None).await.unwrap().objects;
 		assert_eq!(payments.len(), 1);
@@ -9863,7 +9893,7 @@ mod tests {
 			block_time: confirmed_block_time(100),
 			old_block_time: None,
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 
 		let payments = wallet.payment_stores.payment_store().list_page(None).await.unwrap().objects;
 		assert_eq!(payments.len(), 1);
@@ -9957,7 +9987,7 @@ mod tests {
 			block_time: confirmed_block_time(100),
 			old_block_time: None,
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 
 		let payments = wallet.payment_stores.payment_store().list_page(None).await.unwrap().objects;
 		assert_eq!(payments.len(), 1);
@@ -10002,7 +10032,7 @@ mod tests {
 			block_time: confirmed_block_time(105),
 			old_block_time: None,
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 		let payment = record_of(&wallet, &id).await.expect("payment");
 		assert!(matches!(
 			payment.kind,
@@ -10223,11 +10253,14 @@ mod tests {
 		let deposit_v1_txid = deposit_v1.compute_txid();
 		insert_unconfirmed_tx(&wallet, (*deposit_v1).clone());
 		let (synced, _) = wallet
-			.update_payment_store(vec![WalletEvent::TxUnconfirmed {
-				txid: deposit_v1_txid,
-				tx: Arc::clone(&deposit_v1),
-				old_block_time: None,
-			}])
+			.update_payment_store(
+				vec![WalletEvent::TxUnconfirmed {
+					txid: deposit_v1_txid,
+					tx: Arc::clone(&deposit_v1),
+					old_block_time: None,
+				}],
+				wallet.latest_checkpoint_height(),
+			)
 			.await
 			.unwrap();
 		assert_eq!(
@@ -10255,19 +10288,25 @@ mod tests {
 		// entry left for the caller to remove, yet still reports its classification in `synced`.
 		insert_confirmed_tx(&wallet, tx_paying(99).as_ref().clone(), 10);
 		let (synced, _) = wallet
-			.update_payment_store(vec![
-				WalletEvent::TxReplaced {
-					txid: deposit_v1_txid,
-					tx: deposit_v1,
-					conflicts: vec![(1, deposit_v2_txid)],
-				},
-				WalletEvent::TxConfirmed {
-					txid: deposit_v2_txid,
-					tx: Arc::clone(&deposit_v2),
-					block_time: ConfirmationBlockTime { block_id: tip(1), confirmation_time: 100 },
-					old_block_time: None,
-				},
-			])
+			.update_payment_store(
+				vec![
+					WalletEvent::TxReplaced {
+						txid: deposit_v1_txid,
+						tx: deposit_v1,
+						conflicts: vec![(1, deposit_v2_txid)],
+					},
+					WalletEvent::TxConfirmed {
+						txid: deposit_v2_txid,
+						tx: Arc::clone(&deposit_v2),
+						block_time: ConfirmationBlockTime {
+							block_id: tip(1),
+							confirmation_time: 100,
+						},
+						old_block_time: None,
+					},
+				],
+				wallet.latest_checkpoint_height(),
+			)
 			.await
 			.unwrap();
 		assert_eq!(
@@ -10311,11 +10350,14 @@ mod tests {
 		let send_txid = send_tx.compute_txid();
 		insert_unconfirmed_tx(&wallet, (*send_tx).clone());
 		let (synced, _) = wallet
-			.update_payment_store(vec![WalletEvent::TxUnconfirmed {
-				txid: send_txid,
-				tx: send_tx,
-				old_block_time: None,
-			}])
+			.update_payment_store(
+				vec![WalletEvent::TxUnconfirmed {
+					txid: send_txid,
+					tx: send_tx,
+					old_block_time: None,
+				}],
+				wallet.latest_checkpoint_height(),
+			)
 			.await
 			.unwrap();
 		assert_eq!(
@@ -10359,11 +10401,14 @@ mod tests {
 		let close_txid = close_tx.compute_txid();
 		insert_unconfirmed_tx(&wallet, (*close_tx).clone());
 		let (synced, _) = wallet
-			.update_payment_store(vec![WalletEvent::TxUnconfirmed {
-				txid: close_txid,
-				tx: close_tx,
-				old_block_time: None,
-			}])
+			.update_payment_store(
+				vec![WalletEvent::TxUnconfirmed {
+					txid: close_txid,
+					tx: close_tx,
+					old_block_time: None,
+				}],
+				wallet.latest_checkpoint_height(),
+			)
 			.await
 			.unwrap();
 		assert_eq!(
@@ -10405,11 +10450,14 @@ mod tests {
 		let sweep_txid = sweep_tx.compute_txid();
 		insert_unconfirmed_tx(&wallet, (*sweep_tx).clone());
 		let (synced, _) = wallet
-			.update_payment_store(vec![WalletEvent::TxUnconfirmed {
-				txid: sweep_txid,
-				tx: sweep_tx,
-				old_block_time: None,
-			}])
+			.update_payment_store(
+				vec![WalletEvent::TxUnconfirmed {
+					txid: sweep_txid,
+					tx: sweep_tx,
+					old_block_time: None,
+				}],
+				wallet.latest_checkpoint_height(),
+			)
 			.await
 			.unwrap();
 		assert_eq!(
@@ -10458,11 +10506,14 @@ mod tests {
 
 		insert_unconfirmed_tx(&wallet, (*claim_tx).clone());
 		let (synced, _) = wallet
-			.update_payment_store(vec![WalletEvent::TxUnconfirmed {
-				txid: claim_txid,
-				tx: claim_tx,
-				old_block_time: None,
-			}])
+			.update_payment_store(
+				vec![WalletEvent::TxUnconfirmed {
+					txid: claim_txid,
+					tx: claim_tx,
+					old_block_time: None,
+				}],
+				wallet.latest_checkpoint_height(),
+			)
 			.await
 			.unwrap();
 		assert_eq!(
@@ -10806,7 +10857,10 @@ mod tests {
 		let block_id =
 			|height| BlockId { height, hash: bitcoin::BlockHash::from_byte_array([7u8; 32]) };
 		let event = WalletEvent::ChainTipChanged { old_tip: block_id(9), new_tip: block_id(10) };
-		let (_, settled_ids) = wallet.update_payment_store(vec![event]).await.unwrap();
+		let (_, settled_ids) = wallet
+			.update_payment_store(vec![event], wallet.latest_checkpoint_height())
+			.await
+			.unwrap();
 		remove_settled_entries(&wallet, settled_ids, &[payment_id]).await;
 
 		let payment = record_of(&wallet, &payment_id).await.unwrap();
@@ -10857,7 +10911,7 @@ mod tests {
 		let block_id =
 			|height| BlockId { height, hash: bitcoin::BlockHash::from_byte_array([7u8; 32]) };
 		let event = WalletEvent::ChainTipChanged { old_tip: block_id(9), new_tip: block_id(10) };
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 
 		let payment = record_of(&wallet, &payment_id).await.unwrap();
 		assert_eq!(
@@ -10905,7 +10959,10 @@ mod tests {
 			old_block_time: Some(confirmed_block_time(height)),
 		};
 		insert_confirmed_tx(&wallet, tx.clone(), height);
-		assert!(wallet.update_payment_store(vec![confirmed.clone()]).await.is_ok());
+		assert!(wallet
+			.update_payment_store(vec![confirmed.clone()], wallet.latest_checkpoint_height())
+			.await
+			.is_ok());
 		let record = record_of(&wallet, &id).await.expect("record");
 		assert_eq!(record.status, PaymentStatus::Pending);
 		assert!(matches!(
@@ -10913,7 +10970,10 @@ mod tests {
 			PaymentKind::Onchain { status: ConfirmationStatus::Confirmed { .. }, .. }
 		));
 
-		assert!(wallet.update_payment_store(vec![unconfirmed.clone()]).await.is_ok());
+		assert!(wallet
+			.update_payment_store(vec![unconfirmed.clone()], wallet.latest_checkpoint_height())
+			.await
+			.is_ok());
 		let record = record_of(&wallet, &id).await.expect("record");
 		assert_eq!(record.status, PaymentStatus::Pending);
 		assert!(matches!(
@@ -10921,7 +10981,10 @@ mod tests {
 			PaymentKind::Onchain { status: ConfirmationStatus::Unconfirmed, .. }
 		));
 
-		assert!(wallet.update_payment_store(vec![confirmed]).await.is_ok());
+		assert!(wallet
+			.update_payment_store(vec![confirmed], wallet.latest_checkpoint_height())
+			.await
+			.is_ok());
 		assert_eq!(fail_store.failed_writes.load(Ordering::Acquire), 0);
 		let block_id =
 			|height| BlockId { height, hash: bitcoin::BlockHash::from_byte_array([7u8; 32]) };
@@ -10929,13 +10992,19 @@ mod tests {
 			old_tip: block_id(height),
 			new_tip: block_id(height + ANTI_REORG_DELAY - 1),
 		};
-		let (_, settled_ids) = wallet.update_payment_store(vec![tip]).await.unwrap();
+		let (_, settled_ids) = wallet
+			.update_payment_store(vec![tip], wallet.latest_checkpoint_height())
+			.await
+			.unwrap();
 		remove_settled_entries(&wallet, settled_ids, &[id]).await;
 		assert_eq!(record_of(&wallet, &id).await.expect("record").status, PaymentStatus::Succeeded);
 		assert!(entry_of(&wallet, &id).await.is_none());
 
 		fail_store.fail_writes.store(false, Ordering::Release);
-		wallet.update_payment_store(vec![unconfirmed]).await.unwrap();
+		wallet
+			.update_payment_store(vec![unconfirmed], wallet.latest_checkpoint_height())
+			.await
+			.unwrap();
 		assert_eq!(record_of(&wallet, &id).await.expect("record").status, PaymentStatus::Pending);
 		assert!(entry_of(&wallet, &id).await.is_some(), "a reorged-out payment is tracked again");
 	}
@@ -10990,7 +11059,7 @@ mod tests {
 		let block_id =
 			|height| BlockId { height, hash: bitcoin::BlockHash::from_byte_array([7u8; 32]) };
 		let tip = WalletEvent::ChainTipChanged { old_tip: block_id(5), new_tip: block_id(6) };
-		wallet.update_payment_store(vec![tip]).await.unwrap();
+		wallet.update_payment_store(vec![tip], wallet.latest_checkpoint_height()).await.unwrap();
 
 		assert!(matches!(
 			record_of(&wallet, &id).await.expect("record").kind,
@@ -11084,7 +11153,10 @@ mod tests {
 		let block_id =
 			|height| BlockId { height, hash: bitcoin::BlockHash::from_byte_array([7u8; 32]) };
 		let tip = WalletEvent::ChainTipChanged { old_tip: block_id(5), new_tip: block_id(6) };
-		let (_, settled_ids) = wallet.update_payment_store(vec![tip]).await.unwrap();
+		let (_, settled_ids) = wallet
+			.update_payment_store(vec![tip], wallet.latest_checkpoint_height())
+			.await
+			.unwrap();
 		remove_settled_entries(&wallet, settled_ids, &[id]).await;
 
 		assert_eq!(record_of(&wallet, &id).await.expect("record").status, PaymentStatus::Succeeded);
@@ -11131,7 +11203,10 @@ mod tests {
 			old_tip: block_id(100),
 			new_tip: block_id(100 + ANTI_REORG_DELAY - 1),
 		};
-		let (_, settled_ids) = restarted.update_payment_store(vec![tip]).await.unwrap();
+		let (_, settled_ids) = restarted
+			.update_payment_store(vec![tip], restarted.latest_checkpoint_height())
+			.await
+			.unwrap();
 		remove_settled_entries(&restarted, settled_ids, &[readable.id]).await;
 		fail_store.fail_reads.store(false, Ordering::Release);
 
@@ -11233,7 +11308,7 @@ mod tests {
 			tx: Arc::new(dummy_tx()),
 			conflicts: vec![(0, conflicting_txid)],
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 		assert!(record_of(&wallet, &payment_id).await.is_none());
 	}
 
@@ -11286,7 +11361,7 @@ mod tests {
 				old_block_time: None,
 			},
 		];
-		wallet.update_payment_store(events).await.unwrap();
+		wallet.update_payment_store(events, wallet.latest_checkpoint_height()).await.unwrap();
 
 		assert!(
 			record_of(&wallet, &payment_id).await.is_none(),
@@ -11392,7 +11467,7 @@ mod tests {
 			block_time: confirmed_block_time(5),
 			old_block_time: None,
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 
 		let funding = record_of(&wallet, &payment_id).await.unwrap();
 		match &funding.kind {
@@ -11514,7 +11589,10 @@ mod tests {
 				block_time: confirmed_block_time(5),
 				old_block_time: None,
 			};
-			wallet.update_payment_store(vec![event]).await.unwrap();
+			wallet
+				.update_payment_store(vec![event], wallet.latest_checkpoint_height())
+				.await
+				.unwrap();
 
 			let funding = record_of(&wallet, &payment_id).await.unwrap();
 			match &funding.kind {
@@ -11592,7 +11670,7 @@ mod tests {
 			old_tip: block_id(9),
 			new_tip: block_id(5 + ANTI_REORG_DELAY - 1),
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 
 		let payment = record_of(&wallet, &payment_id).await.unwrap();
 		assert_eq!(payment.status, PaymentStatus::Failed);
@@ -11665,7 +11743,7 @@ mod tests {
 			old_tip: block_id(9),
 			new_tip: block_id(5 + ANTI_REORG_DELAY - 1),
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 
 		let payment = record_of(&wallet, &payment_id).await.unwrap();
 		assert_eq!(payment.status, PaymentStatus::Pending, "the evicted round can still confirm");
@@ -11681,7 +11759,7 @@ mod tests {
 			old_tip: block_id(5 + ANTI_REORG_DELAY - 1),
 			new_tip: block_id(6 + ANTI_REORG_DELAY - 1),
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 
 		let payment = record_of(&wallet, &payment_id).await.unwrap();
 		assert_eq!(payment.status, PaymentStatus::Failed);
@@ -11740,7 +11818,7 @@ mod tests {
 			old_tip: block_id(9),
 			new_tip: block_id(5 + ANTI_REORG_DELAY - 1),
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 
 		let payment = record_of(&wallet, &payment_id).await.unwrap();
 		assert_eq!(payment.status, PaymentStatus::Pending, "the unseen round can still confirm");
@@ -11756,7 +11834,7 @@ mod tests {
 			old_tip: block_id(5 + ANTI_REORG_DELAY - 1),
 			new_tip: block_id(6 + ANTI_REORG_DELAY - 1),
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 
 		let payment = record_of(&wallet, &payment_id).await.unwrap();
 		assert_eq!(payment.status, PaymentStatus::Failed);
@@ -11808,7 +11886,7 @@ mod tests {
 			old_tip: block_id(9),
 			new_tip: block_id(5 + ANTI_REORG_DELAY - 1),
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 
 		// The first round confirms.
 		insert_confirmed_tx(&wallet, first_tx.clone(), 6);
@@ -11818,7 +11896,7 @@ mod tests {
 			block_time: confirmed_block_time(6),
 			old_block_time: None,
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 
 		let payment = record_of(&wallet, &payment_id).await.unwrap();
 		assert_eq!(payment.status, PaymentStatus::Pending);
@@ -11887,7 +11965,7 @@ mod tests {
 			old_tip: block_id(9),
 			new_tip: block_id(5 + ANTI_REORG_DELAY - 1),
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 
 		let payment = record_of(&wallet, &payment_id).await.unwrap();
 		assert_eq!(payment.status, PaymentStatus::Pending);
@@ -11930,7 +12008,7 @@ mod tests {
 			old_tip: block_id(9),
 			new_tip: block_id(5 + ANTI_REORG_DELAY - 2),
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 
 		let payment = record_of(&wallet, &payment_id).await.unwrap();
 		assert_eq!(payment.status, PaymentStatus::Pending);
@@ -11983,7 +12061,7 @@ mod tests {
 			old_tip: block_id(9),
 			new_tip: block_id(5 + ANTI_REORG_DELAY - 1),
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 
 		let payment = record_of(&wallet, &payment_id).await.unwrap();
 		assert_eq!(payment.status, PaymentStatus::Pending);
@@ -12035,7 +12113,10 @@ mod tests {
 			old_tip: block_id(9),
 			new_tip: block_id(5 + ANTI_REORG_DELAY - 1),
 		};
-		let (_, settled_ids) = wallet.update_payment_store(vec![event]).await.unwrap();
+		let (_, settled_ids) = wallet
+			.update_payment_store(vec![event], wallet.latest_checkpoint_height())
+			.await
+			.unwrap();
 		remove_settled_entries(&wallet, settled_ids, &[payment_id]).await;
 
 		let payment = record_of(&wallet, &payment_id).await.unwrap();
@@ -12097,7 +12178,8 @@ mod tests {
 			},
 		];
 		// Both the replacement and the tip pass find the payment settled.
-		let (_, settled_ids) = wallet.update_payment_store(events).await.unwrap();
+		let (_, settled_ids) =
+			wallet.update_payment_store(events, wallet.latest_checkpoint_height()).await.unwrap();
 		remove_settled_entries(&wallet, settled_ids, &[payment_id, payment_id]).await;
 
 		let payment = record_of(&wallet, &payment_id).await.unwrap();
@@ -12122,7 +12204,7 @@ mod tests {
 		let txid = tx.compute_txid();
 		let reads_before = counting_store.reads(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE);
 		let event = WalletEvent::TxUnconfirmed { txid, tx: Arc::new(tx), old_block_time: None };
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 		let reads = counting_store.reads(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE) - reads_before;
 
 		let payment_id = PaymentId(txid.to_byte_array());
@@ -12145,7 +12227,7 @@ mod tests {
 			tx.input.iter().map(|input| input.previous_output.txid).collect();
 		let reads_before = counting_store.reads(CHANNEL_TX_FACTS_PERSISTENCE_PRIMARY_NAMESPACE);
 		let event = WalletEvent::TxUnconfirmed { txid, tx: Arc::new(tx), old_block_time: None };
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 		let reads =
 			counting_store.reads(CHANNEL_TX_FACTS_PERSISTENCE_PRIMARY_NAMESPACE) - reads_before;
 
@@ -12183,14 +12265,19 @@ mod tests {
 		let unconfirmed =
 			WalletEvent::TxUnconfirmed { txid, tx: Arc::new(tx.clone()), old_block_time: None };
 		fail_store.fail_reads.store(true, Ordering::Release);
-		let result = restarted.update_payment_store(vec![unconfirmed.clone()]).await;
+		let result = restarted
+			.update_payment_store(vec![unconfirmed.clone()], restarted.latest_checkpoint_height())
+			.await;
 		fail_store.fail_reads.store(false, Ordering::Release);
 		assert!(matches!(result, Err(Error::PersistenceFailed)), "{:?}", result);
 		assert!(record_of(&restarted, &id).await.is_none());
 		assert!(record_of(&restarted, &txid_id).await.is_none());
 
 		// With the reads back the record is written from the round's facts.
-		restarted.update_payment_store(vec![unconfirmed]).await.unwrap();
+		restarted
+			.update_payment_store(vec![unconfirmed], restarted.latest_checkpoint_height())
+			.await
+			.unwrap();
 		let recorded = record_of(&restarted, &id).await.expect("record");
 		assert_eq!(recorded.amount_msat, Some(500_300_000));
 
@@ -12204,7 +12291,9 @@ mod tests {
 			old_block_time: None,
 		};
 		fail_store.fail_reads.store(true, Ordering::Release);
-		let result = reloaded.update_payment_store(vec![confirmed]).await;
+		let result = reloaded
+			.update_payment_store(vec![confirmed], reloaded.latest_checkpoint_height())
+			.await;
 		fail_store.fail_reads.store(false, Ordering::Release);
 		assert!(result.is_ok(), "{:?}", result);
 		let payment = record_of(&reloaded, &id).await.expect("record");
@@ -12242,7 +12331,7 @@ mod tests {
 		// r1 reappears in the mempool after the failure...
 		let event =
 			WalletEvent::TxUnconfirmed { txid: r1, tx: Arc::new(dummy_tx()), old_block_time: None };
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 
 		let payment = record_of(&wallet, &payment_id).await.unwrap();
 		assert_eq!(payment.status, PaymentStatus::Failed, "the record must not resurrect");
@@ -12257,7 +12346,7 @@ mod tests {
 			block_time: confirmed_block_time(5),
 			old_block_time: None,
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 
 		let payment = record_of(&wallet, &payment_id).await.unwrap();
 		assert_eq!(payment.status, PaymentStatus::Failed, "the record must not resurrect");
@@ -12292,7 +12381,7 @@ mod tests {
 
 		let event =
 			WalletEvent::TxUnconfirmed { txid: r1, tx: Arc::new(dummy_tx()), old_block_time: None };
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 
 		let payment = record_of(&wallet, &settled_id).await.unwrap();
 		assert_eq!(payment.status, PaymentStatus::Failed, "the settled record must not resurrect");
@@ -12338,7 +12427,7 @@ mod tests {
 			old_tip: block_id(9),
 			new_tip: block_id(5 + ANTI_REORG_DELAY - 1),
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 
 		let payment = record_of(&wallet, &payment_id).await.unwrap();
 		assert_eq!(payment.status, PaymentStatus::Failed);
@@ -12688,7 +12777,7 @@ mod tests {
 			block_time: confirmed_block_time(confirmation_height),
 			old_block_time: None,
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 		let duplicate_id = PaymentId(counterparty_txid.to_byte_array());
 		assert_ne!(duplicate_id, id);
 		assert!(record_of(&wallet, &duplicate_id).await.is_some());
@@ -12767,7 +12856,10 @@ mod tests {
 			tx: Arc::new(counterparty_tx.clone()),
 			conflicts: vec![(0, txid)],
 		};
-		wallet.update_payment_store(vec![replaced]).await.unwrap();
+		wallet
+			.update_payment_store(vec![replaced], wallet.latest_checkpoint_height())
+			.await
+			.unwrap();
 		assert!(wallet
 			.payment_stores
 			.payment_store()
@@ -12786,7 +12878,7 @@ mod tests {
 			block_time: confirmed_block_time(confirmation_height),
 			old_block_time: None,
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 		let payments = wallet.payment_stores.payment_store().list_page(None).await.unwrap().objects;
 		assert_eq!(payments.len(), 1, "{:?}", payments);
 		assert_eq!(payments[0].id, id);
@@ -12910,7 +13002,7 @@ mod tests {
 				old_block_time: None,
 			},
 		];
-		wallet.update_payment_store(events).await.unwrap();
+		wallet.update_payment_store(events, wallet.latest_checkpoint_height()).await.unwrap();
 		let duplicate_id = PaymentId(first_txid.to_byte_array());
 		assert_ne!(duplicate_id, id);
 		let duplicate = record_of(&wallet, &duplicate_id)
@@ -13632,7 +13724,7 @@ mod tests {
 			tx: Arc::new(dummy_tx()),
 			old_block_time: None,
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 		let payment = record_of(&wallet, &id).await.unwrap();
 		assert!(
 			matches!(payment.kind, PaymentKind::Onchain { txid, .. } if txid == counterparty_txid)
@@ -13673,7 +13765,7 @@ mod tests {
 			tx: Arc::new(dummy_tx()),
 			old_block_time: None,
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 		let payment = record_of(&wallet, &id).await.unwrap();
 		assert!(
 			matches!(payment.kind, PaymentKind::Onchain { txid, .. } if txid == counterparty_txid)
@@ -14166,7 +14258,7 @@ mod tests {
 
 		let event =
 			WalletEvent::TxUnconfirmed { txid, tx: Arc::new(tx.clone()), old_block_time: None };
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 
 		// The reported share identifies the funding payment the transaction belongs to, so the
 		// record is filed under that payment rather than under the transaction's own id.
@@ -14261,7 +14353,8 @@ mod tests {
 
 		fail_store.fail_reads.store(true, Ordering::Release);
 		for event in [unconfirmed(), confirmed_at(tip_height), confirmed_at(confirmation_height)] {
-			let result = wallet.update_payment_store(vec![event]).await;
+			let result =
+				wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await;
 			assert!(matches!(result, Err(Error::PersistenceFailed)), "{:?}", result);
 			assert!(
 				record_of(&wallet, &payment_id).await.is_none(),
@@ -14272,7 +14365,13 @@ mod tests {
 		// The replay with the reads back records the transaction as the channel reported it,
 		// under the funding payment the report identifies.
 		fail_store.fail_reads.store(false, Ordering::Release);
-		wallet.update_payment_store(vec![confirmed_at(confirmation_height)]).await.unwrap();
+		wallet
+			.update_payment_store(
+				vec![confirmed_at(confirmation_height)],
+				wallet.latest_checkpoint_height(),
+			)
+			.await
+			.unwrap();
 		assert!(record_of(&wallet, &payment_id).await.is_none());
 		let payment = record_of(&wallet, &figures.funding_payment_id).await.expect("record");
 		assert_eq!(payment.status, PaymentStatus::Succeeded);
@@ -14313,14 +14412,20 @@ mod tests {
 			block_time: confirmed_block_time(5),
 			old_block_time: None,
 		};
-		wallet.update_payment_store(vec![confirmed]).await.unwrap();
+		wallet
+			.update_payment_store(vec![confirmed], wallet.latest_checkpoint_height())
+			.await
+			.unwrap();
 		let block_id =
 			|height| BlockId { height, hash: bitcoin::BlockHash::from_byte_array([7u8; 32]) };
 		let graduated = WalletEvent::ChainTipChanged {
 			old_tip: block_id(5),
 			new_tip: block_id(5 + ANTI_REORG_DELAY - 1),
 		};
-		wallet.update_payment_store(vec![graduated]).await.unwrap();
+		wallet
+			.update_payment_store(vec![graduated], wallet.latest_checkpoint_height())
+			.await
+			.unwrap();
 
 		let payment_id = PaymentId(claim_txid.to_byte_array());
 		let unclassified =
@@ -14386,7 +14491,7 @@ mod tests {
 		insert_unconfirmed_tx(wallet, spend.clone());
 		let seen =
 			WalletEvent::TxUnconfirmed { txid, tx: Arc::new(spend.clone()), old_block_time: None };
-		wallet.update_payment_store(vec![seen]).await.unwrap();
+		wallet.update_payment_store(vec![seen], wallet.latest_checkpoint_height()).await.unwrap();
 
 		let payment_id = PaymentId(txid.to_byte_array());
 		let recorded = record_of(&wallet, &payment_id).await.unwrap();
@@ -14565,7 +14670,7 @@ mod tests {
 			tx: Arc::new(sweep.clone()),
 			old_block_time: None,
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 
 		let payment_id = PaymentId(sweep_txid.to_byte_array());
 		let unclassified =
@@ -14589,7 +14694,7 @@ mod tests {
 		let block_id =
 			|height| BlockId { height, hash: bitcoin::BlockHash::from_byte_array([7u8; 32]) };
 		let event = WalletEvent::ChainTipChanged { old_tip: block_id(1), new_tip: block_id(2) };
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 
 		let classified = record_of(&wallet, &payment_id).await.expect("the record stays");
 		match classified.kind {
@@ -14819,7 +14924,7 @@ mod tests {
 			old_tip: block_id_at(height - 1),
 			new_tip: block_id_at(height),
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
 	}
 
 	/// A chain tip far enough past both the age cap and the burial of the spend above.
@@ -15274,11 +15379,14 @@ mod tests {
 		let close_txid = close.compute_txid();
 		insert_unconfirmed_tx(&wallet, close.clone());
 		wallet
-			.update_payment_store(vec![WalletEvent::TxUnconfirmed {
-				txid: close_txid,
-				tx: Arc::new(close),
-				old_block_time: None,
-			}])
+			.update_payment_store(
+				vec![WalletEvent::TxUnconfirmed {
+					txid: close_txid,
+					tx: Arc::new(close),
+					old_block_time: None,
+				}],
+				wallet.latest_checkpoint_height(),
+			)
 			.await
 			.unwrap();
 		let payment = wallet
@@ -15339,11 +15447,14 @@ mod tests {
 		let close_txid = close.compute_txid();
 		insert_unconfirmed_tx(&wallet, close.clone());
 		wallet
-			.update_payment_store(vec![WalletEvent::TxUnconfirmed {
-				txid: close_txid,
-				tx: Arc::new(close),
-				old_block_time: None,
-			}])
+			.update_payment_store(
+				vec![WalletEvent::TxUnconfirmed {
+					txid: close_txid,
+					tx: Arc::new(close),
+					old_block_time: None,
+				}],
+				wallet.latest_checkpoint_height(),
+			)
 			.await
 			.unwrap();
 		let payment = wallet
@@ -19813,6 +19924,21 @@ mod tests {
 		gate_writes: Arc<AtomicBool>,
 		write_entered: Arc<tokio::sync::Notify>,
 		release: Arc<tokio::sync::Notify>,
+		/// Whether a gated write fails once released.
+		fail_released: Arc<AtomicBool>,
+	}
+
+	impl NamespaceGatedStore {
+		fn new(gated_namespace: &str) -> Self {
+			Self {
+				inner: Arc::new(InMemoryStore::new()),
+				gated_namespace: gated_namespace.to_string(),
+				gate_writes: Arc::new(AtomicBool::new(false)),
+				write_entered: Arc::new(tokio::sync::Notify::new()),
+				release: Arc::new(tokio::sync::Notify::new()),
+				fail_released: Arc::new(AtomicBool::new(false)),
+			}
+		}
 	}
 
 	impl KVStore for NamespaceGatedStore {
@@ -19830,6 +19956,7 @@ mod tests {
 				&& primary_namespace == self.gated_namespace;
 			let write_entered = Arc::clone(&self.write_entered);
 			let release = Arc::clone(&self.release);
+			let fail_released = Arc::clone(&self.fail_released);
 			let primary_namespace = primary_namespace.to_string();
 			let secondary_namespace = secondary_namespace.to_string();
 			let key = key.to_string();
@@ -19837,6 +19964,9 @@ mod tests {
 				if should_gate {
 					write_entered.notify_one();
 					release.notified().await;
+					if fail_released.load(Ordering::Acquire) {
+						return Err(io::Error::new(io::ErrorKind::Other, "writes disabled"));
+					}
 				}
 				KVStore::write(&*inner, &primary_namespace, &secondary_namespace, &key, buf).await
 			}
@@ -19872,13 +20002,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn prepare_persist_cancellation_fail_stops_with_cancelled() {
-		let gated = NamespaceGatedStore {
-			inner: Arc::new(InMemoryStore::new()),
-			gated_namespace: crate::io::BDK_WALLET_TX_GRAPH_PRIMARY_NAMESPACE.to_string(),
-			gate_writes: Arc::new(AtomicBool::new(false)),
-			write_entered: Arc::new(tokio::sync::Notify::new()),
-			release: Arc::new(tokio::sync::Notify::new()),
-		};
+		let gated = NamespaceGatedStore::new(crate::io::BDK_WALLET_TX_GRAPH_PRIMARY_NAMESPACE);
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(gated.clone()));
 		let (cell, _woken) = FailStopCell::new(None);
 		let wallet =
@@ -19902,6 +20026,375 @@ mod tests {
 		assert_eq!(stop.operation, FailStopOperation::PreparedOnchainTxPersist);
 		assert_eq!(stop.record, FailStopRecord::Payment(op_id.payment_id));
 		assert_eq!(stop.cause, crate::FailStopCause::Cancelled);
+	}
+
+	/// Like [`new_test_wallet`], raising [`Event::OnchainWalletSynced`] on the returned queue.
+	async fn new_reporting_wallet(
+		store: &Arc<DynStore>,
+	) -> (Arc<Wallet>, Arc<EventQueue<Arc<Logger>>>) {
+		let config = Config { emit_onchain_wallet_synced_events: true, ..Default::default() };
+		let fail_stop = FailStopCell::new(None).0;
+		let wallet = new_test_wallet_with_config(Arc::clone(store), false, fail_stop, config).await;
+		let queue = attach_event_queue(store, &wallet);
+		(wallet, queue)
+	}
+
+	/// The tip heights of the queued sync events, oldest first, which it takes off the queue.
+	async fn take_synced_heights(queue: &EventQueue<Arc<Logger>>) -> Vec<u32> {
+		let mut heights = Vec::new();
+		while let Some(event) = queue.next_event() {
+			let Event::OnchainWalletSynced { tip_height, .. } = event else {
+				panic!("not a sync event: {:?}", event);
+			};
+			heights.push(tip_height);
+			queue.event_handled().await.unwrap();
+		}
+		heights
+	}
+
+	/// The update of a sync that finds `tx` confirmed in the block after the wallet's tip, with the
+	/// chain extended by `depth` blocks in total.
+	fn confirming_update(wallet: &Wallet, tx: &Transaction, depth: u32) -> Update {
+		let tip = wallet.inner.lock().unwrap().latest_checkpoint();
+		let block_id = block_id_at(tip.height() + 1);
+		let chain = (block_id.height..block_id.height + depth)
+			.fold(tip, |tip, height| tip.insert(block_id_at(height)));
+		let mut tx_update = TxUpdate::default();
+		tx_update.txs = vec![Arc::new(tx.clone())];
+		let anchor = ConfirmationBlockTime { block_id, confirmation_time: 100 };
+		tx_update.anchors = [(anchor, tx.compute_txid())].into();
+		Update { tx_update, chain: Some(chain), ..Default::default() }
+	}
+
+	/// Connects a block with `txdata` on top of the wallet's tip, as the bitcoind listener does.
+	fn connect_next_block(wallet: &Wallet, txdata: Vec<Transaction>) {
+		let tip = wallet.inner.lock().unwrap().latest_checkpoint().block_id();
+		connect_block_on(wallet, tip, tip.height, txdata);
+	}
+
+	/// Connects a block with `txdata` on top of `parent`, returning the block's own id.
+	fn connect_block_on(
+		wallet: &Wallet, parent: BlockId, nonce: u32, txdata: Vec<Transaction>,
+	) -> BlockId {
+		let header = bitcoin::block::Header {
+			version: bitcoin::block::Version::TWO,
+			prev_blockhash: parent.hash,
+			merkle_root: bitcoin::TxMerkleNode::all_zeros(),
+			time: 100,
+			bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
+			nonce,
+		};
+		let height = parent.height + 1;
+		wallet.block_connected(&bitcoin::Block { header, txdata }, height);
+		BlockId { height, hash: header.block_hash() }
+	}
+
+	/// A queued confirmation that a later queued block reorged out must be judged at the depth it
+	/// had then, or the payment settles on blocks that never buried it.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_queued_confirmation_is_judged_at_its_own_tip() {
+		let fail_store = FailSwitchStore::failing_only(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE);
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+		let wallet = new_test_wallet(store, false).await;
+		let coin = fund_confirmed_wallet(&wallet, 0x74).await;
+		let coin = OutPoint::new(coin.compute_txid(), 0);
+		let original = sign_wallet_inputs(&wallet, tx_spending(&wallet, coin));
+		let replacement = sign_wallet_inputs(&wallet, tx_spending(&wallet, coin));
+		let replacement_txid = replacement.compute_txid();
+		let id = PaymentId(original.compute_txid().to_byte_array());
+		let replacement_id = PaymentId(replacement_txid.to_byte_array());
+		for (tx, seen_at) in [(original, 100), (replacement.clone(), 200)] {
+			let mut tx_update = TxUpdate::default();
+			tx_update.seen_ats = [(tx.compute_txid(), seen_at)].into();
+			tx_update.txs = vec![Arc::new(tx)];
+			wallet.apply_update(Update { tx_update, ..Default::default() }).await.unwrap();
+		}
+		let fork_point = wallet.inner.lock().unwrap().latest_checkpoint().block_id();
+
+		fail_store.fail_writes.store(true, Ordering::Release);
+		connect_next_block(&wallet, vec![replacement]);
+		let mut tip = connect_block_on(&wallet, fork_point, 0xff, Vec::new());
+		while tip.height < fork_point.height + 1 + ANTI_REORG_DELAY {
+			tip = connect_block_on(&wallet, tip, tip.height, Vec::new());
+		}
+		fail_store.fail_writes.store(false, Ordering::Release);
+		wallet.drain_unfinished_syncs(&mut *wallet.persister.lock().await).await.unwrap();
+
+		let record = record_of(&wallet, &id).await.expect("record");
+		assert_eq!(record.status, PaymentStatus::Pending);
+		assert!(matches!(
+			record.kind,
+			PaymentKind::Onchain { txid, status: ConfirmationStatus::Unconfirmed, .. }
+				if txid == replacement_txid
+		));
+		assert!(record_of(&wallet, &replacement_id).await.is_none());
+		assert!(entry_of(&wallet, &id).await.is_some());
+	}
+
+	async fn unfinished_sync_count(wallet: &Wallet) -> usize {
+		wallet.persister.lock().await.unfinished_syncs.len()
+	}
+
+	/// An unrelated wallet write must not persist the chain of a sync the payment store lacks, as a
+	/// restart then never replays the sync's events.
+	#[tokio::test]
+	async fn an_unrelated_write_does_not_persist_an_unfinished_sync() {
+		let fail_store = FailSwitchStore::failing_only(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE);
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		fund_confirmed_wallet(&wallet, 0x71).await;
+		let incoming = wallet_paying_tx(&wallet, 0x72);
+		let id = PaymentId(incoming.compute_txid().to_byte_array());
+
+		fail_store.fail_writes.store(true, Ordering::Release);
+		assert_eq!(
+			wallet.apply_update(confirming_update(&wallet, &incoming, 1)).await,
+			Err(Error::PersistenceFailed)
+		);
+		assert_eq!(wallet.latest_checkpoint_height(), 2);
+		let outpoint = OutPoint::new(Txid::from_byte_array([0x73; 32]), 0);
+		let txout = TxOut { value: Amount::from_sat(70_000), script_pubkey: ScriptBuf::new() };
+		wallet.insert_spendable_txouts(vec![(outpoint, txout.clone())]).await;
+		fail_store.fail_writes.store(false, Ordering::Release);
+
+		let reloaded = new_test_wallet(store, true).await;
+		assert_eq!(reloaded.latest_checkpoint_height(), 1);
+		assert_eq!(
+			reloaded.inner.lock().unwrap().tx_graph().get_txout(outpoint),
+			Some(&txout),
+			"the unrelated write must go through"
+		);
+		assert!(record_of(&reloaded, &id).await.is_none());
+
+		reloaded.apply_update(confirming_update(&reloaded, &incoming, 1)).await.unwrap();
+		assert!(record_of(&reloaded, &id).await.is_some(), "the replay must record the payment");
+	}
+
+	/// A retirement that waited for the persister while a sync failed finds the chain deep enough in
+	/// memory, but may not act on a depth a restart would not find.
+	#[tokio::test]
+	async fn a_retirement_waiting_out_a_failing_sync_retires_nothing() {
+		let gated = NamespaceGatedStore::new(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE);
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(gated.clone()));
+		let wallet = new_test_wallet(store, false).await;
+		owner_coin(&wallet, 1, 1);
+		let open = test_funding_tx(&wallet, 50_000).await.unwrap();
+		let inputs = spent_outpoints(&open);
+		let owned: HashSet<OutPoint> = inputs.iter().copied().collect();
+
+		gated.gate_writes.store(true, Ordering::Release);
+		gated.fail_released.store(true, Ordering::Release);
+		{
+			let sync = wallet.apply_update(confirming_update(&wallet, &open, ANTI_REORG_DELAY));
+			tokio::pin!(sync);
+			tokio::select! {
+				_ = &mut sync => panic!("the sync should park on the payment write"),
+				_ = gated.write_entered.notified() => {},
+			}
+			let retirement = wallet.retire_owners();
+			tokio::pin!(retirement);
+			tokio::select! {
+				biased;
+				_ = &mut retirement => panic!("the retirement should wait for the persister"),
+				_ = std::future::ready(()) => {},
+			}
+			gated.release.notify_one();
+			assert_eq!(sync.await, Err(Error::PersistenceFailed));
+			assert_eq!(retirement.await, Ok(()));
+		}
+		assert_eq!(wallet.owned_outpoints(), Some(owned));
+		assert!(all_locked(&wallet, &inputs));
+
+		gated.gate_writes.store(false, Ordering::Release);
+		wallet.apply_update(Update::default()).await.unwrap();
+		wallet.retire_owners().await.unwrap();
+		assert_eq!(wallet.owned_outpoints(), Some(HashSet::new()));
+		assert!(none_locked(&wallet, &inputs));
+	}
+
+	/// The start sweep reads the same depth, and a node stopped amid a failing sync keeps the
+	/// unfinished sync when it is started again.
+	#[tokio::test]
+	async fn a_start_sweep_keeps_every_lock_while_a_sync_is_unfinished() {
+		let fail_store = FailSwitchStore::failing_only(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE);
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+		let wallet = new_test_wallet(store, false).await;
+		stub_funding_view(&wallet, LdkView::default());
+		owner_coin(&wallet, 1, 1);
+		let open = test_funding_tx(&wallet, 50_000).await.unwrap();
+		let inputs = spent_outpoints(&open);
+
+		fail_store.fail_writes.store(true, Ordering::Release);
+		assert_eq!(
+			wallet.apply_update(confirming_update(&wallet, &open, ANTI_REORG_DELAY)).await,
+			Err(Error::PersistenceFailed)
+		);
+		wallet.sweep_locks_at_start().await.unwrap();
+		assert_eq!(wallet.owned_outpoints(), Some(inputs.iter().copied().collect()));
+		assert!(all_locked(&wallet, &inputs));
+
+		fail_store.fail_writes.store(false, Ordering::Release);
+		wallet.apply_update(Update::default()).await.unwrap();
+		wallet.sweep_locks_at_start().await.unwrap();
+		assert!(none_locked(&wallet, &inputs));
+	}
+
+	/// Blocks keep connecting while the payment store fails, as a skipped block would leave the next
+	/// one without its parent, and finish in order once it recovers.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn blocks_connected_during_a_store_fault_finish_in_order() {
+		let fail_store = FailSwitchStore::failing_only(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE);
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+		let (wallet, queue) = new_reporting_wallet(&store).await;
+		fund_confirmed_wallet(&wallet, 0x71).await;
+		let incoming = [0x72, 0x73].map(|byte| wallet_paying_tx(&wallet, byte));
+		let ids = incoming.each_ref().map(|tx| PaymentId(tx.compute_txid().to_byte_array()));
+
+		fail_store.fail_writes.store(true, Ordering::Release);
+		for tx in incoming {
+			connect_next_block(&wallet, vec![tx]);
+		}
+		assert_eq!(wallet.latest_checkpoint_height(), 3);
+		assert_eq!(unfinished_sync_count(&wallet).await, 2);
+		assert_eq!(take_synced_heights(&queue).await, Vec::<u32>::new());
+
+		fail_store.fail_writes.store(false, Ordering::Release);
+		connect_next_block(&wallet, Vec::new());
+		assert_eq!(unfinished_sync_count(&wallet).await, 0);
+		assert_eq!(take_synced_heights(&queue).await, vec![2, 3, 4]);
+		for id in &ids {
+			assert!(record_of(&wallet, id).await.is_some());
+		}
+		let reloaded = new_test_wallet(store, true).await;
+		assert_eq!(reloaded.latest_checkpoint_height(), 4);
+	}
+
+	/// Shutdown aborts a sync at any await. Whether it was writing the payment or the event, the
+	/// next sync finishes it, transaction included.
+	#[tokio::test]
+	async fn an_aborted_sync_is_finished_by_the_next_one() {
+		for namespace in [
+			PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+			crate::io::EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
+		] {
+			let gated = NamespaceGatedStore::new(namespace);
+			let store: Arc<DynStore> = Arc::new(DynStoreWrapper(gated.clone()));
+			let (wallet, queue) = new_reporting_wallet(&store).await;
+			fund_confirmed_wallet(&wallet, 0x71).await;
+			let incoming = wallet_paying_tx(&wallet, 0x72);
+			let txid = incoming.compute_txid();
+
+			gated.gate_writes.store(true, Ordering::Release);
+			{
+				let sync = wallet.apply_update(confirming_update(&wallet, &incoming, 1));
+				tokio::pin!(sync);
+				tokio::select! {
+					_ = &mut sync => panic!("the sync should park on the gated write"),
+					_ = gated.write_entered.notified() => {},
+				}
+			}
+			assert_eq!(unfinished_sync_count(&wallet).await, 1);
+
+			gated.gate_writes.store(false, Ordering::Release);
+			wallet.apply_update(Update::default()).await.unwrap();
+			assert_eq!(unfinished_sync_count(&wallet).await, 0);
+			assert_eq!(take_synced_heights(&queue).await, vec![2]);
+			assert!(record_of(&wallet, &PaymentId(txid.to_byte_array())).await.is_some());
+
+			let reloaded = new_test_wallet(store, true).await;
+			assert_eq!(reloaded.latest_checkpoint_height(), 2);
+			assert!(is_in_wallet_view(&reloaded, txid));
+		}
+	}
+
+	/// A sync whose wallet write fails was already reported, so the retry repeats the write alone.
+	#[tokio::test]
+	async fn a_failed_wallet_write_does_not_report_the_sync_again() {
+		let fail_store = FailSwitchStore::failing_only(BDK_WALLET_DESCRIPTOR_PRIMARY_NAMESPACE);
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+		let (wallet, queue) = new_reporting_wallet(&store).await;
+		fund_confirmed_wallet(&wallet, 0x71).await;
+		let incoming = wallet_paying_tx(&wallet, 0x72);
+
+		fail_store.fail_writes.store(true, Ordering::Release);
+		assert_eq!(
+			wallet.apply_update(confirming_update(&wallet, &incoming, 1)).await,
+			Err(Error::PersistenceFailed)
+		);
+		assert_eq!(new_test_wallet(Arc::clone(&store), true).await.latest_checkpoint_height(), 1);
+
+		fail_store.fail_writes.store(false, Ordering::Release);
+		wallet.apply_update(Update::default()).await.unwrap();
+		assert_eq!(take_synced_heights(&queue).await, vec![2]);
+		let reloaded = new_test_wallet(store, true).await;
+		assert_eq!(reloaded.latest_checkpoint_height(), 2);
+		assert!(is_in_wallet_view(&reloaded, incoming.compute_txid()));
+	}
+
+	/// An idle mempool poll still retries the wallet write of a sync that was already reported.
+	#[cfg(feature = "chain-bitcoind")]
+	#[tokio::test]
+	async fn an_empty_mempool_poll_persists_a_staged_sync() {
+		let fail_store = FailSwitchStore::failing_only(BDK_WALLET_DESCRIPTOR_PRIMARY_NAMESPACE);
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+		let (wallet, queue) = new_reporting_wallet(&store).await;
+		fund_confirmed_wallet(&wallet, 0x71).await;
+		let incoming = wallet_paying_tx(&wallet, 0x72);
+
+		fail_store.fail_writes.store(true, Ordering::Release);
+		assert_eq!(
+			wallet.apply_update(confirming_update(&wallet, &incoming, 1)).await,
+			Err(Error::PersistenceFailed)
+		);
+		assert_eq!(
+			wallet.apply_mempool_txs(Vec::new(), Vec::new()).await,
+			Err(Error::PersistenceFailed)
+		);
+
+		fail_store.fail_writes.store(false, Ordering::Release);
+		assert_eq!(wallet.apply_mempool_txs(Vec::new(), Vec::new()).await, Ok(()));
+		assert_eq!(take_synced_heights(&queue).await, vec![2]);
+		let reloaded = new_test_wallet(store, true).await;
+		assert_eq!(reloaded.latest_checkpoint_height(), 2);
+	}
+
+	/// Finishing one block while the next is queued must not unlock a coin the next one spends: its
+	/// spend is only in memory, and a restart would find the coin both unspent and unlocked.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_coin_spent_in_a_still_queued_block_stays_locked() {
+		let fail_store = FailSwitchStore::failing_only(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE);
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let coin = fund_confirmed_wallet(&wallet, 0x71).await;
+		let coin = OutPoint::new(coin.compute_txid(), 0);
+		wallet.lock_outpoints(vec![coin]).await.unwrap();
+		let incoming = wallet_paying_tx(&wallet, 0x72);
+		let spend = sign_wallet_inputs(&wallet, tx_spending(&wallet, coin));
+		let spend_id = PaymentId(spend.compute_txid().to_byte_array());
+
+		fail_store.fail_writes.store(true, Ordering::Release);
+		connect_next_block(&wallet, vec![incoming]);
+		connect_next_block(&wallet, vec![spend]);
+		assert_eq!(unfinished_sync_count(&wallet).await, 2);
+
+		fail_store.fail_writes.store(false, Ordering::Release);
+		fail_store
+			.failing_reads_of
+			.lock()
+			.unwrap()
+			.insert(spend_id.encode_to_hex_str(), io::ErrorKind::Other);
+		let drained = wallet.drain_unfinished_syncs(&mut *wallet.persister.lock().await).await;
+		assert_eq!(drained, Err(Error::PersistenceFailed));
+		assert_eq!(unfinished_sync_count(&wallet).await, 1);
+		assert!(all_locked(&wallet, &[coin]));
+
+		let reloaded = new_test_wallet(Arc::clone(&store), true).await;
+		assert_eq!(reloaded.latest_checkpoint_height(), 2);
+		assert!(all_locked(&reloaded, &[coin]));
+
+		fail_store.failing_reads_of.lock().unwrap().clear();
+		wallet.drain_unfinished_syncs(&mut *wallet.persister.lock().await).await.unwrap();
+		assert!(none_locked(&wallet, &[coin]));
 	}
 
 	#[tokio::test]

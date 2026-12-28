@@ -312,6 +312,11 @@ impl Wallet {
 		let before = self.owners_copy();
 		let mut locked_persister = self.persister.lock().await;
 		if scope == Retirement::All {
+			// The live graph is ahead of what may be persisted. Finishing the sync wakes the
+			// retirement again.
+			if locked_persister.has_unfinished_sync() {
+				return Ok(());
+			}
 			// Depth is read from the live graph: retiring on an unpersisted sync frees a coin a
 			// restart finds unspent.
 			let staged = self.inner.lock().expect("lock").take_staged();
@@ -674,6 +679,11 @@ impl Wallet {
 		};
 		let outbound_funding_inputs = self.outbound_funding_inputs(&view).await;
 		let mut locked_persister = self.persister.lock().await;
+		// A node stopped and started again keeps the syncs it had yet to finish.
+		if locked_persister.has_unfinished_sync() {
+			log_error!(self.logger, "Keeping every wallet lock: an on-chain sync is unfinished");
+			return Ok(());
+		}
 		let staged = self.inner.lock().expect("lock").take_staged();
 		if let Some(staged) = staged {
 			locked_persister.stage(staged);
