@@ -4068,7 +4068,8 @@ impl Wallet {
 	}
 
 	pub(crate) async fn prepare_bump_fee_rbf(
-		&self, op_id: OnchainOperationId, replaces_txids: Vec<Txid>, fee_rate: FeeRate,
+		&self, op_id: OnchainOperationId, replaces_txids: Vec<Txid>,
+		recipient_address: &bitcoin::Address, recipient_amount_sats: u64, fee_rate: FeeRate,
 		cur_anchor_reserve_sats: u64, min_confirmations: Option<u32>,
 	) -> Result<DirectBumpOutcome, Error> {
 		if replaces_txids.is_empty() {
@@ -4079,6 +4080,10 @@ impl Wallet {
 			);
 			return Err(Error::InvalidPaymentId);
 		}
+		self.parse_and_validate_address(recipient_address)?;
+		if recipient_amount_sats > Amount::MAX_MONEY.to_sat() {
+			return Err(Error::InsufficientFunds);
+		}
 		let floor = FEERATE_FLOOR_SATS_PER_KW as u64;
 		if fee_rate.to_sat_per_kwu() < floor {
 			return Ok(DirectBumpOutcome::FeeRateTooLow { min_fee_rate_sat_per_kwu: floor });
@@ -4087,8 +4092,9 @@ impl Wallet {
 			return Err(Error::InsufficientFunds);
 		}
 
+		let recipient_script = recipient_address.script_pubkey();
 		let expected_request = PreparedSendRequest::new(
-			ScriptBuf::new(),
+			recipient_script.clone(),
 			PreparedSendKind::BumpRbf { replaces_txids: replaces_txids.clone() },
 			Some(fee_rate),
 			min_confirmations,
@@ -4098,7 +4104,7 @@ impl Wallet {
 			let mut locked_persister = self.persister.lock().await;
 			self.input_owners.fail_stop().admit()?;
 			if let Some(existing) = locked_persister.read_prepared_onchain_tx(op_id).await? {
-				if existing.request != expected_request {
+				if !existing.repeats_bump(&expected_request, recipient_amount_sats) {
 					return Err(Error::PreparedOnchainTxMismatch);
 				}
 				self.ensure_prepared_tx_applied(
@@ -4180,11 +4186,27 @@ impl Wallet {
 		};
 
 		let old_tx = self.validate_rbf_target(target_txid, None).await?;
+		let pays_recipient = |tx: &Transaction| {
+			tx.output.iter().any(|output| {
+				output.script_pubkey == recipient_script
+					&& output.value.to_sat() == recipient_amount_sats
+			})
+		};
+		if !pays_recipient(&old_tx) {
+			log_error!(
+				self.logger,
+				"Cannot prepare RBF bump for {}: {} has no output of {}sats to the recipient",
+				op_id.payment_id,
+				target_txid,
+				recipient_amount_sats,
+			);
+			return Err(Error::InvalidPaymentId);
+		}
 
 		let mut locked_persister = self.persister.lock().await;
 		self.input_owners.fail_stop().admit()?;
 		if let Some(existing) = locked_persister.read_prepared_onchain_tx(op_id).await? {
-			if existing.request != expected_request {
+			if !existing.repeats_bump(&expected_request, recipient_amount_sats) {
 				return Err(Error::PreparedOnchainTxMismatch);
 			}
 			self.ensure_prepared_tx_applied(
@@ -4279,6 +4301,12 @@ impl Wallet {
 						| BuildFeeBumpError::InvalidOutputIndex(_) => Error::OnchainTxCreationFailed,
 					}
 				})?;
+				// BDK takes one output on the change keychain to be change and drops it, which for
+				// a send to this wallet's own change address can be the recipient.
+				builder.set_recipients(vec![(
+					recipient_script.clone(),
+					Amount::from_sat(recipient_amount_sats),
+				)]);
 				builder.fee_rate(fee_rate);
 				if let Some(min_confirms) = min_confirmations.filter(|&n| n > 0) {
 					builder.exclude_below_confirmations(min_confirms);
@@ -4379,16 +4407,19 @@ impl Wallet {
 				});
 			}
 
-			let amount_sats = fee_bumped_tx
-				.output
-				.iter()
-				.filter(|output| !locked_wallet.is_mine(output.script_pubkey.clone()))
-				.fold(0u64, |acc, output| acc.saturating_add(output.value.to_sat()));
+			if !pays_recipient(&fee_bumped_tx) {
+				log_error!(
+					self.logger,
+					"Prepared fee bump of {} lost its recipient output",
+					target_txid,
+				);
+				return Err(Error::OnchainTxCreationFailed);
+			}
 
 			PreparedOnchainTxRecord {
 				tx: fee_bumped_tx,
 				request: expected_request,
-				amount_sats,
+				amount_sats: recipient_amount_sats,
 				fee_sats: replacement_fee_sats,
 				feerate_sat_per_kwu: fee_rate.to_sat_per_kwu(),
 			}
@@ -19626,8 +19657,10 @@ mod tests {
 		let coin_2 = fund_confirmed_value(&wallet_a, 0x52, 50_000).await;
 		let op_v1 = test_op_id(0x51, 1);
 		let v1_rate = FeeRate::from_sat_per_kwu(5_000);
-		let DirectBumpOutcome::Prepared(v1) =
-			wallet_a.prepare_bump_fee_rbf(op_v1, vec![v0.txid], v1_rate, 0, Some(1)).await.unwrap()
+		let DirectBumpOutcome::Prepared(v1) = wallet_a
+			.prepare_bump_fee_rbf(op_v1, vec![v0.txid], &dest, 99_000, v1_rate, 0, Some(1))
+			.await
+			.unwrap()
 		else {
 			panic!("expected prepared v1 bump");
 		};
@@ -19662,7 +19695,17 @@ mod tests {
 				);
 			} else {
 				assert_eq!(
-					wallet_b.prepare_bump_fee_rbf(op_id, vec![v0.txid], v1_rate, 0, Some(1)).await,
+					wallet_b
+						.prepare_bump_fee_rbf(
+							op_id,
+							vec![v0.txid],
+							&dest,
+							99_000,
+							v1_rate,
+							0,
+							Some(1)
+						)
+						.await,
 					Ok(DirectBumpOutcome::Prepared(v1.clone()))
 				);
 			}
@@ -20612,6 +20655,8 @@ mod tests {
 			.prepare_bump_fee_rbf(
 				op_v1,
 				vec![v0.txid],
+				&dest,
+				20_000,
 				FeeRate::from_sat_per_kwu(1_000),
 				0,
 				Some(1),
@@ -20657,6 +20702,8 @@ mod tests {
 			.prepare_bump_fee_rbf(
 				op_v2,
 				vec![v0.txid, v1.txid],
+				&dest,
+				20_000,
 				FeeRate::from_sat_per_kwu(1_500),
 				0,
 				Some(1),
@@ -20751,10 +20798,13 @@ mod tests {
 			.await
 			.unwrap();
 		let op_v1 = test_op_id(0x62, 1);
+		let dest = non_wallet_address(0x62);
 		let bump = || {
 			wallet.prepare_bump_fee_rbf(
 				op_v1,
 				vec![v0.txid],
+				&dest,
+				20_000,
 				FeeRate::from_sat_per_kwu(1_000),
 				0,
 				Some(1),
@@ -20771,6 +20821,130 @@ mod tests {
 
 		*liveness.state.lock().unwrap() = TestChannelState::default();
 		assert!(matches!(bump().await.unwrap(), DirectBumpOutcome::Prepared(_)));
+	}
+
+	fn own_address(wallet: &Wallet, keychain: KeychainKind) -> bitcoin::Address {
+		wallet.inner.lock().unwrap().reveal_next_address(keychain).address
+	}
+
+	fn outputs_paying(wallet: &Wallet, txid: Txid, address: &bitcoin::Address) -> Vec<u64> {
+		let tx = wallet.inner.lock().unwrap().tx_graph().get_tx(txid).unwrap();
+		tx.output
+			.iter()
+			.filter(|output| output.script_pubkey == address.script_pubkey())
+			.map(|output| output.value.to_sat())
+			.collect()
+	}
+
+	#[tokio::test]
+	async fn prepare_bump_fee_rbf_keeps_the_amount_of_a_send_to_its_own_addresses() {
+		// BDK shuffles outputs and drops the last one on the change keychain, so a send to a
+		// change address needs several wallets for both orders to occur.
+		let cases = std::iter::once((0, KeychainKind::External))
+			.chain((1..9).map(|seed| (seed, KeychainKind::Internal)));
+		for (seed, keychain) in cases {
+			let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+			let wallet = new_test_wallet(store, false).await;
+			wallet.set_channel_liveness(TestLiveness::empty());
+			fund_confirmed_wallet(&wallet, seed).await;
+			let dest = own_address(&wallet, keychain);
+			let mut replaces = vec![
+				wallet
+					.prepare_send_to_address(
+						test_op_id(seed, 0),
+						&dest,
+						exact_send(20_000),
+						Some(FeeRate::from_sat_per_kwu(500)),
+						Some(1),
+					)
+					.await
+					.unwrap()
+					.txid,
+			];
+
+			for (version, rate) in [(1, 1_000), (2, 1_500), (3, 2_000)] {
+				let DirectBumpOutcome::Prepared(bumped) = wallet
+					.prepare_bump_fee_rbf(
+						test_op_id(seed, version),
+						replaces.clone(),
+						&dest,
+						20_000,
+						FeeRate::from_sat_per_kwu(rate),
+						0,
+						Some(1),
+					)
+					.await
+					.unwrap()
+				else {
+					panic!("expected a prepared bump");
+				};
+				assert_eq!(bumped.amount_sats, 20_000);
+				assert!(outputs_paying(&wallet, bumped.txid, &dest).contains(&20_000));
+				replaces.push(bumped.txid);
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn prepare_bump_fee_rbf_pins_its_recipient_and_replays_records_without_one() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
+		fund_confirmed_wallet(&wallet, 0x64).await;
+		let dest = non_wallet_address(0x64);
+		let other = non_wallet_address(0x65);
+		let v0 = wallet
+			.prepare_send_to_address(
+				test_op_id(0x64, 0),
+				&dest,
+				exact_send(20_000),
+				Some(FeeRate::from_sat_per_kwu(500)),
+				Some(1),
+			)
+			.await
+			.unwrap();
+		let op_v1 = test_op_id(0x64, 1);
+		let bump = |address: &bitcoin::Address, amount_sats: u64| {
+			let address = address.clone();
+			let wallet = &wallet;
+			async move {
+				let rate = FeeRate::from_sat_per_kwu(1_000);
+				wallet
+					.prepare_bump_fee_rbf(
+						op_v1,
+						vec![v0.txid],
+						&address,
+						amount_sats,
+						rate,
+						0,
+						Some(1),
+					)
+					.await
+			}
+		};
+
+		assert_eq!(bump(&other, 20_000).await.err(), Some(Error::InvalidPaymentId));
+		assert_eq!(bump(&dest, 19_999).await.err(), Some(Error::InvalidPaymentId));
+		assert_eq!(bump(&dest, u64::MAX).await.err(), Some(Error::InsufficientFunds));
+		assert_eq!(wallet.prepared_onchain_tx(op_v1).await.unwrap(), None);
+
+		let prepared = bump(&dest, 20_000).await.unwrap();
+		assert_eq!(bump(&other, 20_000).await.err(), Some(Error::PreparedOnchainTxMismatch));
+		assert_eq!(bump(&dest, 19_999).await.err(), Some(Error::PreparedOnchainTxMismatch));
+
+		{
+			let persister = wallet.persister.lock().await;
+			let mut record = persister.read_prepared_onchain_tx(op_v1).await.unwrap().unwrap();
+			assert_eq!(record.request.script_pubkey, dest.script_pubkey());
+			record.request.script_pubkey = ScriptBuf::new();
+			record.amount_sats = 0;
+			persister.write_prepared_onchain_tx(op_v1, &record).await.unwrap();
+		}
+		let DirectBumpOutcome::Prepared(replayed) = bump(&dest, 20_000).await.unwrap() else {
+			panic!("expected the persisted bump");
+		};
+		assert!(matches!(prepared, DirectBumpOutcome::Prepared(p) if p.txid == replayed.txid));
+		assert_eq!(replayed.amount_sats, 0);
 	}
 
 	#[tokio::test]
@@ -20797,6 +20971,8 @@ mod tests {
 			.prepare_bump_fee_rbf(
 				op_v1,
 				vec![v0.txid],
+				&dest,
+				20_000,
 				FeeRate::from_sat_per_kwu(1_000),
 				0,
 				Some(1),
@@ -20870,6 +21046,8 @@ mod tests {
 			.prepare_bump_fee_rbf(
 				op_v1,
 				vec![v0.txid],
+				&dest,
+				20_000,
 				FeeRate::from_sat_per_kwu(1_000),
 				0,
 				Some(1),
@@ -20935,7 +21113,15 @@ mod tests {
 		let target_rate = FeeRate::from_sat_per_kwu(old_rate.to_sat_per_kwu() + 250);
 		let op_v1 = test_op_id(0x41, 1);
 		let outcome = wallet
-			.prepare_bump_fee_rbf(op_v1, vec![v0.txid], target_rate, 0, Some(1))
+			.prepare_bump_fee_rbf(
+				op_v1,
+				vec![v0.txid],
+				&dest,
+				exact_amount,
+				target_rate,
+				0,
+				Some(1),
+			)
 			.await
 			.unwrap();
 		let min_rate = match outcome {
@@ -20963,6 +21149,8 @@ mod tests {
 			.prepare_bump_fee_rbf(
 				op_v1,
 				vec![v0.txid],
+				&dest,
+				exact_amount,
 				FeeRate::from_sat_per_kwu(min_rate),
 				0,
 				Some(1),
@@ -21006,6 +21194,8 @@ mod tests {
 				.prepare_bump_fee_rbf(
 					op_v1,
 					vec![v0.txid],
+					&dest,
+					20_000,
 					FeeRate::from_sat_per_kwu(10_000_000),
 					0,
 					Some(1),
@@ -21042,6 +21232,8 @@ mod tests {
 				.prepare_bump_fee_rbf(
 					op_v1,
 					vec![v0.txid],
+					&dest,
+					v0.amount_sats,
 					FeeRate::from_sat_per_kwu(1_000),
 					0,
 					Some(1),
@@ -21082,6 +21274,8 @@ mod tests {
 				.prepare_bump_fee_rbf(
 					op_v1,
 					vec![v0.txid],
+					&dest,
+					20_000,
 					FeeRate::from_sat_per_kwu(2_000),
 					90_000,
 					Some(1),
@@ -21117,6 +21311,8 @@ mod tests {
 			.prepare_bump_fee_rbf(
 				op_v1,
 				vec![v0.txid],
+				&dest,
+				20_000,
 				FeeRate::from_sat_per_kwu(1_000),
 				0,
 				Some(1),
@@ -21134,6 +21330,8 @@ mod tests {
 				.prepare_bump_fee_rbf(
 					test_op_id(0x54, 2),
 					vec![v0.txid, v1.txid],
+					&dest,
+					20_000,
 					FeeRate::from_sat_per_kwu(1_500),
 					0,
 					Some(1),
@@ -21193,7 +21391,15 @@ mod tests {
 
 		assert_eq!(
 			wallet
-				.prepare_bump_fee_rbf(op_v1, Vec::new(), FeeRate::from_sat_per_kwu(1_000), 0, None)
+				.prepare_bump_fee_rbf(
+					op_v1,
+					Vec::new(),
+					&dest,
+					20_000,
+					FeeRate::from_sat_per_kwu(1_000),
+					0,
+					None
+				)
 				.await,
 			Err(Error::InvalidPaymentId)
 		);
@@ -21202,6 +21408,8 @@ mod tests {
 				.prepare_bump_fee_rbf(
 					op_v1,
 					vec![v0.txid],
+					&dest,
+					20_000,
 					FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64 - 1),
 					0,
 					None,
@@ -21216,6 +21424,8 @@ mod tests {
 				.prepare_bump_fee_rbf(
 					op_v1,
 					vec![v0.txid],
+					&dest,
+					20_000,
 					FeeRate::from_sat_per_kwu(u32::MAX as u64 + 1),
 					0,
 					None,
@@ -21233,6 +21443,8 @@ mod tests {
 				.prepare_bump_fee_rbf(
 					op_v1,
 					vec![v0.txid],
+					&dest,
+					20_000,
 					FeeRate::from_sat_per_kwu(expected_min - 1),
 					0,
 					None,
@@ -21247,6 +21459,8 @@ mod tests {
 			.prepare_bump_fee_rbf(
 				op_v1,
 				vec![v0.txid],
+				&dest,
+				20_000,
 				FeeRate::from_sat_per_kwu(expected_min),
 				0,
 				Some(0),
@@ -21261,6 +21475,8 @@ mod tests {
 				.prepare_bump_fee_rbf(
 					op_v1,
 					vec![v0.txid],
+					&dest,
+					20_000,
 					FeeRate::from_sat_per_kwu(expected_min),
 					0,
 					None
@@ -21274,6 +21490,8 @@ mod tests {
 				.prepare_bump_fee_rbf(
 					op_v1,
 					vec![v0.txid],
+					&dest,
+					20_000,
 					FeeRate::from_sat_per_kwu(expected_min + 200),
 					0,
 					None,
@@ -21286,6 +21504,8 @@ mod tests {
 				.prepare_bump_fee_rbf(
 					op_v1,
 					vec![v0.txid],
+					&dest,
+					20_000,
 					FeeRate::from_sat_per_kwu(expected_min),
 					0,
 					Some(1),
@@ -21298,6 +21518,8 @@ mod tests {
 				.prepare_bump_fee_rbf(
 					op_v1,
 					vec![Txid::from_byte_array([0x99; 32])],
+					&dest,
+					20_000,
 					FeeRate::from_sat_per_kwu(expected_min),
 					0,
 					None,
@@ -21313,6 +21535,8 @@ mod tests {
 				.prepare_bump_fee_rbf(
 					op_v2,
 					vec![v0.txid, v1.txid],
+					&dest,
+					20_000,
 					FeeRate::from_sat_per_kwu(expected_min + 500),
 					0,
 					None,
@@ -21352,6 +21576,8 @@ mod tests {
 			.prepare_bump_fee_rbf(
 				op_v1,
 				vec![v0.txid],
+				&dest,
+				20_000,
 				FeeRate::from_sat_per_kwu(1_000),
 				0,
 				Some(1),
@@ -21391,6 +21617,8 @@ mod tests {
 				.prepare_bump_fee_rbf(
 					op_refused,
 					vec![v0.txid],
+					&dest,
+					10_000,
 					FeeRate::from_sat_per_kwu(1_500),
 					0,
 					Some(1),
@@ -21438,6 +21666,8 @@ mod tests {
 			.prepare_bump_fee_rbf(
 				test_op_id(0x63, 1),
 				vec![v0.txid],
+				&non_wallet_address(0x63),
+				20_000,
 				FeeRate::from_sat_per_kwu(1_000),
 				0,
 				Some(1),
@@ -21471,7 +21701,15 @@ mod tests {
 		let (spend_foreign, _) = replaceable_spend(&wallet, 0x64, Some(foreign)).await;
 		assert_eq!(
 			wallet
-				.prepare_bump_fee_rbf(op_id, vec![spend_foreign.compute_txid()], rate, 0, None)
+				.prepare_bump_fee_rbf(
+					op_id,
+					vec![spend_foreign.compute_txid()],
+					&non_wallet_address(0x60),
+					20_000,
+					rate,
+					0,
+					None
+				)
 				.await,
 			Err(Error::InvalidPaymentId)
 		);
@@ -21493,7 +21731,15 @@ mod tests {
 			.unwrap();
 		assert_eq!(
 			wallet
-				.prepare_bump_fee_rbf(op_id, vec![spend_facts.compute_txid()], rate, 0, None)
+				.prepare_bump_fee_rbf(
+					op_id,
+					vec![spend_facts.compute_txid()],
+					&non_wallet_address(0x60),
+					20_000,
+					rate,
+					0,
+					None
+				)
 				.await,
 			Err(Error::InvalidPaymentId)
 		);
@@ -21507,7 +21753,15 @@ mod tests {
 		fail_store.fail_reads.store(true, Ordering::Release);
 		assert_eq!(
 			wallet
-				.prepare_bump_fee_rbf(op_id, vec![spend_unreadable.compute_txid()], rate, 0, None)
+				.prepare_bump_fee_rbf(
+					op_id,
+					vec![spend_unreadable.compute_txid()],
+					&non_wallet_address(0x60),
+					20_000,
+					rate,
+					0,
+					None
+				)
 				.await,
 			Err(Error::PersistenceFailed)
 		);
@@ -21518,7 +21772,15 @@ mod tests {
 		let (spend_no_liveness, _) = replaceable_spend(&wallet, 0x67, None).await;
 		assert_eq!(
 			wallet
-				.prepare_bump_fee_rbf(op_id, vec![spend_no_liveness.compute_txid()], rate, 0, None)
+				.prepare_bump_fee_rbf(
+					op_id,
+					vec![spend_no_liveness.compute_txid()],
+					&non_wallet_address(0x60),
+					20_000,
+					rate,
+					0,
+					None
+				)
 				.await,
 			Err(Error::WalletOperationFailed)
 		);
@@ -21538,7 +21800,17 @@ mod tests {
 			..Default::default()
 		}));
 		assert_eq!(
-			wallet.prepare_bump_fee_rbf(op_id, vec![chan_out_txid], rate, 0, None).await,
+			wallet
+				.prepare_bump_fee_rbf(
+					op_id,
+					vec![chan_out_txid],
+					&non_wallet_address(0x60),
+					20_000,
+					rate,
+					0,
+					None
+				)
+				.await,
 			Err(Error::InvalidPaymentId)
 		);
 	}
@@ -21581,6 +21853,8 @@ mod tests {
 				.prepare_bump_fee_rbf(
 					op_bad,
 					vec![unrelated.txid, v0.txid],
+					&non_wallet_address(0x6a),
+					20_000,
 					FeeRate::from_sat_per_kwu(1_000),
 					0,
 					Some(1),
@@ -21626,6 +21900,8 @@ mod tests {
 					.prepare_bump_fee_rbf(
 						op_v1,
 						vec![v0.txid],
+						&non_wallet_address(0x6b),
+						20_000,
 						FeeRate::from_sat_per_kwu(1_000),
 						0,
 						Some(1),
@@ -21676,6 +21952,8 @@ mod tests {
 			.prepare_bump_fee_rbf(
 				op_v1,
 				vec![v0.txid],
+				&non_wallet_address(0x6c),
+				20_000,
 				FeeRate::from_sat_per_kwu(1_000),
 				0,
 				Some(1),
@@ -21710,6 +21988,8 @@ mod tests {
 				.prepare_bump_fee_rbf(
 					op_refused,
 					vec![v0.txid],
+					&non_wallet_address(0x6c),
+					20_000,
 					FeeRate::from_sat_per_kwu(1_500),
 					0,
 					Some(1),

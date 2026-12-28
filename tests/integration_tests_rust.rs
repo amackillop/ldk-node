@@ -18100,7 +18100,7 @@ async fn prepared_bump_fee_rbf_replaces_and_confirms() {
 	let bump_rate = FeeRate::from_sat_per_vb(10).unwrap();
 	let DirectBumpOutcome::Prepared(v1) = node_b
 		.onchain_payment()
-		.prepare_bump_fee_rbf(op_v1, vec![v0.txid], bump_rate.into(), Some(1))
+		.prepare_bump_fee_rbf(op_v1, vec![v0.txid], &addr_a, 60_000, bump_rate.into(), Some(1))
 		.unwrap()
 	else {
 		panic!("expected prepared bump");

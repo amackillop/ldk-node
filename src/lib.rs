@@ -5055,6 +5055,8 @@ mod fail_stop_tests {
 			node.onchain_payment().prepare_bump_fee_rbf(
 				op_id,
 				vec![<bitcoin::Txid as bitcoin::hashes::Hash>::from_byte_array([1; 32])],
+				&address,
+				10_000,
 				maybe_wrap(bitcoin::FeeRate::from_sat_per_kwu(500)),
 				None,
 			),

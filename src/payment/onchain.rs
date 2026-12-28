@@ -314,9 +314,10 @@ impl OnchainPayment {
 	/// later chain-tip update may rebroadcast it and it cannot be cancelled.
 	///
 	/// `replaces_txids` lists all prior versions of the direct send, oldest first, and must not
-	/// be empty. The latest canonical unconfirmed version is bumped without shrinking recipient
-	/// outputs, while respecting anchor reserves and BIP 125 Rules 3 and 4 for transactions known
-	/// to the wallet (the wallet cannot observe an unconfirmed child created by a recipient).
+	/// be empty. The latest canonical unconfirmed version is bumped, keeping an output of exactly
+	/// `recipient_amount_sats` to `recipient_address`, which that version must already pay, while
+	/// respecting anchor reserves and BIP 125 Rules 3 and 4 for transactions known to the wallet
+	/// (the wallet cannot observe an unconfirmed child created by a recipient).
 	/// Targets with an in-view unconfirmed descendant or a locked output are refused with
 	/// [`crate::NodeError::InvalidPaymentId`].
 	///
@@ -325,7 +326,8 @@ impl OnchainPayment {
 	/// by a conflict or missing parent. Mismatched parameters fail with
 	/// [`crate::NodeError::PreparedOnchainTxMismatch`].
 	pub fn prepare_bump_fee_rbf(
-		&self, op_id: OnchainOperationId, replaces_txids: Vec<Txid>, fee_rate: FfiFeeRate,
+		&self, op_id: OnchainOperationId, replaces_txids: Vec<Txid>,
+		recipient_address: &bitcoin::Address, recipient_amount_sats: u64, fee_rate: FfiFeeRate,
 		min_confirmations: Option<u32>,
 	) -> Result<DirectBumpOutcome, Error> {
 		self.fail_stop.admit()?;
@@ -339,6 +341,8 @@ impl OnchainPayment {
 		self.runtime.block_on(self.wallet.prepare_bump_fee_rbf(
 			op_id,
 			replaces_txids,
+			recipient_address,
+			recipient_amount_sats,
 			fee_rate,
 			cur_anchor_reserve_sats,
 			min_confirmations,

@@ -103,6 +103,22 @@ pub(crate) struct PreparedOnchainTxRecord {
 	pub(crate) feerate_sat_per_kwu: u64,
 }
 
+impl PreparedOnchainTxRecord {
+	/// Whether a fee bump asking for `expected` and `recipient_amount_sats` repeats this record.
+	pub(crate) fn repeats_bump(
+		&self, expected: &PreparedSendRequest, recipient_amount_sats: u64,
+	) -> bool {
+		// Bumps persisted before the recipient was recorded have an empty script, and their
+		// amount is the sum of the outputs that are not the wallet's.
+		if self.request.script_pubkey.is_empty() {
+			self.request
+				== PreparedSendRequest { script_pubkey: ScriptBuf::new(), ..expected.clone() }
+		} else {
+			self.request == *expected && self.amount_sats == recipient_amount_sats
+		}
+	}
+}
+
 impl_writeable_tlv_based!(PreparedOnchainTxRecord, {
 	(1_000_002, tx, required),
 	(1_000_004, request, required),
