@@ -3540,7 +3540,7 @@ impl Wallet {
 			AlreadyResolved,
 			ApplyUnconfirmed,
 			ConflictOrMissingParentInGraph,
-			EnsurePaymentRecordsOnly,
+			EnsurePaymentRecordsOnly { broadcast: bool },
 			InsertRawTxOnly,
 		}
 
@@ -3567,8 +3567,14 @@ impl Wallet {
 			} else {
 				let in_view: HashSet<Txid> =
 					locked_wallet.transactions().map(|tx| tx.tx_node.txid).collect();
+				let spends_locked_input = tx
+					.input
+					.iter()
+					.any(|txin| locked_wallet.is_outpoint_locked(txin.previous_output));
 				if in_view.contains(&txid) {
-					PreparedTxApplyPlan::EnsurePaymentRecordsOnly
+					PreparedTxApplyPlan::EnsurePaymentRecordsOnly {
+						broadcast: !spends_locked_input,
+					}
 				} else {
 					let graph = locked_wallet.tx_graph();
 					let in_graph = graph.get_tx(txid).is_some();
@@ -3592,7 +3598,7 @@ impl Wallet {
 						let parent_txid = txin.previous_output.txid;
 						graph.get_tx(parent_txid).is_some() && !in_view.contains(&parent_txid)
 					});
-					if displaces_a_conflict || returns_a_parent {
+					if spends_locked_input || displaces_a_conflict || returns_a_parent {
 						if in_graph {
 							PreparedTxApplyPlan::ConflictOrMissingParentInGraph
 						} else {
@@ -3649,7 +3655,7 @@ impl Wallet {
 				Ok(false)
 			},
 			PreparedTxApplyPlan::ApplyUnconfirmed
-			| PreparedTxApplyPlan::EnsurePaymentRecordsOnly => {
+			| PreparedTxApplyPlan::EnsurePaymentRecordsOnly { .. } => {
 				let need_bdk_apply = matches!(plan, PreparedTxApplyPlan::ApplyUnconfirmed);
 				let guard = self
 					.input_owners
@@ -3778,7 +3784,10 @@ impl Wallet {
 					);
 					Error::FailStopped
 				})?;
-				Ok(true)
+				Ok(!matches!(
+					plan,
+					PreparedTxApplyPlan::EnsurePaymentRecordsOnly { broadcast: false }
+				))
 			},
 		}
 	}
@@ -19219,6 +19228,103 @@ mod tests {
 			.await
 			.unwrap();
 		assert_eq!(again, prepared);
+		assert!(record_of(&wallet, &pid).await.is_some());
+		assert!(entry_of(&wallet, &pid).await.is_some());
+		assert_no_broadcast(&wallet).await;
+	}
+
+	#[tokio::test]
+	async fn replay_does_not_apply_or_broadcast_a_send_spending_a_locked_input() {
+		let store_a: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet_a = new_test_wallet(Arc::clone(&store_a), false).await;
+		wallet_a.set_channel_liveness(TestLiveness::empty());
+		let coin_1 = fund_confirmed_value(&wallet_a, 0x51, 100_000).await;
+		let dest = external_address(&wallet_a, 71);
+		let op_v0 = test_op_id(0x51, 0);
+		let v0_rate = Some(FeeRate::from_sat_per_kwu(500));
+		let v0 = wallet_a
+			.prepare_send_to_address(op_v0, &dest, exact_send(99_000), v0_rate, Some(1))
+			.await
+			.unwrap();
+		let coin_2 = fund_confirmed_value(&wallet_a, 0x52, 50_000).await;
+		let op_v1 = test_op_id(0x51, 1);
+		let v1_rate = FeeRate::from_sat_per_kwu(5_000);
+		let DirectBumpOutcome::Prepared(v1) =
+			wallet_a.prepare_bump_fee_rbf(op_v1, vec![v0.txid], v1_rate, 0, Some(1)).await.unwrap()
+		else {
+			panic!("expected prepared v1 bump");
+		};
+		let added_input = OutPoint::new(coin_2.compute_txid(), 0);
+		let v1_tx =
+			wallet_a.inner.lock().unwrap().tx_graph().get_tx(v1.txid).unwrap().as_ref().clone();
+		assert_eq!(v1_tx.input.len(), 2);
+		assert!(v1_tx.input.iter().any(|txin| txin.previous_output == added_input));
+
+		for (op_id, locked) in
+			[(op_v0, OutPoint::new(coin_1.compute_txid(), 0)), (op_v1, added_input)]
+		{
+			let raw = raw_prepared_bytes(&store_a, op_id).await;
+			let store_b: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+			let wallet_b = new_test_wallet(Arc::clone(&store_b), false).await;
+			insert_confirmed_tx(&wallet_b, coin_1.clone(), 1);
+			insert_confirmed_tx(&wallet_b, coin_2.clone(), 1);
+			wallet_b.lock_outpoints(vec![locked]).await.unwrap();
+			write_raw_prepared_bytes(&store_b, op_id, raw).await;
+
+			let txid = if op_id == op_v0 { v0.txid } else { v1.txid };
+			assert_eq!(
+				wallet_b.broadcast_prepared_onchain_tx(op_id).await,
+				Ok(PreparedBroadcastOutcome::Skipped { txid })
+			);
+			if op_id == op_v0 {
+				assert_eq!(
+					wallet_b
+						.prepare_send_to_address(op_id, &dest, exact_send(99_000), v0_rate, Some(1))
+						.await,
+					Ok(v0.clone())
+				);
+			} else {
+				assert_eq!(
+					wallet_b.prepare_bump_fee_rbf(op_id, vec![v0.txid], v1_rate, 0, Some(1)).await,
+					Ok(DirectBumpOutcome::Prepared(v1.clone()))
+				);
+			}
+			assert!(!wallet_b
+				.inner
+				.lock()
+				.unwrap()
+				.transactions()
+				.any(|tx| tx.tx_node.txid == txid));
+			assert_no_broadcast(&wallet_b).await;
+		}
+	}
+
+	#[tokio::test]
+	async fn replay_repairs_records_but_skips_broadcast_of_a_send_spending_a_locked_input() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let coin = fund_confirmed_wallet(&wallet, 0x53).await;
+		let op_id = test_op_id(0x53, 0);
+		let dest = external_address(&wallet, 72);
+		let prepared = wallet
+			.prepare_send_to_address(
+				op_id,
+				&dest,
+				exact_send(20_000),
+				Some(FeeRate::from_sat_per_kwu(500)),
+				Some(1),
+			)
+			.await
+			.unwrap();
+		let pid = PaymentId(prepared.txid.to_byte_array());
+		wallet.payment_stores.payment_store().remove(&pid).await.unwrap();
+		wallet.payment_stores.payment_tracker().remove(&pid).await.unwrap();
+		wallet.lock_outpoints(vec![OutPoint::new(coin.compute_txid(), 0)]).await.unwrap();
+
+		assert_eq!(
+			wallet.broadcast_prepared_onchain_tx(op_id).await,
+			Ok(PreparedBroadcastOutcome::Skipped { txid: prepared.txid })
+		);
 		assert!(record_of(&wallet, &pid).await.is_some());
 		assert!(entry_of(&wallet, &pid).await.is_some());
 		assert_no_broadcast(&wallet).await;
