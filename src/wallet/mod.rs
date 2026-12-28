@@ -616,13 +616,16 @@ impl Wallet {
 			}),
 			Err(e) => Err(log_error!(self.logger, "Failed to persist wallet: {}", e)),
 		};
-		if recorded.is_err() {
+		let Ok((_, settled_ids)) = recorded else {
 			// A failed wallet write may have written the rounds already, and a failed eviction
 			// write stays staged for the next persist.
 			if let Err(e) = locked_persister.persist_changeset(evict(applied)).await {
 				log_error!(self.logger, "Failed to persist wallet: {}", e);
 			}
 			return Err(Error::PersistenceFailed);
+		};
+		for id in settled_ids {
+			self.remove_entry_of_settled_payment(id).await;
 		}
 		Ok(())
 	}
@@ -910,7 +913,7 @@ impl Wallet {
 			}
 		};
 		let txids = synced_event_txids(&events);
-		let synced_txs = self.update_payment_store(events).await.map_err(|e| {
+		let (synced_txs, settled_ids) = self.update_payment_store(events).await.map_err(|e| {
 			log_error!(self.logger, "Failed to update payment store: {}", e);
 			Error::PersistenceFailed
 		})?;
@@ -930,6 +933,9 @@ impl Wallet {
 			log_error!(self.logger, "Failed to persist wallet: {}", e);
 			Error::PersistenceFailed
 		})?;
+		for id in settled_ids {
+			self.remove_entry_of_settled_payment(id).await;
+		}
 		self.wake_retirement();
 		Ok(())
 	}
@@ -1105,7 +1111,7 @@ impl Wallet {
 		};
 
 		let txids = synced_event_txids(&events);
-		let synced_txs = self.update_payment_store(events).await.map_err(|e| {
+		let (synced_txs, settled_ids) = self.update_payment_store(events).await.map_err(|e| {
 			log_error!(self.logger, "Failed to update payment store: {}", e);
 			Error::PersistenceFailed
 		})?;
@@ -1120,17 +1126,25 @@ impl Wallet {
 			log_error!(self.logger, "Failed to persist wallet: {}", e);
 			Error::PersistenceFailed
 		})?;
+		for id in settled_ids {
+			self.remove_entry_of_settled_payment(id).await;
+		}
 		self.wake_retirement();
 
 		pending_read
 	}
 
+	/// Applies `events` to the payment stores. Returns the synced transactions and the payments
+	/// found settled, whose entries the caller must remove with
+	/// [`Self::remove_entry_of_settled_payment`] only once the change set behind `events` is
+	/// persisted: a replay of `events` resolves a replacement's payment through its entry.
 	async fn update_payment_store(
 		&self, mut events: Vec<WalletEvent>,
-	) -> Result<HashMap<Txid, OnchainSyncedTx>, Error> {
+	) -> Result<(HashMap<Txid, OnchainSyncedTx>, Vec<PaymentId>), Error> {
 		let mut synced_txs = HashMap::new();
+		let mut settled_ids = Vec::new();
 		if events.is_empty() {
-			return Ok(synced_txs);
+			return Ok((synced_txs, settled_ids));
 		}
 
 		// Sort events to ensure proper sequencing for data consistency:
@@ -1171,12 +1185,11 @@ impl Wallet {
 						timestamp: block_time.confirmation_time,
 					};
 
-					if let Some(synced) = self
+					let (synced, settled_id) = self
 						.record_wallet_tx(txid, &tx, payment_status, confirmation_status)
-						.await?
-					{
-						synced_txs.insert(txid, synced);
-					}
+						.await?;
+					synced_txs.extend(synced.map(|synced| (txid, synced)));
+					settled_ids.extend(settled_id);
 				},
 				WalletEvent::ChainTipChanged { new_tip, .. } => {
 					// An entry whose transaction wallet sync has yet to observe doesn't have a
@@ -1205,7 +1218,7 @@ impl Wallet {
 							},
 						};
 						if details.status != PaymentStatus::Pending {
-							self.remove_entry_of_settled_payment(details.id).await;
+							settled_ids.push(details.id);
 							continue;
 						}
 
@@ -1259,7 +1272,7 @@ impl Wallet {
 										})
 										.await?;
 									if graduated {
-										stores.remove_tracked_payment(&payment_id).await?;
+										settled_ids.push(payment_id);
 									}
 								}
 							},
@@ -1319,17 +1332,16 @@ impl Wallet {
 					}
 				},
 				WalletEvent::TxUnconfirmed { txid, tx, .. } => {
-					if let Some(synced) = self
+					let (synced, settled_id) = self
 						.record_wallet_tx(
 							txid,
 							&tx,
 							PaymentStatus::Pending,
 							ConfirmationStatus::Unconfirmed,
 						)
-						.await?
-					{
-						synced_txs.insert(txid, synced);
-					}
+						.await?;
+					synced_txs.extend(synced.map(|synced| (txid, synced)));
+					settled_ids.extend(settled_id);
 				},
 				WalletEvent::TxReplaced { txid, conflicts, .. } => {
 					// See `record_wallet_tx`: id resolution and the writes below must not
@@ -1375,24 +1387,23 @@ impl Wallet {
 					// event is the restart's replay of the same transition: finish the interrupted
 					// removal.
 					if payment.status != PaymentStatus::Pending {
-						stores.remove_tracked_payment(&payment_id).await?;
+						settled_ids.push(payment_id);
 						continue;
 					}
 
 					self.upsert_tracked_payment(&stores, payment, conflict_txids).await?;
 				},
 				WalletEvent::TxDropped { txid, tx } => {
-					if let Some(synced) = self
+					let (synced, settled_id) = self
 						.record_wallet_tx(
 							txid,
 							&tx,
 							PaymentStatus::Pending,
 							ConfirmationStatus::Unconfirmed,
 						)
-						.await?
-					{
-						synced_txs.insert(txid, synced);
-					}
+						.await?;
+					synced_txs.extend(synced.map(|synced| (txid, synced)));
+					settled_ids.extend(settled_id);
 				},
 				_ => {
 					continue;
@@ -1400,15 +1411,16 @@ impl Wallet {
 			};
 		}
 
-		Ok(synced_txs)
+		Ok((synced_txs, settled_ids))
 	}
 
 	/// Records the wallet transaction `txid` with the given status, resolving the payment it
-	/// belongs to and keeping its tracker entry in step with the record.
+	/// belongs to and keeping its tracker entry in step with the record. Also returns the payment
+	/// if it was recorded settled; see [`Self::update_payment_store`] for when its entry goes.
 	async fn record_wallet_tx(
 		&self, txid: Txid, tx: &Transaction, payment_status: PaymentStatus,
 		confirmation_status: ConfirmationStatus,
-	) -> Result<Option<OnchainSyncedTx>, Error> {
+	) -> Result<(Option<OnchainSyncedTx>, Option<PaymentId>), Error> {
 		// Hold the cross-store lock from payment-id resolution through the last write:
 		// a funding-record write landing in between would leave the id resolved
 		// against a torn candidate index and the generic fallback below overwriting
@@ -1435,7 +1447,7 @@ impl Wallet {
 			)
 			.await?
 		{
-			FundingStatusUpdate::Applied(synced) => return Ok(synced),
+			FundingStatusUpdate::Applied(synced) => return Ok((synced, None)),
 			FundingStatusUpdate::NotFunding => {},
 			// Not part of the funding payment's history (e.g. a close spending the
 			// funding outpoint): record it under its own id below instead, unless a
@@ -1450,9 +1462,10 @@ impl Wallet {
 							txid,
 						);
 						let existing = stores.payment(&PaymentId(txid.to_byte_array())).await?;
-						return Ok(existing
+						let synced = existing
 							.as_ref()
-							.and_then(|payment| synced_tx_from_payment(txid, payment)));
+							.and_then(|payment| synced_tx_from_payment(txid, payment));
+						return Ok((synced, None));
 					},
 				}
 			},
@@ -1482,6 +1495,7 @@ impl Wallet {
 
 		if payment_status == PaymentStatus::Pending {
 			self.upsert_tracked_payment(&stores, payment, Vec::new()).await?;
+			Ok((synced, None))
 		} else {
 			// The transaction was first observed already confirmed through the reorg
 			// depth, so the record is written settled and never graduates. An entry
@@ -1489,9 +1503,8 @@ impl Wallet {
 			// whose transaction nothing had observed before -- tracked this payment
 			// alone, and with the payment settled tracks nothing further, as the entry
 			// of a graduated record does.
-			stores.remove_tracked_payment(&payment_id).await?;
+			Ok((synced, Some(payment_id)))
 		}
-		Ok(synced)
 	}
 
 	/// Removes the entry of the payment `id` if its record is settled, as a write landing between
@@ -3694,7 +3707,11 @@ impl Wallet {
 							.persist_changeset(change_set)
 							.await
 							.map_err(lightning::io::Error::from)?;
-						self.update_payment_store(events).await.map_err(to_io)?;
+						let (_, settled_ids) =
+							self.update_payment_store(events).await.map_err(to_io)?;
+						for id in settled_ids {
+							self.remove_entry_of_settled_payment(id).await;
+						}
 					}
 					if replaces_txids.is_empty() {
 						let pid = PaymentId(txid.to_byte_array());
@@ -4418,14 +4435,21 @@ impl Wallet {
 			})
 		}
 		.await;
-		if let Err(e) = recorded {
-			// The send is reported as failed, so nothing may broadcast the transaction later on:
-			// it leaves the wallet's view, and its payment record with it.
-			self.inner.lock().expect("lock").apply_evicted_txs([(txid, seen_at)]);
-			if let Err(e) = self.remove_payment(&PaymentId(txid.to_byte_array())).await {
-				log_error!(self.logger, "Failed to remove the payment of a failed send: {}", e);
-			}
-			return Err(e);
+		match recorded {
+			Ok((_, settled_ids)) => {
+				for id in settled_ids {
+					self.remove_entry_of_settled_payment(id).await;
+				}
+			},
+			Err(e) => {
+				// The send is reported as failed, so nothing may broadcast the transaction later on:
+				// it leaves the wallet's view, and its payment record with it.
+				self.inner.lock().expect("lock").apply_evicted_txs([(txid, seen_at)]);
+				if let Err(e) = self.remove_payment(&PaymentId(txid.to_byte_array())).await {
+					log_error!(self.logger, "Failed to remove the payment of a failed send: {}", e);
+				}
+				return Err(e);
+			},
 		}
 
 		self.broadcaster.broadcast(tx);
@@ -6508,8 +6532,8 @@ impl Listen for Wallet {
 			};
 
 			let txids = synced_event_txids(&events);
-			let synced_txs = match self.update_payment_store(events).await {
-				Ok(synced_txs) => synced_txs,
+			let (synced_txs, settled_ids) = match self.update_payment_store(events).await {
+				Ok(updated) => updated,
 				Err(e) => {
 					log_error!(self.logger, "Failed to update payment store: {}", e);
 					return;
@@ -6530,6 +6554,9 @@ impl Listen for Wallet {
 			if let Err(e) = locked_persister.persist_changeset(change_set).await {
 				log_error!(self.logger, "Failed to persist on-chain wallet: {}", e);
 				return;
+			}
+			for id in settled_ids {
+				self.remove_entry_of_settled_payment(id).await;
 			}
 			self.wake_retirement();
 		});
@@ -7235,6 +7262,20 @@ mod tests {
 
 	async fn entry_of(wallet: &Wallet, id: &PaymentId) -> Option<TrackedOnchainPayment> {
 		wallet.payment_stores.payment_tracker().get(id).await.unwrap()
+	}
+
+	/// Removes the entries of the `settled_ids` a payment store update returned, as its callers do
+	/// once the wallet is persisted, checking that the update left them in place.
+	async fn remove_settled_entries(
+		wallet: &Wallet, settled_ids: Vec<PaymentId>, expected: &[PaymentId],
+	) {
+		assert_eq!(settled_ids, expected);
+		for id in &settled_ids {
+			assert!(entry_of(wallet, id).await.is_some(), "the update must leave the entry");
+		}
+		for id in settled_ids {
+			wallet.remove_entry_of_settled_payment(id).await;
+		}
 	}
 
 	async fn record_of(wallet: &Wallet, id: &PaymentId) -> Option<PaymentDetails> {
@@ -8885,7 +8926,8 @@ mod tests {
 			block_time: confirmed_block_time(confirmation_height),
 			old_block_time: None,
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		let (_, settled_ids) = wallet.update_payment_store(vec![event]).await.unwrap();
+		remove_settled_entries(&wallet, settled_ids, &[id]).await;
 
 		let payment = record_of(&wallet, &id).await.expect("record");
 		assert_eq!(payment.status, PaymentStatus::Succeeded);
@@ -10180,7 +10222,7 @@ mod tests {
 		});
 		let deposit_v1_txid = deposit_v1.compute_txid();
 		insert_unconfirmed_tx(&wallet, (*deposit_v1).clone());
-		let synced = wallet
+		let (synced, _) = wallet
 			.update_payment_store(vec![WalletEvent::TxUnconfirmed {
 				txid: deposit_v1_txid,
 				tx: Arc::clone(&deposit_v1),
@@ -10209,10 +10251,10 @@ mod tests {
 		});
 		let deposit_v2_txid = deposit_v2.compute_txid();
 		insert_confirmed_tx(&wallet, (*deposit_v2).clone(), 1);
-		// Tip at height 10 >= 1 + ANTI_REORG_DELAY - 1 so the payment settles and leaves the
-		// tracker in the same pass, yet still reports its classification in `synced`.
+		// Tip at height 10 >= 1 + ANTI_REORG_DELAY - 1 so the payment settles in the same pass, its
+		// entry left for the caller to remove, yet still reports its classification in `synced`.
 		insert_confirmed_tx(&wallet, tx_paying(99).as_ref().clone(), 10);
-		let synced = wallet
+		let (synced, _) = wallet
 			.update_payment_store(vec![
 				WalletEvent::TxReplaced {
 					txid: deposit_v1_txid,
@@ -10268,7 +10310,7 @@ mod tests {
 		});
 		let send_txid = send_tx.compute_txid();
 		insert_unconfirmed_tx(&wallet, (*send_tx).clone());
-		let synced = wallet
+		let (synced, _) = wallet
 			.update_payment_store(vec![WalletEvent::TxUnconfirmed {
 				txid: send_txid,
 				tx: send_tx,
@@ -10316,7 +10358,7 @@ mod tests {
 		});
 		let close_txid = close_tx.compute_txid();
 		insert_unconfirmed_tx(&wallet, (*close_tx).clone());
-		let synced = wallet
+		let (synced, _) = wallet
 			.update_payment_store(vec![WalletEvent::TxUnconfirmed {
 				txid: close_txid,
 				tx: close_tx,
@@ -10362,7 +10404,7 @@ mod tests {
 		});
 		let sweep_txid = sweep_tx.compute_txid();
 		insert_unconfirmed_tx(&wallet, (*sweep_tx).clone());
-		let synced = wallet
+		let (synced, _) = wallet
 			.update_payment_store(vec![WalletEvent::TxUnconfirmed {
 				txid: sweep_txid,
 				tx: sweep_tx,
@@ -10415,7 +10457,7 @@ mod tests {
 		wallet.record_broadcast_facts(&package).await;
 
 		insert_unconfirmed_tx(&wallet, (*claim_tx).clone());
-		let synced = wallet
+		let (synced, _) = wallet
 			.update_payment_store(vec![WalletEvent::TxUnconfirmed {
 				txid: claim_txid,
 				tx: claim_tx,
@@ -10764,7 +10806,8 @@ mod tests {
 		let block_id =
 			|height| BlockId { height, hash: bitcoin::BlockHash::from_byte_array([7u8; 32]) };
 		let event = WalletEvent::ChainTipChanged { old_tip: block_id(9), new_tip: block_id(10) };
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		let (_, settled_ids) = wallet.update_payment_store(vec![event]).await.unwrap();
+		remove_settled_entries(&wallet, settled_ids, &[payment_id]).await;
 
 		let payment = record_of(&wallet, &payment_id).await.unwrap();
 		assert_eq!(payment.status, PaymentStatus::Succeeded);
@@ -10886,7 +10929,8 @@ mod tests {
 			old_tip: block_id(height),
 			new_tip: block_id(height + ANTI_REORG_DELAY - 1),
 		};
-		assert!(wallet.update_payment_store(vec![tip]).await.is_ok());
+		let (_, settled_ids) = wallet.update_payment_store(vec![tip]).await.unwrap();
+		remove_settled_entries(&wallet, settled_ids, &[id]).await;
 		assert_eq!(record_of(&wallet, &id).await.expect("record").status, PaymentStatus::Succeeded);
 		assert!(entry_of(&wallet, &id).await.is_none());
 
@@ -10961,6 +11005,61 @@ mod tests {
 		);
 	}
 
+	/// A sync that settles a replaced payment but fails to persist the wallet is replayed after a
+	/// restart. The replay sees only the replacement, which resolves to the payment through its
+	/// entry, so the entry must outlive the failed write.
+	#[tokio::test]
+	async fn a_settled_payments_entry_outlives_a_failed_wallet_write() {
+		let fail_store = FailSwitchStore::failing_only(BDK_WALLET_DESCRIPTOR_PRIMARY_NAMESPACE);
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let coin = fund_confirmed_wallet(&wallet, 0x61).await;
+		let coin = OutPoint::new(coin.compute_txid(), 0);
+		let original = sign_wallet_inputs(&wallet, tx_spending(&wallet, coin));
+		let replacement = sign_wallet_inputs(&wallet, tx_spending(&wallet, coin));
+		let replacement_txid = replacement.compute_txid();
+		let id = PaymentId(original.compute_txid().to_byte_array());
+		let replacement_id = PaymentId(replacement_txid.to_byte_array());
+
+		for (tx, seen_at) in [(original, 100), (replacement, 200)] {
+			let mut tx_update = TxUpdate::default();
+			tx_update.seen_ats = [(tx.compute_txid(), seen_at)].into();
+			tx_update.txs = vec![Arc::new(tx)];
+			wallet.apply_update(Update { tx_update, ..Default::default() }).await.unwrap();
+		}
+		let entry = entry_of(&wallet, &id).await.expect("entry");
+		assert_eq!(entry.txid, Some(replacement_txid));
+
+		let confirmed_to_depth = |wallet: &Wallet| {
+			let mut tx_update = TxUpdate::default();
+			let anchor = ConfirmationBlockTime { block_id: block_id_at(2), confirmation_time: 100 };
+			tx_update.anchors = [(anchor, replacement_txid)].into();
+			let chain = (2..=2 + ANTI_REORG_DELAY - 1)
+				.fold(wallet.inner.lock().unwrap().latest_checkpoint(), |tip, height| {
+					tip.insert(block_id_at(height))
+				});
+			Update { tx_update, chain: Some(chain), ..Default::default() }
+		};
+		fail_store.fail_writes.store(true, Ordering::Release);
+		assert_eq!(
+			wallet.apply_update(confirmed_to_depth(&wallet)).await,
+			Err(Error::PersistenceFailed)
+		);
+		assert_eq!(record_of(&wallet, &id).await.expect("record").status, PaymentStatus::Succeeded);
+		let entry = entry_of(&wallet, &id).await.expect("the entry must outlive the failed write");
+
+		fail_store.fail_writes.store(false, Ordering::Release);
+		let restarted = new_test_wallet(Arc::clone(&store), true).await;
+		insert_entry(&restarted, entry).await;
+		restarted.apply_update(confirmed_to_depth(&restarted)).await.unwrap();
+
+		let record = record_of(&restarted, &id).await.expect("record");
+		assert_eq!(record.status, PaymentStatus::Succeeded);
+		assert_eq!(onchain_txid(&record), replacement_txid);
+		assert!(record_of(&restarted, &replacement_id).await.is_none());
+		assert!(entry_of(&restarted, &id).await.is_none());
+	}
+
 	/// The chain-tip pass removes the entry of a record that settled while the entry lingered.
 	#[tokio::test]
 	async fn the_tip_pass_removes_the_entry_of_a_settled_record() {
@@ -10985,7 +11084,8 @@ mod tests {
 		let block_id =
 			|height| BlockId { height, hash: bitcoin::BlockHash::from_byte_array([7u8; 32]) };
 		let tip = WalletEvent::ChainTipChanged { old_tip: block_id(5), new_tip: block_id(6) };
-		wallet.update_payment_store(vec![tip]).await.unwrap();
+		let (_, settled_ids) = wallet.update_payment_store(vec![tip]).await.unwrap();
+		remove_settled_entries(&wallet, settled_ids, &[id]).await;
 
 		assert_eq!(record_of(&wallet, &id).await.expect("record").status, PaymentStatus::Succeeded);
 		assert!(entry_of(&wallet, &id).await.is_none());
@@ -11031,7 +11131,8 @@ mod tests {
 			old_tip: block_id(100),
 			new_tip: block_id(100 + ANTI_REORG_DELAY - 1),
 		};
-		assert!(restarted.update_payment_store(vec![tip]).await.is_ok());
+		let (_, settled_ids) = restarted.update_payment_store(vec![tip]).await.unwrap();
+		remove_settled_entries(&restarted, settled_ids, &[readable.id]).await;
 		fail_store.fail_reads.store(false, Ordering::Release);
 
 		assert_eq!(
@@ -11934,7 +12035,8 @@ mod tests {
 			old_tip: block_id(9),
 			new_tip: block_id(5 + ANTI_REORG_DELAY - 1),
 		};
-		wallet.update_payment_store(vec![event]).await.unwrap();
+		let (_, settled_ids) = wallet.update_payment_store(vec![event]).await.unwrap();
+		remove_settled_entries(&wallet, settled_ids, &[payment_id]).await;
 
 		let payment = record_of(&wallet, &payment_id).await.unwrap();
 		assert_eq!(payment.status, PaymentStatus::Failed);
@@ -11994,7 +12096,9 @@ mod tests {
 				new_tip: block_id(5 + ANTI_REORG_DELAY - 1),
 			},
 		];
-		wallet.update_payment_store(events).await.unwrap();
+		// Both the replacement and the tip pass find the payment settled.
+		let (_, settled_ids) = wallet.update_payment_store(events).await.unwrap();
+		remove_settled_entries(&wallet, settled_ids, &[payment_id, payment_id]).await;
 
 		let payment = record_of(&wallet, &payment_id).await.unwrap();
 		assert_eq!(payment.status, PaymentStatus::Failed);
