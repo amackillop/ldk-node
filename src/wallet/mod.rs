@@ -102,6 +102,25 @@ pub(crate) enum OnchainSendAmount {
 	AllDrainingReserve,
 }
 
+impl OnchainSendAmount {
+	fn exact_amount_sats(&self) -> Option<u64> {
+		match *self {
+			Self::ExactRetainingReserve { amount_sats, .. } => Some(amount_sats),
+			Self::AllRetainingReserve { .. } | Self::AllDrainingReserve => None,
+		}
+	}
+}
+
+/// Rejects values on which the amount and fee arithmetic under BDK panics.
+fn validate_send_bounds(amount_sats: Option<u64>, fee_rate: FeeRate) -> Result<(), Error> {
+	if amount_sats.is_some_and(|amount| amount > Amount::MAX_MONEY.to_sat())
+		|| u32::try_from(fee_rate.to_sat_per_kwu()).is_err()
+	{
+		return Err(Error::InsufficientFunds);
+	}
+	Ok(())
+}
+
 pub(crate) enum PreparedSendAmount {
 	AllDrainingReserve,
 	Exact { amount_sats: u64, cur_anchor_reserve_sats: u64 },
@@ -2956,6 +2975,7 @@ impl Wallet {
 		drain_script: ScriptBuf, cur_anchor_reserve_sats: u64, fee_rate: FeeRate,
 		min_confirmations: Option<u32>,
 	) -> Result<(u64, Psbt), Error> {
+		validate_send_bounds(None, fee_rate)?;
 		let spendable_amount_sats = self
 			.get_balances_inner(&locked_wallet, cur_anchor_reserve_sats)
 			.map(|(_, s)| s)
@@ -3059,6 +3079,7 @@ impl Wallet {
 	) -> Result<u64, Error> {
 		self.parse_and_validate_address(address)?;
 		let fee_rate = self.resolve_onchain_fee_rate(fee_rate)?;
+		validate_send_bounds(Some(amount_sats), fee_rate)?;
 
 		let mut locked_wallet = self.inner.lock().expect("lock");
 		// A fixed drain script keeps BDK from revealing a change address.
@@ -3124,6 +3145,7 @@ impl Wallet {
 		let fee_rate = fee_rate.unwrap_or_else(|| {
 			self.fee_estimator.estimate_fee_rate(ConfirmationTarget::OnchainPayment)
 		});
+		validate_send_bounds(None, fee_rate)?;
 		let drain_script = address.script_pubkey();
 
 		let mut locked_wallet = self.inner.lock().expect("lock");
@@ -3437,6 +3459,7 @@ impl Wallet {
 		address: &bitcoin::Address, send_amount: &OnchainSendAmount, fee_rate: FeeRate,
 		min_confirmations: Option<u32>,
 	) -> Result<(Transaction, u64, u64), Error> {
+		validate_send_bounds(send_amount.exact_amount_sats(), fee_rate)?;
 		let unreported = self.unreported_round_outputs(locked_wallet);
 		let dest_script = address.script_pubkey();
 
@@ -3896,6 +3919,7 @@ impl Wallet {
 		}
 
 		let (send_amount, kind) = prepared_amount.into_parts();
+		validate_send_bounds(send_amount.exact_amount_sats(), resolved_fee_rate)?;
 		let expected_request =
 			PreparedSendRequest::new(address.script_pubkey(), kind, fee_rate, min_confirmations);
 
@@ -4081,16 +4105,11 @@ impl Wallet {
 			return Err(Error::InvalidPaymentId);
 		}
 		self.parse_and_validate_address(recipient_address)?;
-		if recipient_amount_sats > Amount::MAX_MONEY.to_sat() {
-			return Err(Error::InsufficientFunds);
-		}
 		let floor = FEERATE_FLOOR_SATS_PER_KW as u64;
 		if fee_rate.to_sat_per_kwu() < floor {
 			return Ok(DirectBumpOutcome::FeeRateTooLow { min_fee_rate_sat_per_kwu: floor });
 		}
-		if u32::try_from(fee_rate.to_sat_per_kwu()).is_err() {
-			return Err(Error::InsufficientFunds);
-		}
+		validate_send_bounds(Some(recipient_amount_sats), fee_rate)?;
 
 		let recipient_script = recipient_address.script_pubkey();
 		let expected_request = PreparedSendRequest::new(
@@ -4487,6 +4506,7 @@ impl Wallet {
 		let confirmation_target = ConfirmationTarget::OnchainPayment;
 		let fee_rate =
 			fee_rate.unwrap_or_else(|| self.fee_estimator.estimate_fee_rate(confirmation_target));
+		validate_send_bounds(send_amount.exact_amount_sats(), fee_rate)?;
 
 		let mut locked_persister = self.persister.lock().await;
 		self.input_owners.fail_stop().admit()?;
@@ -6057,6 +6077,7 @@ impl Wallet {
 			min_required_fee_rate_sat_per_kwu.max(estimated_fee_rate.to_sat_per_kwu());
 		let final_fee_rate =
 			fee_rate.unwrap_or_else(|| FeeRate::from_sat_per_kwu(final_fee_rate_sat_per_kwu));
+		validate_send_bounds(None, final_fee_rate)?;
 
 		let mut psbt = {
 			let mut builder = locked_wallet.build_fee_bump(txid).map_err(|e| {
@@ -20945,6 +20966,54 @@ mod tests {
 		};
 		assert!(matches!(prepared, DirectBumpOutcome::Prepared(p) if p.txid == replayed.txid));
 		assert_eq!(replayed.amount_sats, 0);
+	}
+
+	#[tokio::test]
+	async fn amounts_and_fee_rates_past_their_bounds_are_refused() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
+		fund_confirmed_wallet(&wallet, 0x66).await;
+		let dest = non_wallet_address(0x66);
+		let v0 = wallet
+			.prepare_send_to_address(
+				test_op_id(0x66, 0),
+				&dest,
+				exact_send(20_000),
+				Some(FeeRate::from_sat_per_kwu(500)),
+				Some(1),
+			)
+			.await
+			.unwrap();
+
+		let rate = FeeRate::from_sat_per_kwu(500);
+		let max_rate = FeeRate::from_sat_per_kwu(u64::MAX);
+		let refused = Some(Error::InsufficientFunds);
+		for (amount_sats, rate) in [(u64::MAX, rate), (20_000, max_rate)] {
+			let op_id = test_op_id(0x66, 1);
+			let prepared = wallet
+				.prepare_send_to_address(op_id, &dest, exact_send(amount_sats), Some(rate), None)
+				.await;
+			assert_eq!(prepared.err(), refused);
+			assert_eq!(wallet.prepared_onchain_tx(op_id).await.unwrap(), None);
+
+			let amount = OnchainSendAmount::ExactRetainingReserve {
+				amount_sats,
+				cur_anchor_reserve_sats: 0,
+			};
+			let sent = wallet.send_to_address(&dest, amount, Some(rate), None).await;
+			assert_eq!(sent.err(), refused);
+
+			let fee = wallet.estimate_send_fee(&dest, amount_sats, false, 0, Some(rate), None);
+			assert_eq!(fee.err(), refused);
+		}
+
+		let max_rate = Some(max_rate);
+		assert_eq!(wallet.estimate_send_all(&dest, false, 0, max_rate, None).err(), refused);
+		assert_eq!(wallet.max_send_amount(&dest, false, 0, max_rate, None).err(), refused);
+		let pid = PaymentId(v0.txid.to_byte_array());
+		assert_eq!(wallet.bump_fee_rbf(pid, max_rate, 0).await.err(), refused);
+		assert_no_broadcast(&wallet).await;
 	}
 
 	#[tokio::test]
