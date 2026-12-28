@@ -19224,6 +19224,12 @@ mod tests {
 		);
 		assert!(!cell.is_set());
 
+		let key = prepared_tx::prepared_tx_key(op_id);
+		fail_store.failing_reads_of.lock().unwrap().insert(key, io::ErrorKind::InvalidData);
+		assert_eq!(wallet.prepared_onchain_tx(op_id).await, Err(Error::CorruptPreparedOnchainTx));
+		fail_store.failing_reads_of.lock().unwrap().clear();
+		assert!(!cell.is_set());
+
 		fail_store.fail_reads.store(true, Ordering::Release);
 		assert_eq!(wallet.prepared_onchain_tx(op_id).await, Err(Error::PersistenceFailed));
 		assert_eq!(

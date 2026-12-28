@@ -288,7 +288,11 @@ impl KVStoreWalletPersister {
 			Err(e) if e.kind() == lightning::io::ErrorKind::NotFound => return Ok(None),
 			Err(e) => {
 				log_error!(self.logger, "Failed to read prepared on-chain tx {}: {}", key, e);
-				return Err(Error::PersistenceFailed);
+				return Err(if e.kind() == lightning::io::ErrorKind::InvalidData {
+					Error::CorruptPreparedOnchainTx
+				} else {
+					Error::PersistenceFailed
+				});
 			},
 		};
 		PreparedOnchainTxRecord::decode(&bytes).map(Some).map_err(|e| {
