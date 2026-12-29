@@ -1221,6 +1221,28 @@ impl Node {
 		})
 	}
 
+	/// Like [`Node::event_handled`], but awaits the write instead of blocking the calling thread.
+	pub async fn event_handled_async(&self) -> Result<(), Error> {
+		self.event_queue.event_handled().await.map_err(|e| {
+			log_error!(
+				self.logger,
+				"Couldn't mark event handled due to persistence failure: {}",
+				e
+			);
+			e
+		})
+	}
+
+	/// Whether any channel monitor holds an unconfirmed claim that is worth funding from the
+	/// on-chain wallet: a holder commitment's anchor, or HTLCs worth at least the minimum fee rate.
+	pub fn has_open_bump_claims(&self) -> bool {
+		self.chain_monitor.list_monitors().into_iter().any(|channel_id| {
+			self.chain_monitor.get_monitor(channel_id).is_ok_and(|monitor| {
+				wallet::close_bump::has_economic_open_bump_claims(&monitor.open_bump_claims())
+			})
+		})
+	}
+
 	/// Returns our own node id
 	pub fn node_id(&self) -> PublicKey {
 		self.channel_manager.get_our_node_id()

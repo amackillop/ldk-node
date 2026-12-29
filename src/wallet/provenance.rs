@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, Weak};
 use bitcoin::hashes::Hash;
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::{OutPoint, Sequence, Transaction, TxOut, Txid};
+use lightning::chain::channelmonitor::OpenBumpClaim;
 use lightning::ln::channelmanager::PaymentId;
 use lightning::ln::types::ChannelId;
 use lightning::sign::SpendableOutputDescriptor;
@@ -451,6 +452,11 @@ pub(crate) trait ChannelLiveness: Send + Sync {
 	/// Whether no channel is open while a monitor still has a claimable balance, or `None` when
 	/// the node's channel state cannot be consulted.
 	fn has_unresolved_close(&self) -> Option<bool>;
+
+	/// Every monitor's open bump claims by claimed outpoint, or `None` when the chain monitor
+	/// cannot be consulted.
+	#[cfg_attr(not(test), expect(dead_code, reason = "called by bump coin selection"))]
+	fn open_bump_claims(&self) -> Option<HashMap<OutPoint, (ChannelId, OpenBumpClaim)>>;
 }
 
 /// The node's own channel state, as [`ChannelLiveness`].
@@ -576,6 +582,22 @@ impl ChannelLiveness for NodeChannelLiveness {
 				.get_monitor(channel_id)
 				.is_ok_and(|monitor| !monitor.get_claimable_balances().is_empty())
 		}))
+	}
+
+	fn open_bump_claims(&self) -> Option<HashMap<OutPoint, (ChannelId, OpenBumpClaim)>> {
+		let chain_monitor = self.chain_monitor.upgrade()?;
+		let claims = chain_monitor
+			.list_monitors()
+			.into_iter()
+			.filter_map(|channel_id| {
+				let monitor = chain_monitor.get_monitor(channel_id).ok()?;
+				Some((channel_id, monitor.open_bump_claims()))
+			})
+			.flat_map(|(channel_id, claims)| {
+				claims.into_iter().map(move |claim| (claim.outpoint, (channel_id, claim)))
+			})
+			.collect();
+		Some(claims)
 	}
 }
 

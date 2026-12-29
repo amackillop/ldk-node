@@ -166,6 +166,7 @@ pub(crate) enum SignedFundingRecord {
 	Unmeasurable,
 }
 
+pub(crate) mod close_bump;
 pub(crate) mod input_owners;
 mod owned_locks;
 mod payment_stores;
@@ -6935,6 +6936,7 @@ mod tests {
 	use bdk_wallet::Wallet as BdkWallet;
 	use bitcoin::hashes::Hash;
 	use bitcoin::Network;
+	use lightning::chain::channelmonitor::OpenBumpClaim;
 	use lightning::io;
 	use lightning::ln::funding::FundingContribution;
 	use lightning::util::persist::{KVStore, PageToken, PaginatedKVStore, PaginatedListResponse};
@@ -14978,6 +14980,10 @@ mod tests {
 			}
 			let state = self.state.lock().unwrap();
 			(!state.close_unknown).then_some(state.unresolved_close)
+		}
+
+		fn open_bump_claims(&self) -> Option<HashMap<OutPoint, (ChannelId, OpenBumpClaim)>> {
+			self.reachable.load(Ordering::Acquire).then(HashMap::new)
 		}
 	}
 
