@@ -1246,7 +1246,7 @@ impl Wallet {
 					let tracked_payments: Vec<TrackedOnchainPayment> =
 						self.payment_stores.tracked_payments(|p| p.txid.is_some()).await;
 
-					let mut unconfirmed_outbound_txids: Vec<Txid> = Vec::new();
+					let mut unconfirmed_outbound_txids: Vec<(Txid, bool)> = Vec::new();
 					let mut unclassified_transactions: Vec<(PaymentId, Txid)> = Vec::new();
 
 					for payment in tracked_payments {
@@ -1328,7 +1328,7 @@ impl Wallet {
 							PaymentKind::Onchain {
 								txid,
 								status: ConfirmationStatus::Unconfirmed,
-								..
+								ref tx_type,
 							} => {
 								if self
 									.fail_funding_payment_lost_to_conflict(
@@ -1341,7 +1341,7 @@ impl Wallet {
 									continue;
 								}
 								if details.direction == PaymentDirection::Outbound {
-									unconfirmed_outbound_txids.push(txid);
+									unconfirmed_outbound_txids.push((txid, tx_type.is_none()));
 								}
 							},
 							_ => {},
@@ -1359,10 +1359,14 @@ impl Wallet {
 							let locked_wallet = self.inner.lock().expect("lock");
 							unconfirmed_outbound_txids
 								.iter()
-								.filter_map(|txid| {
-									locked_wallet
-										.get_tx(*txid)
-										.map(|tx| tx.tx_node.tx.as_ref().clone())
+								.filter_map(|(txid, check_locked_inputs)| {
+									let tx = locked_wallet.get_tx(*txid)?.tx_node.tx;
+									// Channel funding keeps its inputs locked until it confirms.
+									let held = *check_locked_inputs
+										&& tx.input.iter().any(|txin| {
+											locked_wallet.is_outpoint_locked(txin.previous_output)
+										});
+									(!held).then(|| tx.as_ref().clone())
 								})
 								.collect()
 						};
@@ -19770,6 +19774,40 @@ mod tests {
 		assert!(record_of(&wallet, &pid).await.is_some());
 		assert!(entry_of(&wallet, &pid).await.is_some());
 		assert_no_broadcast(&wallet).await;
+
+		change_tip(&wallet).await;
+		assert_no_broadcast(&wallet).await;
+
+		let coin = OutPoint::new(coin.compute_txid(), 0);
+		wallet.release_inputs_and_outputs(vec![coin], Vec::new()).await.unwrap();
+		change_tip(&wallet).await;
+		assert_eq!(next_broadcast_txid(&wallet).await, prepared.txid);
+	}
+
+	async fn change_tip(wallet: &Wallet) {
+		let block_id =
+			|height| BlockId { height, hash: bitcoin::BlockHash::from_byte_array([7u8; 32]) };
+		let event = WalletEvent::ChainTipChanged { old_tip: block_id(1), new_tip: block_id(2) };
+		wallet.update_payment_store(vec![event], wallet.latest_checkpoint_height()).await.unwrap();
+	}
+
+	#[tokio::test]
+	async fn a_new_tip_rebroadcasts_a_funding_transaction_spending_a_locked_input() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		let coin = fund_confirmed_wallet(&wallet, 0x57).await;
+		let coin = OutPoint::new(coin.compute_txid(), 0);
+		let funding = tx_spending(&wallet, coin);
+		let txid = funding.compute_txid();
+		insert_unconfirmed_tx(&wallet, funding);
+		let id = PaymentId(txid.to_byte_array());
+		let details = interactive_funding_details(id, txid, Some(10_000_000), Some(0));
+		track_pending(&wallet, details, Vec::new()).await;
+		wallet.lock_outpoints(vec![coin]).await.unwrap();
+
+		change_tip(&wallet).await;
+
+		assert_eq!(next_broadcast_txid(&wallet).await, txid);
 	}
 
 	#[tokio::test]
