@@ -49,7 +49,9 @@ use lightning_types::features::ChannelTypeFeatures;
 use super::persist::{KVStoreWalletPersister, UnfinishedSync};
 use super::{synced_event_txids, Wallet};
 use crate::logger::{log_debug, log_error, log_warn, LdkLogger, Logger};
+use crate::payment::TransactionType;
 use crate::types::{BumpTransactionEventHandler, ChainMonitor, KeysManager};
+use crate::wallet::provenance::{ChannelTxFacts, FactsRecordOutcome};
 use crate::{Broadcaster, Error};
 
 // Version, locktime, both counts and the segwit marker and flag.
@@ -676,12 +678,37 @@ pub(crate) fn eligible_bump_utxos(
 	EligibleBumpUtxos { tier1, tier2, mandatory_inputs }
 }
 
+fn bump_self_role_facts(
+	tx: &Transaction, tx_type: &LdkTransactionType,
+) -> Option<ChannelTxFacts> {
+	let self_role = match tx_type {
+		LdkTransactionType::AnchorBump { counterparty_node_id, channel_id } => {
+			TransactionType::AnchorBump {
+				counterparty_node_id: *counterparty_node_id,
+				channel_id: *channel_id,
+			}
+		},
+		LdkTransactionType::Claim { counterparty_node_id, channel_id } => {
+			TransactionType::Claim {
+				counterparty_node_id: *counterparty_node_id,
+				channel_id: *channel_id,
+			}
+		},
+		_ => return None,
+	};
+	Some(ChannelTxFacts::new(tx.compute_txid()).with_self_role(self_role))
+}
+
 impl Wallet {
 	/// Applies newly broadcast or evicted wallet-funded bump/claim transactions to `self.inner`
 	/// and queues their `UnfinishedSync` entries before returning, without disk I/O.
 	pub(super) fn record_bump_broadcast(&self, txs: &[(&Transaction, LdkTransactionType)]) {
 		let mut locked_wallet = self.inner.lock().expect("lock");
-		for (tx, _tx_type) in txs {
+		for (tx, tx_type) in txs {
+			let self_facts = bump_self_role_facts(tx, tx_type);
+			if let Some(ref facts) = self_facts {
+				self.pending_bump_facts.lock().expect("lock").push_back(facts.clone());
+			}
 			let spends_wallet_utxo = tx
 				.input
 				.iter()
@@ -698,6 +725,7 @@ impl Wallet {
 				events,
 				tip_height,
 				unlock_confirmed: false,
+				bump_facts: self_facts.into_iter().collect(),
 				change_set,
 			});
 		}
@@ -715,20 +743,54 @@ impl Wallet {
 		}
 	}
 
-	/// Flushes queued bump syncs and drains `unfinished_syncs`, logging and swallowing errors so
-	/// claim handling never fails the event.
+	/// Records queued bump `self_role` facts, flushes queued bump syncs, drains
+	/// `unfinished_syncs`, and classifies any pre-existing records for those facts. Logs and
+	/// swallows errors so claim handling never fails the event.
 	pub(crate) async fn finish_bump_broadcast(&self) {
-		let mut locked_persister = self.persister.lock().await;
-		{
-			let _locked_wallet = self.inner.lock().expect("lock");
-			self.flush_pending_bump_syncs_locked(&mut locked_persister);
+		let pending_facts: Vec<ChannelTxFacts> = {
+			let mut pending = self.pending_bump_facts.lock().expect("lock");
+			pending.drain(..).collect()
+		};
+		let mut recorded_txids = Vec::new();
+		for facts in pending_facts {
+			let txid = facts.txid;
+			match self.record_channel_tx_facts(facts).await {
+				Ok(FactsRecordOutcome::Recorded) => recorded_txids.push(txid),
+				Ok(FactsRecordOutcome::Incomplete) => {
+					log_error!(
+						self.logger,
+						"Incomplete bump channel facts for {}; leaving record unclassified",
+						txid
+					);
+				},
+				Err(e) => {
+					log_error!(
+						self.logger,
+						"Failed to record bump channel facts for {}: {}",
+						txid,
+						e
+					);
+				},
+			}
 		}
-		if let Err(e) = self.drain_unfinished_syncs(&mut locked_persister).await {
-			log_error!(
-				self.logger,
-				"Failed to persist bump broadcast sync, the next sync retries it: {}",
-				e
-			);
+
+		{
+			let mut locked_persister = self.persister.lock().await;
+			{
+				let _locked_wallet = self.inner.lock().expect("lock");
+				self.flush_pending_bump_syncs_locked(&mut locked_persister);
+			}
+			if let Err(e) = self.drain_unfinished_syncs(&mut locked_persister).await {
+				log_error!(
+					self.logger,
+					"Failed to persist bump broadcast sync, the next sync retries it: {}",
+					e
+				);
+			}
+		}
+
+		for txid in recorded_txids {
+			self.classify_recorded_transaction(txid).await;
 		}
 	}
 
@@ -3491,6 +3553,220 @@ mod tests {
 					.await
 				})
 				.is_err());
+		}
+
+		#[test]
+		fn unclassified_bumps_excluded_from_pending_sends_and_classified_before_rebroadcast() {
+			let node = test_node();
+			let wallet = Arc::clone(&node.wallet);
+			let coins = set_confirmed_coins(&wallet, &[(0, 0xe1, 90_000), (1, 0xe2, 90_000)], 100);
+			let cp = test_pubkey(2);
+			let ch = ChannelId([5; 32]);
+
+			let anchor_tx = bump_tx(
+				&[coins[0]],
+				&[OutPoint::new(Txid::from_byte_array([0xe3; 32]), 0)],
+				88_000,
+				foreign_script(1),
+				0,
+			);
+			let claim_tx = bump_tx(
+				&[coins[1]],
+				&[OutPoint::new(Txid::from_byte_array([0xe4; 32]), 0)],
+				87_000,
+				foreign_script(2),
+				0,
+			);
+			let (anc_id, clm_id) = (anchor_tx.compute_txid(), claim_tx.compute_txid());
+			{
+				let mut locked = wallet.inner.lock().unwrap();
+				locked.apply_unconfirmed_txs([(anchor_tx, 10), (claim_tx, 11)]);
+				let _ = locked.take_staged();
+			}
+
+			// Insert both payment records unclassified (tx_type: None), while their channel facts
+			// are already stored.
+			node.runtime.block_on(async {
+				wallet
+					.record_channel_tx_facts(ChannelTxFacts::new(anc_id).with_self_role(
+						TransactionType::AnchorBump { counterparty_node_id: cp, channel_id: ch },
+					))
+					.await
+					.unwrap();
+				wallet
+					.record_channel_tx_facts(ChannelTxFacts::new(clm_id).with_self_role(
+						TransactionType::Claim { counterparty_node_id: cp, channel_id: ch },
+					))
+					.await
+					.unwrap();
+				for txid in [anc_id, clm_id] {
+					let pid = PaymentId(txid.to_byte_array());
+					let details = crate::payment::PaymentDetails {
+						id: pid,
+						kind: PaymentKind::Onchain {
+							txid,
+							status: ConfirmationStatus::Unconfirmed,
+							tx_type: None,
+						},
+						amount_msat: Some(10_000),
+						fee_paid_msat: None,
+						direction: PaymentDirection::Outbound,
+						status: PaymentStatus::Pending,
+						latest_update_timestamp: 1,
+					};
+					let stores = wallet.payment_stores.lock().await;
+					stores.insert_or_update_payment(details).await.unwrap();
+					let entry = crate::wallet::payment_tracker::TrackedOnchainPayment::new(
+						pid,
+						txid,
+						Vec::new(),
+					);
+					stores.mutate_tracked_payment(&pid, |_| Some(entry)).await.unwrap();
+				}
+
+				// pending_send_txids must exclude both so restore_evicted_sends cannot resurrect them.
+				let sends = wallet.pending_send_txids().await.unwrap();
+				assert!(sends.iter().all(|(t, _)| *t != anc_id && *t != clm_id));
+
+				// ChainTipChanged must classify both before collecting outbound rebroadcasts and
+				// emit zero standalone broadcasts.
+				let block_id = |height| BlockId { height, hash: block_hash(height as u8) };
+				let event = bdk_wallet::WalletEvent::ChainTipChanged {
+					old_tip: block_id(100),
+					new_tip: block_id(101),
+				};
+				wallet.update_payment_store(vec![event], 101).await.unwrap();
+				assert!(
+					tokio::time::timeout(
+						Duration::from_millis(50),
+						wallet.broadcaster.next_package(),
+					)
+					.await
+					.is_err(),
+					"unclassified AnchorBump/Claim must not rebroadcast standalone"
+				);
+				let anc_rec = wallet
+					.payment_stores
+					.payment(&PaymentId(anc_id.to_byte_array()))
+					.await
+					.unwrap()
+					.unwrap();
+				let clm_rec = wallet
+					.payment_stores
+					.payment(&PaymentId(clm_id.to_byte_array()))
+					.await
+					.unwrap()
+					.unwrap();
+				assert!(matches!(
+					anc_rec.kind,
+					PaymentKind::Onchain { tx_type: Some(TransactionType::AnchorBump { .. }), .. }
+				));
+				assert!(matches!(
+					clm_rec.kind,
+					PaymentKind::Onchain { tx_type: Some(TransactionType::Claim { .. }), .. }
+				));
+			});
+		}
+
+		#[test]
+		fn record_bump_broadcast_records_self_role_facts_on_finish_and_on_early_drain() {
+			for early_drain in [false, true] {
+				let node = test_node();
+				let wallet = Arc::clone(&node.wallet);
+				let coins =
+					set_confirmed_coins(&wallet, &[(0, 0xf1, 90_000), (1, 0xf2, 90_000)], 100);
+				let cp = test_pubkey(2);
+				let ch = ChannelId([6; 32]);
+				let anc_tx = bump_tx(
+					&[coins[0]],
+					&[OutPoint::new(Txid::from_byte_array([0xf3; 32]), 0)],
+					88_000,
+					foreign_script(1),
+					0,
+				);
+				let clm_tx = bump_tx(
+					&[coins[1]],
+					&[OutPoint::new(Txid::from_byte_array([0xf4; 32]), 0)],
+					87_000,
+					foreign_script(2),
+					0,
+				);
+				let (anc_id, clm_id) = (anc_tx.compute_txid(), clm_tx.compute_txid());
+
+				wallet.record_bump_broadcast(&[
+					(
+						&anc_tx,
+						LdkTransactionType::AnchorBump { counterparty_node_id: cp, channel_id: ch },
+					),
+					(
+						&clm_tx,
+						LdkTransactionType::Claim { counterparty_node_id: cp, channel_id: ch },
+					),
+				]);
+
+				node.runtime.block_on(async {
+					if early_drain {
+						// Concurrent apply_update drains pending_bump_syncs BEFORE
+						// finish_bump_broadcast runs.
+						wallet.apply_update(bdk_wallet::Update::default()).await.unwrap();
+					} else {
+						wallet.finish_bump_broadcast().await;
+					}
+
+					let anc_rec = wallet
+						.payment_stores
+						.payment(&PaymentId(anc_id.to_byte_array()))
+						.await
+						.unwrap()
+						.expect("anchor payment created");
+					let clm_rec = wallet
+						.payment_stores
+						.payment(&PaymentId(clm_id.to_byte_array()))
+						.await
+						.unwrap()
+						.expect("claim payment created");
+					assert!(
+						matches!(
+							anc_rec.kind,
+							PaymentKind::Onchain {
+								tx_type: Some(TransactionType::AnchorBump { .. }),
+								..
+							}
+						),
+						"expected classified AnchorBump (early_drain={early_drain}), got {:?}",
+						anc_rec.kind
+					);
+					assert!(
+						matches!(
+							clm_rec.kind,
+							PaymentKind::Onchain {
+								tx_type: Some(TransactionType::Claim { .. }),
+								..
+							}
+						),
+						"expected classified Claim (early_drain={early_drain}), got {:?}",
+						clm_rec.kind
+					);
+					let sends = wallet.pending_send_txids().await.unwrap();
+					assert!(sends.iter().all(|(t, _)| *t != anc_id && *t != clm_id));
+
+					let block_id = |height| BlockId { height, hash: block_hash(height as u8) };
+					let event = bdk_wallet::WalletEvent::ChainTipChanged {
+						old_tip: block_id(100),
+						new_tip: block_id(101),
+					};
+					wallet.update_payment_store(vec![event], 101).await.unwrap();
+					assert!(
+						tokio::time::timeout(
+							Duration::from_millis(50),
+							wallet.broadcaster.next_package(),
+						)
+						.await
+						.is_err(),
+						"must not rebroadcast AnchorBump/Claim standalone (early_drain={early_drain})"
+					);
+				});
+			}
 		}
 
 		#[test]

@@ -273,8 +273,9 @@ pub(crate) struct Wallet {
 	unreported_rounds: Mutex<HashSet<Txid>>,
 	/// Who holds each output lock; see [`input_owners`].
 	input_owners: OwnersState,
-	// Lock order: persister -> channel_liveness -> inner -> pending_bump_syncs / in_flight_bump_inputs.
+	// Lock order: persister -> channel_liveness -> inner -> pending_bump_syncs / pending_bump_facts / in_flight_bump_inputs.
 	pending_bump_syncs: Mutex<VecDeque<UnfinishedSync>>,
+	pending_bump_facts: Mutex<VecDeque<ChannelTxFacts>>,
 	in_flight_bump_inputs: Mutex<HashMap<OutPoint, usize>>,
 }
 
@@ -329,6 +330,7 @@ impl Wallet {
 			unreported_rounds,
 			input_owners,
 			pending_bump_syncs: Mutex::new(VecDeque::new()),
+			pending_bump_facts: Mutex::new(VecDeque::new()),
 			in_flight_bump_inputs: Mutex::new(HashMap::new()),
 		}
 	}
@@ -942,6 +944,7 @@ impl Wallet {
 				events,
 				tip_height: locked_wallet.latest_checkpoint().height(),
 				unlock_confirmed: true,
+				bump_facts: Vec::new(),
 				change_set: locked_wallet.take_staged().unwrap_or_default(),
 			});
 		}
@@ -960,6 +963,20 @@ impl Wallet {
 		while let Some(sync) = locked_persister.unfinished_syncs.front() {
 			let (txids, tip_height) = (sync.txids.clone(), sync.tip_height);
 			let events = sync.events.clone();
+			let bump_facts = sync.bump_facts.clone();
+			// Record bump self_role facts before update_payment_store so a concurrent drain ahead
+			// of finish_bump_broadcast creates the payment already classified.
+			for facts in bump_facts {
+				let txid = facts.txid;
+				if let Err(e) = self.record_channel_tx_facts(facts).await {
+					log_error!(
+						self.logger,
+						"Failed to record bump channel facts for {} while draining sync: {}",
+						txid,
+						e
+					);
+				}
+			}
 			let (synced_txs, settled_ids) =
 				self.update_payment_store(events, tip_height).await.map_err(|e| {
 					log_error!(self.logger, "Failed to update payment store: {}", e);
@@ -1050,6 +1067,15 @@ impl Wallet {
 				tx_type: None,
 			} = record.kind
 			{
+				let graph_tx = {
+					let locked_wallet = self.inner.lock().expect("lock");
+					locked_wallet.tx_graph().get_tx(txid).map(|tx| tx.as_ref().clone())
+				};
+				if let Some(tx) = graph_tx {
+					if self.tx_provenance(txid, &tx).await.classify(&tx).is_some() {
+						continue;
+					}
+				}
 				sends.push((txid, pending.conflicting_txids.clone()));
 			}
 		}
@@ -1193,6 +1219,7 @@ impl Wallet {
 					events,
 					tip_height: locked_wallet.latest_checkpoint().height(),
 					unlock_confirmed: false,
+					bump_facts: Vec::new(),
 					change_set,
 				});
 			}
@@ -1267,8 +1294,38 @@ impl Wallet {
 					let tracked_payments: Vec<TrackedOnchainPayment> =
 						self.payment_stores.tracked_payments(|p| p.txid.is_some()).await;
 
-					let mut unconfirmed_outbound_txids: Vec<(Txid, bool)> = Vec::new();
 					let mut unclassified_transactions: Vec<(PaymentId, Txid)> = Vec::new();
+					for payment in &tracked_payments {
+						let details = match self.payment_stores.payment(&payment.id()).await {
+							Ok(Some(details)) => details,
+							Ok(None) => continue,
+							Err(e) => {
+								log_error!(
+									self.logger,
+									"Failed to read pending payment {} for classification at chain tip {}: {}",
+									payment.id(),
+									new_tip.height,
+									e
+								);
+								continue;
+							},
+						};
+						if details.status != PaymentStatus::Pending {
+							continue;
+						}
+						// A record written before the channel that produced its transaction
+						// reported what the transaction is says nothing about it yet. Classify
+						// before collecting outbound rebroadcasts so AnchorBump and Claim never
+						// rebroadcast standalone.
+						if let PaymentKind::Onchain { txid, tx_type: None, .. } = details.kind {
+							unclassified_transactions.push((details.id, txid));
+						}
+					}
+
+					let _classified_txids =
+						self.classify_recorded_transactions(unclassified_transactions).await?;
+
+					let mut unconfirmed_outbound_txids: Vec<(Txid, bool)> = Vec::new();
 
 					for payment in tracked_payments {
 						// The pass is re-derived at every tip, so an entry whose record cannot be
@@ -1290,13 +1347,6 @@ impl Wallet {
 						if details.status != PaymentStatus::Pending {
 							settled_ids.push(details.id);
 							continue;
-						}
-
-						// A record written before the channel that produced its transaction
-						// reported what the transaction is says nothing about it yet. The report
-						// may have arrived since, so try again while the record is in hand.
-						if let PaymentKind::Onchain { txid, tx_type: None, .. } = details.kind {
-							unclassified_transactions.push((details.id, txid));
 						}
 
 						match details.kind {
@@ -1376,9 +1426,6 @@ impl Wallet {
 						}
 					}
 
-					let classified_txids =
-						self.classify_recorded_transactions(unclassified_transactions).await?;
-
 					// After the classification above, so that facts are dropped only after the
 					// records they could still classify have been classified.
 					self.prune_channel_tx_facts(new_tip.height).await;
@@ -1392,7 +1439,6 @@ impl Wallet {
 									let tx = locked_wallet.get_tx(*txid)?.tx_node.tx;
 									// Channel funding keeps its inputs locked until it confirms.
 									let held = *check_locked_inputs
-										&& !classified_txids.contains(txid)
 										&& tx.input.iter().any(|txin| {
 											locked_wallet.is_outpoint_locked(txin.previous_output)
 										});
@@ -3696,69 +3742,85 @@ impl Wallet {
 		}
 
 		let txid = tx.compute_txid();
-		let plan = {
-			let locked_wallet = self.inner.lock().expect("lock");
-			let any_replaced_confirmed = replaces_txids.iter().any(|r| {
-				matches!(
-					Self::tx_status_inner(&locked_wallet, r),
-					Some(OnchainTxStatus::Confirmed { .. })
-				)
-			});
-			if matches!(
-				Self::tx_status_inner(&locked_wallet, &txid),
-				Some(OnchainTxStatus::Confirmed { .. } | OnchainTxStatus::Conflicted { .. })
-			) {
-				PreparedTxApplyPlan::AlreadyResolved
-			} else if any_replaced_confirmed {
-				if locked_wallet.tx_graph().get_tx(txid).is_some() {
-					PreparedTxApplyPlan::AlreadyResolved
+		let plan = loop {
+			let open_claims = self.open_bump_claims_for_selection()?;
+			let maybe_plan = {
+				let locked_wallet = self.inner.lock().expect("lock");
+				self.flush_pending_bump_syncs_locked(locked_persister);
+				if locked_persister.has_unfinished_sync() {
+					None
 				} else {
-					PreparedTxApplyPlan::InsertRawTxOnly
-				}
-			} else {
-				let in_view: HashSet<Txid> =
-					locked_wallet.transactions().map(|tx| tx.tx_node.txid).collect();
-				let spends_locked_input = tx
-					.input
-					.iter()
-					.any(|txin| locked_wallet.is_outpoint_locked(txin.previous_output));
-				if in_view.contains(&txid) {
-					PreparedTxApplyPlan::EnsurePaymentRecordsOnly {
-						broadcast: !spends_locked_input,
-					}
-				} else {
-					let graph = locked_wallet.tx_graph();
-					let in_graph = graph.get_tx(txid).is_some();
-					// Same conflict/parent rules as `restore_evicted_sends`, without replacing
-					// confirmed or unrelated canonical txs or resurrecting evicted parents.
-					let displaces_a_conflict = tx.input.iter().any(|txin| {
-						graph.outspends(txin.previous_output).iter().any(|other| {
-							*other != txid
-								&& in_view.contains(other)
-								&& !(replaces_txids.contains(other)
-									&& Self::tx_status_inner(&locked_wallet, other)
-										== Some(OnchainTxStatus::Unconfirmed)
-									&& !Self::has_descendant_or_locked_output(
-										&locked_wallet,
-										*other,
-										&in_view,
-									))
-						})
+					let reserved = self.reserved_bump_inputs(&open_claims, &locked_wallet);
+					let any_replaced_confirmed = replaces_txids.iter().any(|r| {
+						matches!(
+							Self::tx_status_inner(&locked_wallet, r),
+							Some(OnchainTxStatus::Confirmed { .. })
+						)
 					});
-					let returns_a_parent = tx.input.iter().any(|txin| {
-						let parent_txid = txin.previous_output.txid;
-						graph.get_tx(parent_txid).is_some() && !in_view.contains(&parent_txid)
-					});
-					if spends_locked_input || displaces_a_conflict || returns_a_parent {
-						if in_graph {
-							PreparedTxApplyPlan::ConflictOrMissingParentInGraph
+					let plan = if matches!(
+						Self::tx_status_inner(&locked_wallet, &txid),
+						Some(OnchainTxStatus::Confirmed { .. } | OnchainTxStatus::Conflicted { .. })
+					) {
+						PreparedTxApplyPlan::AlreadyResolved
+					} else if any_replaced_confirmed {
+						if locked_wallet.tx_graph().get_tx(txid).is_some() {
+							PreparedTxApplyPlan::AlreadyResolved
 						} else {
 							PreparedTxApplyPlan::InsertRawTxOnly
 						}
 					} else {
-						PreparedTxApplyPlan::ApplyUnconfirmed
-					}
+						let in_view: HashSet<Txid> =
+							locked_wallet.transactions().map(|tx| tx.tx_node.txid).collect();
+						let spends_locked_or_reserved = tx.input.iter().any(|txin| {
+							locked_wallet.is_outpoint_locked(txin.previous_output)
+								|| reserved.contains(&txin.previous_output)
+						});
+						if in_view.contains(&txid) {
+							PreparedTxApplyPlan::EnsurePaymentRecordsOnly {
+								broadcast: !spends_locked_or_reserved,
+							}
+						} else {
+							let graph = locked_wallet.tx_graph();
+							let in_graph = graph.get_tx(txid).is_some();
+							// Same conflict/parent rules as `restore_evicted_sends`, without replacing
+							// confirmed or unrelated canonical txs or resurrecting evicted parents.
+							let displaces_a_conflict = tx.input.iter().any(|txin| {
+								graph.outspends(txin.previous_output).iter().any(|other| {
+									*other != txid
+										&& in_view.contains(other)
+										&& !(replaces_txids.contains(other)
+											&& Self::tx_status_inner(&locked_wallet, other)
+												== Some(OnchainTxStatus::Unconfirmed)
+											&& !Self::has_descendant_or_locked_output(
+												&locked_wallet,
+												*other,
+												&in_view,
+											))
+								})
+							});
+							let returns_a_parent = tx.input.iter().any(|txin| {
+								let parent_txid = txin.previous_output.txid;
+								graph.get_tx(parent_txid).is_some() && !in_view.contains(&parent_txid)
+							});
+							if spends_locked_or_reserved || displaces_a_conflict || returns_a_parent {
+								if in_graph {
+									PreparedTxApplyPlan::ConflictOrMissingParentInGraph
+								} else {
+									PreparedTxApplyPlan::InsertRawTxOnly
+								}
+							} else {
+								PreparedTxApplyPlan::ApplyUnconfirmed
+							}
+						}
+					};
+					Some(plan)
 				}
+			};
+			match maybe_plan {
+				Some(plan) => break plan,
+				// Only drain when unfinished_syncs is non-empty so staged indexer reveals from
+				// prepare_* stay under the PreparedOnchainTxPersist fail-stop guard below.
+				None => self.drain_unfinished_syncs(locked_persister).await?,
 			}
 		};
 
@@ -4005,14 +4067,18 @@ impl Wallet {
 		let (tx, amount_sats, fee_sats) = {
 			let mut locked_wallet = self.inner.lock().expect("lock");
 			let reserved = self.reserved_bump_inputs(&open_claims, &locked_wallet);
-			self.build_and_sign_send_tx(
+			let built = self.build_and_sign_send_tx(
 				&mut locked_wallet,
 				address,
 				&send_amount,
 				resolved_fee_rate,
 				min_confirmations,
 				&reserved,
-			)?
+			)?;
+			if let Some(staged) = locked_wallet.take_staged() {
+				locked_persister.stage(staged);
+			}
+			built
 		};
 		let record = PreparedOnchainTxRecord {
 			tx,
@@ -4517,6 +4583,9 @@ impl Wallet {
 				return Err(Error::OnchainTxCreationFailed);
 			}
 
+			if let Some(staged) = locked_wallet.take_staged() {
+				locked_persister.stage(staged);
+			}
 			PreparedOnchainTxRecord {
 				tx: fee_bumped_tx,
 				request: expected_request,
@@ -6743,6 +6812,7 @@ impl Listen for Wallet {
 							events,
 							tip_height: locked_wallet.latest_checkpoint().height(),
 							unlock_confirmed: true,
+							bump_facts: Vec::new(),
 							change_set: locked_wallet.take_staged().unwrap_or_default(),
 						});
 					},
@@ -19795,6 +19865,7 @@ mod tests {
 
 		let store_b: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet_b = new_test_wallet(Arc::clone(&store_b), false).await;
+		wallet_b.set_channel_liveness(TestLiveness::empty());
 		insert_confirmed_tx(&wallet_b, coin, 1);
 		let change_set = wallet_b.inner.lock().unwrap().take_staged().unwrap_or_default();
 		wallet_b.persister.lock().await.persist_changeset(change_set).await.unwrap();
@@ -19915,6 +19986,7 @@ mod tests {
 			let raw = raw_prepared_bytes(&store_a, op_id).await;
 			let store_b: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 			let wallet_b = new_test_wallet(Arc::clone(&store_b), false).await;
+			wallet_b.set_channel_liveness(TestLiveness::empty());
 			insert_confirmed_tx(&wallet_b, coin_1.clone(), 1);
 			insert_confirmed_tx(&wallet_b, coin_2.clone(), 1);
 			wallet_b.lock_outpoints(vec![locked]).await.unwrap();
@@ -20047,6 +20119,7 @@ mod tests {
 
 		let store_b: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet_b = new_test_wallet(Arc::clone(&store_b), false).await;
+		wallet_b.set_channel_liveness(TestLiveness::empty());
 		insert_confirmed_tx(&wallet_b, coin.clone(), 1);
 		let conflict = tx_spending(&wallet_b, OutPoint::new(coin.compute_txid(), 0));
 		let conflict_txid = conflict.compute_txid();
@@ -20075,6 +20148,7 @@ mod tests {
 		drop(wallet_b);
 
 		let reloaded_b = new_test_wallet(store_b, true).await;
+		reloaded_b.set_channel_liveness(TestLiveness::empty());
 		assert_eq!(reloaded_b.tx_status(&prepared.txid), Some(OnchainTxStatus::Unconfirmed));
 		assert_eq!(
 			reloaded_b.broadcast_prepared_onchain_tx(op_id).await.unwrap(),
@@ -20139,6 +20213,7 @@ mod tests {
 
 		let store_p2: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet_p2 = new_test_wallet(Arc::clone(&store_p2), false).await;
+		wallet_p2.set_channel_liveness(TestLiveness::empty());
 		insert_confirmed_tx(&wallet_p2, parent_coin, 1);
 		wallet_p2.inner.lock().unwrap().apply_unconfirmed_txs([(parent_tx, 100)]);
 		wallet_p2.inner.lock().unwrap().apply_evicted_txs([(parent_txid, 1_000_000_000)]);
@@ -20269,6 +20344,7 @@ mod tests {
 		let (cell, _woken) = FailStopCell::new(None);
 		let wallet_b =
 			new_test_wallet_stopping_on(Arc::clone(&store_b), false, Arc::clone(&cell)).await;
+		wallet_b.set_channel_liveness(TestLiveness::empty());
 		insert_confirmed_tx(&wallet_b, coin.clone(), 1);
 		let conflict = tx_spending(&wallet_b, OutPoint::new(coin.compute_txid(), 0));
 		insert_unconfirmed_tx(&wallet_b, conflict);
@@ -22329,5 +22405,425 @@ mod tests {
 		);
 		assert_no_broadcast(&wallet_b).await;
 		assert!(wallet_b.inner.lock().unwrap().transactions().any(|tx| tx.tx_node.txid == v0.txid));
+	}
+
+	struct ClaimsTestLiveness {
+		claims: Mutex<Option<HashMap<OutPoint, (ChannelId, lightning::chain::channelmonitor::OpenBumpClaim)>>>,
+	}
+
+	impl ChannelLiveness for ClaimsTestLiveness {
+		fn live_channels(&self) -> Option<HashSet<ChannelId>> {
+			Some(HashSet::new())
+		}
+
+		fn channel_outputs(&self) -> Option<Vec<ChannelOutput>> {
+			Some(Vec::new())
+		}
+
+		fn spendable_txouts(&self) -> Option<Vec<(OutPoint, TxOut)>> {
+			Some(Vec::new())
+		}
+
+		fn has_unresolved_close(&self) -> Option<bool> {
+			Some(false)
+		}
+
+		fn open_bump_claims(
+			&self,
+		) -> Option<HashMap<OutPoint, (ChannelId, lightning::chain::channelmonitor::OpenBumpClaim)>>
+		{
+			self.claims.lock().unwrap().clone()
+		}
+	}
+
+	struct PreparedWriteBarrierStore {
+		inner: InMemoryStore,
+		entered: Arc<tokio::sync::Notify>,
+		release: Arc<tokio::sync::Notify>,
+		armed: Arc<AtomicBool>,
+	}
+
+	impl lightning::util::persist::KVStore for PreparedWriteBarrierStore {
+		fn read(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+		) -> impl Future<Output = Result<Vec<u8>, lightning::io::Error>> + 'static + Send {
+			self.inner.read(primary_namespace, secondary_namespace, key)
+		}
+
+		fn write(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+		) -> impl Future<Output = Result<(), lightning::io::Error>> + 'static + Send {
+			let should_pause = primary_namespace
+				== crate::io::PREPARED_ONCHAIN_TX_PERSISTENCE_PRIMARY_NAMESPACE
+				&& self.armed.swap(false, Ordering::AcqRel);
+			let entered = Arc::clone(&self.entered);
+			let release = Arc::clone(&self.release);
+			let fut = self.inner.write(primary_namespace, secondary_namespace, key, buf);
+			async move {
+				if should_pause {
+					entered.notify_one();
+					release.notified().await;
+				}
+				fut.await
+			}
+		}
+
+		fn remove(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+		) -> impl Future<Output = Result<(), lightning::io::Error>> + 'static + Send {
+			self.inner.remove(primary_namespace, secondary_namespace, key, lazy)
+		}
+
+		fn list(
+			&self, primary_namespace: &str, secondary_namespace: &str,
+		) -> impl Future<Output = Result<Vec<String>, lightning::io::Error>> + 'static + Send {
+			self.inner.list(primary_namespace, secondary_namespace)
+		}
+	}
+
+	impl lightning::util::persist::PaginatedKVStore for PreparedWriteBarrierStore {
+		fn list_paginated(
+			&self, primary_namespace: &str, secondary_namespace: &str,
+			page_token: Option<lightning::util::persist::PageToken>,
+		) -> impl Future<Output = Result<lightning::util::persist::PaginatedListResponse, lightning::io::Error>>
+		       + Send
+		       + 'static {
+			self.inner.list_paginated(primary_namespace, secondary_namespace, page_token)
+		}
+	}
+
+	fn test_bump_tx(
+		wallet_inputs: &[OutPoint], non_wallet_inputs: &[OutPoint], out_sat: u64,
+	) -> Transaction {
+		let input = wallet_inputs
+			.iter()
+			.chain(non_wallet_inputs.iter())
+			.map(|&previous_output| bitcoin::TxIn {
+				previous_output,
+				script_sig: ScriptBuf::new(),
+				sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+				witness: bitcoin::Witness::new(),
+			})
+			.collect();
+		Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input,
+			output: vec![TxOut {
+				value: Amount::from_sat(out_sat),
+				script_pubkey: ScriptBuf::new_op_return([]),
+			}],
+		}
+	}
+
+	#[tokio::test]
+	async fn broadcast_prepared_skips_bump_reserved_inputs_fails_closed_and_flushes_pending_syncs() {
+		use lightning::chain::chaininterface::TransactionType as LdkTransactionType;
+		use lightning::chain::channelmonitor::{ConfirmedSpend, OpenBumpClaim, OpenBumpClaimKind};
+
+		let store_a: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet_a = new_test_wallet(Arc::clone(&store_a), false).await;
+		wallet_a.set_channel_liveness(TestLiveness::empty());
+		let coin = fund_confirmed_wallet(&wallet_a, 0x71).await;
+		let coin_op = OutPoint { txid: coin.compute_txid(), vout: 0 };
+		let dest = non_wallet_address(0x71);
+
+		let op_send = test_op_id(0x71, 0);
+		let prepared_send = wallet_a
+			.prepare_send_to_address(
+				op_send,
+				&dest,
+				exact_send(20_000),
+				Some(FeeRate::from_sat_per_kwu(500)),
+				Some(1),
+			)
+			.await
+			.unwrap();
+		let raw_send = raw_prepared_bytes(&store_a, op_send).await;
+
+		let op_rbf = test_op_id(0x71, 1);
+		let DirectBumpOutcome::Prepared(prepared_rbf) = wallet_a
+			.prepare_bump_fee_rbf(
+				op_rbf,
+				vec![prepared_send.txid],
+				&dest,
+				20_000,
+				FeeRate::from_sat_per_kwu(1_000),
+				0,
+				Some(1),
+			)
+			.await
+			.unwrap()
+		else {
+			panic!("expected prepared RBF");
+		};
+		let raw_rbf = raw_prepared_bytes(&store_a, op_rbf).await;
+
+		// Case (a): in-flight bump guard; Case (b): evicted live bump; Case (c): confirmed-ahead.
+		for case in ["in_flight", "evicted_live", "confirmed_ahead"] {
+			let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+			let wallet = new_test_wallet(Arc::clone(&store), false).await;
+			let liveness = Arc::new(ClaimsTestLiveness { claims: Mutex::new(Some(HashMap::new())) });
+			wallet.set_channel_liveness(Arc::clone(&liveness) as Arc<dyn ChannelLiveness>);
+			insert_confirmed_tx(&wallet, coin.clone(), 1);
+			write_raw_prepared_bytes(&store, op_send, raw_send.clone()).await;
+			write_raw_prepared_bytes(&store, op_rbf, raw_rbf.clone()).await;
+
+			let htlc_op = OutPoint::new(Txid::from_byte_array([0x72; 32]), 0);
+			let bump = test_bump_tx(&[coin_op], &[htlc_op], 50_000);
+			let _guard = match case {
+				"in_flight" => Some(wallet.reserve_in_flight_bump_inputs(vec![coin_op])),
+				"evicted_live" => {
+					{
+						let mut locked = wallet.inner.lock().unwrap();
+						locked.apply_unconfirmed_txs([(bump.clone(), 10)]);
+						locked.apply_evicted_txs([(bump.compute_txid(), 11)]);
+						let _ = locked.take_staged();
+					}
+					liveness.claims.lock().unwrap().as_mut().unwrap().insert(
+						htlc_op,
+						(
+							ChannelId([7; 32]),
+							OpenBumpClaim {
+								claim_id: None,
+								outpoint: htlc_op,
+								kind: OpenBumpClaimKind::HolderHtlc {
+									has_preimage: true,
+									cltv_expiry: 200,
+									amount_sat: 10_000,
+								},
+								confirmed_spend: None,
+							},
+						),
+					);
+					None
+				},
+				"confirmed_ahead" => {
+					{
+						let mut locked = wallet.inner.lock().unwrap();
+						locked.apply_unconfirmed_txs([(bump.clone(), 10)]);
+						locked.apply_evicted_txs([(bump.compute_txid(), 11)]);
+						let _ = locked.take_staged();
+					}
+					liveness.claims.lock().unwrap().as_mut().unwrap().insert(
+						htlc_op,
+						(
+							ChannelId([7; 32]),
+							OpenBumpClaim {
+								claim_id: None,
+								outpoint: htlc_op,
+								kind: OpenBumpClaimKind::HolderHtlc {
+									has_preimage: true,
+									cltv_expiry: 200,
+									amount_sat: 10_000,
+								},
+								confirmed_spend: Some(ConfirmedSpend {
+									txid: bump.compute_txid(),
+									height: 10,
+								}),
+							},
+						),
+					);
+					None
+				},
+				_ => unreachable!(),
+			};
+
+			assert_eq!(
+				wallet.broadcast_prepared_onchain_tx(op_send).await.unwrap(),
+				PreparedBroadcastOutcome::Skipped { txid: prepared_send.txid },
+				"send must skip in case {case}"
+			);
+			assert_eq!(
+				wallet.broadcast_prepared_onchain_tx(op_rbf).await.unwrap(),
+				PreparedBroadcastOutcome::Skipped { txid: prepared_rbf.txid },
+				"rbf must skip in case {case}"
+			);
+			assert_no_broadcast(&wallet).await;
+			assert!(!wallet
+				.inner
+				.lock()
+				.unwrap()
+				.transactions()
+				.any(|tx| tx.tx_node.txid == prepared_send.txid));
+		}
+
+		// Fail closed when channel_liveness is unavailable.
+		let store_closed: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet_closed = new_test_wallet(Arc::clone(&store_closed), false).await;
+		insert_confirmed_tx(&wallet_closed, coin.clone(), 1);
+		write_raw_prepared_bytes(&store_closed, op_send, raw_send.clone()).await;
+		assert_eq!(
+			wallet_closed.broadcast_prepared_onchain_tx(op_send).await,
+			Err(Error::NotRunning)
+		);
+		assert_no_broadcast(&wallet_closed).await;
+
+		// Flush and drain pending_bump_syncs FIFO before applying a non-conflicting prepared send.
+		let store_fifo: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet_fifo = new_test_wallet(Arc::clone(&store_fifo), false).await;
+		wallet_fifo.set_channel_liveness(TestLiveness::empty());
+		insert_confirmed_tx(&wallet_fifo, coin, 1);
+		let other_coin = fund_confirmed_wallet(&wallet_fifo, 0x73).await;
+		let other_op = OutPoint { txid: other_coin.compute_txid(), vout: 0 };
+		let bump_tx = test_bump_tx(&[other_op], &[OutPoint::new(Txid::from_byte_array([0x74; 32]), 0)], 50_000);
+		let (cp, ch) = test_counterparty_and_channel();
+		wallet_fifo.record_bump_broadcast(&[(
+			&bump_tx,
+			LdkTransactionType::Claim { counterparty_node_id: cp, channel_id: ch },
+		)]);
+		assert_eq!(wallet_fifo.pending_bump_syncs.lock().unwrap().len(), 1);
+
+		write_raw_prepared_bytes(&store_fifo, op_send, raw_send).await;
+		assert_eq!(
+			wallet_fifo.broadcast_prepared_onchain_tx(op_send).await.unwrap(),
+			PreparedBroadcastOutcome::Broadcast { txid: prepared_send.txid }
+		);
+		assert!(wallet_fifo.pending_bump_syncs.lock().unwrap().is_empty());
+		assert!(record_of(&wallet_fifo, &PaymentId(bump_tx.compute_txid().to_byte_array()))
+			.await
+			.is_some());
+	}
+
+	#[tokio::test]
+	async fn prepare_send_and_rbf_preserve_staged_indexer_reveals_across_await() {
+		use lightning::chain::chaininterface::TransactionType as LdkTransactionType;
+
+		for is_rbf in [false, true] {
+			let entered = Arc::new(tokio::sync::Notify::new());
+			let release = Arc::new(tokio::sync::Notify::new());
+			let armed = Arc::new(AtomicBool::new(false));
+			let barrier_store = PreparedWriteBarrierStore {
+				inner: InMemoryStore::new(),
+				entered: Arc::clone(&entered),
+				release: Arc::clone(&release),
+				armed: Arc::clone(&armed),
+			};
+			let store: Arc<DynStore> = Arc::new(DynStoreWrapper(barrier_store));
+			let wallet = new_test_wallet(Arc::clone(&store), false).await;
+			wallet.set_channel_liveness(TestLiveness::empty());
+			let bump_coin =
+				fund_confirmed_value(&wallet, if is_rbf { 0x84 } else { 0x83 }, 40_000).await;
+			let bump_coin_op = OutPoint { txid: bump_coin.compute_txid(), vout: 0 };
+
+			let dest = non_wallet_address(0x85);
+			let base_txid = if is_rbf {
+				fund_confirmed_value(&wallet, 0x82, 60_500).await;
+				let extra_coin = fund_confirmed_value(&wallet, 0x89, 50_000).await;
+				let extra_coin_op = OutPoint { txid: extra_coin.compute_txid(), vout: 0 };
+				let v0_guard =
+					wallet.reserve_in_flight_bump_inputs(vec![bump_coin_op, extra_coin_op]);
+				let op_v0 = test_op_id(0x86, 0);
+				let txid = wallet
+					.prepare_send_to_address(
+						op_v0,
+						&dest,
+						exact_send(60_000),
+						Some(FeeRate::from_sat_per_kwu(500)),
+						Some(1),
+					)
+					.await
+					.unwrap()
+					.txid;
+				drop(v0_guard);
+				txid
+			} else {
+				fund_confirmed_value(&wallet, 0x81, 100_000).await;
+				Txid::all_zeros()
+			};
+
+			// Reserve bump_coin_op while prepare_* selects coins so the two transactions are
+			// guaranteed disjoint regardless of BDK coin selection heuristics.
+			let bump_guard = wallet.reserve_in_flight_bump_inputs(vec![bump_coin_op]);
+			// Drain internal reveal beforehand so the prepared call reveals a fresh change index.
+			let before_internal =
+				wallet.inner.lock().unwrap().derivation_index(KeychainKind::Internal);
+			armed.store(true, Ordering::Release);
+
+			let w_task = Arc::clone(&wallet);
+			let dest_task = dest.clone();
+			let handle = tokio::spawn(async move {
+				if is_rbf {
+					let op_v1 = test_op_id(0x86, 1);
+					match w_task
+						.prepare_bump_fee_rbf(
+							op_v1,
+							vec![base_txid],
+							&dest_task,
+							60_000,
+							FeeRate::from_sat_per_kwu(2_000),
+							0,
+							Some(1),
+						)
+						.await
+						.unwrap()
+					{
+						DirectBumpOutcome::Prepared(tx) => tx.txid,
+						other => panic!("expected prepared RBF, got {other:?}"),
+					}
+				} else {
+					let op = test_op_id(0x87, 0);
+					w_task
+						.prepare_send_to_address(
+							op,
+							&dest_task,
+							exact_send(60_000),
+							Some(FeeRate::from_sat_per_kwu(500)),
+							Some(1),
+						)
+						.await
+						.unwrap()
+						.txid
+				}
+			});
+
+			tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+				.await
+				.expect("prepare_* must pause at write_prepared_onchain_tx");
+			drop(bump_guard);
+
+			// Concurrent record_bump_broadcast runs while self.inner is unlocked across .await.
+			let bump_tx = test_bump_tx(
+				&[bump_coin_op],
+				&[OutPoint::new(Txid::from_byte_array([0x88; 32]), 0)],
+				50_000,
+			);
+			let (cp, ch) = test_counterparty_and_channel();
+			wallet.record_bump_broadcast(&[(
+				&bump_tx,
+				LdkTransactionType::Claim { counterparty_node_id: cp, channel_id: ch },
+			)]);
+			{
+				let queued = wallet.pending_bump_syncs.lock().unwrap();
+				assert_eq!(queued.len(), 1);
+				assert!(
+					queued[0].change_set.indexer.is_empty(),
+					"record_bump_broadcast stole staged indexer reveals (is_rbf={is_rbf})"
+				);
+			}
+
+			release.notify_one();
+			let prepared_txid = handle.await.unwrap();
+			assert_eq!(wallet.pending_bump_syncs.lock().unwrap().len(), 0);
+
+			// Reload from storage and verify the change output and reveal index survived.
+			drop(wallet);
+			let reloaded = new_test_wallet(Arc::clone(&store), true).await;
+			let after_internal =
+				reloaded.inner.lock().unwrap().derivation_index(KeychainKind::Internal);
+			assert!(
+				after_internal > before_internal,
+				"expected internal keychain reveal to persist (is_rbf={is_rbf})"
+			);
+			assert!(
+				reloaded
+					.inner
+					.lock()
+					.unwrap()
+					.list_unspent()
+					.any(|utxo| utxo.outpoint.txid == prepared_txid),
+				"reloaded wallet lost change output of prepared tx {prepared_txid} (is_rbf={is_rbf})"
+			);
+		}
 	}
 }

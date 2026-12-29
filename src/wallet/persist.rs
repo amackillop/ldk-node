@@ -31,6 +31,7 @@ use crate::logger::{log_error, LdkLogger, Logger};
 use crate::payment::OnchainOperationId;
 use crate::types::DynStore;
 use crate::wallet::prepared_tx::{prepared_tx_key, PreparedOnchainTxRecord};
+use crate::wallet::provenance::ChannelTxFacts;
 use crate::Error;
 
 /// The persisted derivation indices of the wallet's address pool.
@@ -61,6 +62,8 @@ pub(super) struct UnfinishedSync {
 	pub tip_height: u32,
 	/// Whether the sync may have confirmed transactions whose inputs are still locked.
 	pub unlock_confirmed: bool,
+	/// `self_role` facts for wallet-funded bump/claim transactions applied in this sync.
+	pub bump_facts: Vec<ChannelTxFacts>,
 	pub change_set: ChangeSet,
 }
 

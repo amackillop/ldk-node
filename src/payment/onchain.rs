@@ -359,11 +359,12 @@ impl OnchainPayment {
 	}
 
 	/// Ensures a prepared direct on-chain transaction is recorded in the wallet and payment
-	/// stores, then queues it for broadcast unless already resolved or blocked by a conflict or
-	/// missing parent.
+	/// stores, then queues it for broadcast unless already resolved or blocked by a conflict,
+	/// bump-reserved input, or missing parent.
 	///
 	/// Callable before [`crate::Node::start`]. Refused with [`crate::NodeError::FailStopped`]
-	/// once the node has fail-stopped.
+	/// once the node has fail-stopped, or [`crate::NodeError::NotRunning`] if channel liveness
+	/// is no longer attached.
 	pub fn broadcast_prepared_onchain_tx(
 		&self, op_id: OnchainOperationId,
 	) -> Result<PreparedBroadcastOutcome, Error> {
