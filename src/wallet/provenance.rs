@@ -455,7 +455,6 @@ pub(crate) trait ChannelLiveness: Send + Sync {
 
 	/// Every monitor's open bump claims by claimed outpoint, or `None` when the chain monitor
 	/// cannot be consulted.
-	#[cfg_attr(not(test), expect(dead_code, reason = "called by bump coin selection"))]
 	fn open_bump_claims(&self) -> Option<HashMap<OutPoint, (ChannelId, OpenBumpClaim)>>;
 }
 

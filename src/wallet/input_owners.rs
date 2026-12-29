@@ -171,11 +171,32 @@ pub(crate) enum SignRefusal {
 	NotSpendingFunding { funding: OutPoint },
 	/// The round is on record for another channel or another previous funding.
 	RecordedOtherwise { txid: Txid },
+	/// A live or in-flight force-close or HTLC claim bump reserves `outpoint`.
+	ReservedForBump { outpoint: OutPoint },
 }
 
 impl InputOwners {
 	pub(crate) fn owned(&self) -> HashSet<OutPoint> {
 		self.owners.iter().flat_map(|owner| owner.inputs().iter().copied()).collect()
+	}
+
+	/// Locked outputs that force-close/HTLC bump selection must exclude: open, unattributed,
+	/// promoted-round, and other-funding-round locks.
+	#[cfg_attr(not(test), expect(dead_code, reason = "used by close_bump planner"))]
+	pub(crate) fn signed_or_unattributed_locked_outpoints(
+		&self, closing_funding_txo: Option<OutPoint>,
+	) -> HashSet<OutPoint> {
+		self.owners
+			.iter()
+			.filter(|owner| match owner {
+				Owner::Open { .. } | Owner::Unattributed { .. } => true,
+				Owner::Reservation { .. } => false,
+				Owner::Round { prev_funding, promoted, .. } => {
+					*promoted || closing_funding_txo != Some(*prev_funding)
+				},
+			})
+			.flat_map(|owner| owner.inputs().iter().copied())
+			.collect()
 	}
 
 	/// One [`Owner::Unattributed`] for each of `locked`.

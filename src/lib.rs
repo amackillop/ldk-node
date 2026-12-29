@@ -176,7 +176,7 @@ use lightning::routing::gossip::NodeAlias;
 use lightning::sign::EntropySource;
 use lightning::util::errors::APIError;
 use lightning::util::persist::KVStore;
-use lightning::util::wallet_utils::{ConfirmedUtxo, Wallet as LdkWallet};
+use lightning::util::wallet_utils::ConfirmedUtxo;
 use lightning_background_processor::process_events_async;
 pub use lightning_invoice;
 pub use lightning_liquidity;
@@ -833,8 +833,14 @@ impl Node {
 		});
 
 		let bump_tx_event_handler = Arc::new(BumpTransactionEventHandler::new(
-			Arc::clone(&self.tx_broadcaster),
-			Arc::new(LdkWallet::new(Arc::clone(&self.wallet), Arc::clone(&self.logger))),
+			Arc::new(crate::wallet::close_bump::BumpBroadcaster::new(
+				Arc::clone(&self.tx_broadcaster),
+				Arc::clone(&self.wallet),
+			)),
+			Arc::new(crate::wallet::close_bump::BumpCoinSelectionSource::new(
+				Arc::clone(&self.wallet),
+				Arc::clone(&self.logger),
+			)),
 			Arc::clone(&self.keys_manager),
 			Arc::clone(&self.logger),
 		));

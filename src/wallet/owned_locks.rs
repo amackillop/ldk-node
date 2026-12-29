@@ -135,6 +135,8 @@ impl std::fmt::Display for OwnerError {
 /// Why a signing round may not proceed.
 #[derive(Debug)]
 pub(crate) enum SignedRoundError {
+	/// The channel state could not be consulted to verify bump reservations.
+	ChannelStateUnavailable,
 	/// A write's outcome is unknown and the node is stopping: nothing may be handed to LDK.
 	FailStopped,
 	Refused(SignRefusal),
@@ -252,6 +254,16 @@ impl Wallet {
 		(!self.input_owners.fail_stop.is_set()).then(|| self.owners_copy().owned())
 	}
 
+	/// Locked outputs that bump coin selection must exclude (open, unattributed, promoted-round,
+	/// and other-funding-round locks), or `None` once fail-stopped.
+	#[cfg_attr(not(test), expect(dead_code, reason = "used by close_bump planner"))]
+	pub(super) fn signed_or_unattributed_locked_outpoints(
+		&self, closing_funding_txo: Option<OutPoint>,
+	) -> Option<HashSet<OutPoint>> {
+		(!self.input_owners.fail_stop.is_set())
+			.then(|| self.owners_copy().signed_or_unattributed_locked_outpoints(closing_funding_txo))
+	}
+
 	/// Writes `after` and then, in one step, makes it the in-memory copy and updates the opens not
 	/// to send, before any lock moves.
 	async fn write_owners(
@@ -314,12 +326,16 @@ impl Wallet {
 		if scope == Retirement::All {
 			// The live graph is ahead of what may be persisted. Finishing the sync wakes the
 			// retirement again.
-			if locked_persister.has_unfinished_sync() {
-				return Ok(());
-			}
-			// Depth is read from the live graph: retiring on an unpersisted sync frees a coin a
-			// restart finds unspent.
-			let staged = self.inner.lock().expect("lock").take_staged();
+			let staged = {
+				let mut locked_wallet = self.inner.lock().expect("lock");
+				self.flush_pending_bump_syncs_locked(&mut locked_persister);
+				if locked_persister.has_unfinished_sync() {
+					return Ok(());
+				}
+				// Depth is read from the live graph: retiring on an unpersisted sync frees a coin a
+				// restart finds unspent.
+				locked_wallet.take_staged()
+			};
 			if let Some(staged) = staged {
 				locked_persister.stage(staged);
 			}
@@ -552,9 +568,18 @@ impl Wallet {
 		let txid = tx.compute_txid();
 		let siblings = before.round_txids(channel_id);
 		let mut locked_persister = self.persister.lock().await;
+		let open_claims = self
+			.open_bump_claims_for_selection()
+			.map_err(|_| SignedRoundError::ChannelStateUnavailable)?;
 		let after = {
 			let mut locked_wallet = self.inner.lock().expect("lock");
+			let reserved = self.reserved_bump_inputs(&open_claims, &locked_wallet);
 			for input in signed {
+				if reserved.contains(input) {
+					return Err(SignedRoundError::Refused(SignRefusal::ReservedForBump {
+						outpoint: *input,
+					}));
+				}
 				let spender =
 					locked_wallet.tx_graph().outspends(*input).iter().copied().find(|spender| {
 						*spender != txid
@@ -680,11 +705,18 @@ impl Wallet {
 		let outbound_funding_inputs = self.outbound_funding_inputs(&view).await;
 		let mut locked_persister = self.persister.lock().await;
 		// A node stopped and started again keeps the syncs it had yet to finish.
-		if locked_persister.has_unfinished_sync() {
-			log_error!(self.logger, "Keeping every wallet lock: an on-chain sync is unfinished");
-			return Ok(());
-		}
-		let staged = self.inner.lock().expect("lock").take_staged();
+		let staged = {
+			let mut locked_wallet = self.inner.lock().expect("lock");
+			self.flush_pending_bump_syncs_locked(&mut locked_persister);
+			if locked_persister.has_unfinished_sync() {
+				log_error!(
+					self.logger,
+					"Keeping every wallet lock: an on-chain sync is unfinished"
+				);
+				return Ok(());
+			}
+			locked_wallet.take_staged()
+		};
 		if let Some(staged) = staged {
 			locked_persister.stage(staged);
 		}

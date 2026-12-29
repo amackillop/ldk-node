@@ -273,6 +273,9 @@ pub(crate) struct Wallet {
 	unreported_rounds: Mutex<HashSet<Txid>>,
 	/// Who holds each output lock; see [`input_owners`].
 	input_owners: OwnersState,
+	// Lock order: persister -> channel_liveness -> inner -> pending_bump_syncs / in_flight_bump_inputs.
+	pending_bump_syncs: Mutex<VecDeque<UnfinishedSync>>,
+	in_flight_bump_inputs: Mutex<HashMap<OutPoint, usize>>,
 }
 
 /// A queue of picked broadcast transactions, drained in order by
@@ -325,6 +328,8 @@ impl Wallet {
 			broadcast_rounds: BroadcastRounds::new(),
 			unreported_rounds,
 			input_owners,
+			pending_bump_syncs: Mutex::new(VecDeque::new()),
+			in_flight_bump_inputs: Mutex::new(HashMap::new()),
 		}
 	}
 
@@ -931,6 +936,7 @@ impl Wallet {
 				Error::WalletOperationFailed
 			})?;
 			self.drop_unreported(&locked_wallet, reported);
+			self.flush_pending_bump_syncs_locked(&mut locked_persister);
 			locked_persister.push_unfinished_sync(UnfinishedSync {
 				txids: synced_event_txids(&events),
 				events,
@@ -1143,6 +1149,10 @@ impl Wallet {
 	) -> Result<(), Error> {
 		let mut locked_persister = self.persister.lock().await;
 		if unconfirmed_txs.is_empty() && evicted_txids.is_empty() {
+			{
+				let _locked_wallet = self.inner.lock().expect("lock");
+				self.flush_pending_bump_syncs_locked(&mut locked_persister);
+			}
 			return self.drain_unfinished_syncs(&mut locked_persister).await;
 		}
 
@@ -1175,6 +1185,7 @@ impl Wallet {
 				})
 				.expect("applying mempool updates cannot fail");
 			self.drop_unreported(&locked_wallet, reported);
+			self.flush_pending_bump_syncs_locked(&mut locked_persister);
 			let change_set = locked_wallet.take_staged().unwrap_or_default();
 			if !events.is_empty() || !change_set.is_empty() {
 				locked_persister.push_unfinished_sync(UnfinishedSync {
@@ -1350,7 +1361,14 @@ impl Wallet {
 								{
 									continue;
 								}
-								if details.direction == PaymentDirection::Outbound {
+								if details.direction == PaymentDirection::Outbound
+									&& !matches!(
+										tx_type,
+										Some(
+											TransactionType::AnchorBump { .. }
+												| TransactionType::Claim { .. }
+										)
+									) {
 									unconfirmed_outbound_txids.push((txid, tx_type.is_none()));
 								}
 							},
@@ -2501,12 +2519,14 @@ impl Wallet {
 		let fee_rate =
 			fee_rate.unwrap_or_else(|| self.fee_estimator.estimate_fee_rate(confirmation_target));
 		let mut locked_persister = self.persister.lock().await;
+		let open_claims = self.open_bump_claims_for_selection()?;
 		let (tx, change_set) = {
 			let mut locked_wallet = self.inner.lock().expect("lock");
+			let reserved = self.reserved_bump_inputs(&open_claims, &locked_wallet);
 			let unreported = self.unreported_round_outputs(&locked_wallet);
 			let mut tx_builder = locked_wallet.build_tx();
 			tx_builder.add_recipient(output_script, amount).fee_rate(fee_rate).nlocktime(locktime);
-			unreported.into_iter().for_each(|outpoint| {
+			unreported.into_iter().chain(reserved).for_each(|outpoint| {
 				tx_builder.add_unspendable(outpoint);
 			});
 
@@ -2955,7 +2975,7 @@ impl Wallet {
 	fn build_drain_psbt(
 		&self, locked_wallet: &mut PersistedWallet<KVStoreWalletPersister>,
 		drain_script: ScriptBuf, cur_anchor_reserve_sats: u64, fee_rate: FeeRate,
-		min_confirmations: Option<u32>,
+		min_confirmations: Option<u32>, reserved_bump_inputs: &HashSet<OutPoint>,
 	) -> Result<Psbt, Error> {
 		let anchor_address = if cur_anchor_reserve_sats > DUST_LIMIT_SATS {
 			Some(locked_wallet.peek_address(KeychainKind::Internal, 0))
@@ -2966,7 +2986,7 @@ impl Wallet {
 		let unreported = self.unreported_round_outputs(locked_wallet);
 		let mut tx_builder = locked_wallet.build_tx();
 		tx_builder.drain_wallet().drain_to(drain_script).fee_rate(fee_rate);
-		unreported.into_iter().for_each(|outpoint| {
+		unreported.into_iter().chain(reserved_bump_inputs.iter().copied()).for_each(|outpoint| {
 			tx_builder.add_unspendable(outpoint);
 		});
 		if let Some(min_confirms) = min_confirmations.filter(|&n| n > 0) {
@@ -2998,7 +3018,7 @@ impl Wallet {
 	fn get_max_drain_amount(
 		&self, locked_wallet: &mut PersistedWallet<KVStoreWalletPersister>,
 		drain_script: ScriptBuf, cur_anchor_reserve_sats: u64, fee_rate: FeeRate,
-		min_confirmations: Option<u32>,
+		min_confirmations: Option<u32>, reserved_bump_inputs: &HashSet<OutPoint>,
 	) -> Result<(u64, Psbt), Error> {
 		validate_send_bounds(None, fee_rate)?;
 		let spendable_amount_sats = self
@@ -3020,6 +3040,7 @@ impl Wallet {
 			cur_anchor_reserve_sats,
 			fee_rate,
 			min_confirmations,
+			reserved_bump_inputs,
 		)?;
 
 		let drain_output_value = tmp_psbt
@@ -3053,7 +3074,9 @@ impl Wallet {
 	pub(crate) fn get_max_funding_amount(
 		&self, cur_anchor_reserve_sats: u64, fee_rate: FeeRate,
 	) -> Result<u64, Error> {
+		let open_claims = self.open_bump_claims_for_selection()?;
 		let mut locked_wallet = self.inner.lock().expect("lock");
+		let reserved = self.reserved_bump_inputs(&open_claims, &locked_wallet);
 
 		// Use a dummy P2WSH script (34 bytes) to match the size of a real funding output.
 		let dummy_p2wsh_script = ScriptBuf::new().to_p2wsh();
@@ -3064,6 +3087,7 @@ impl Wallet {
 			cur_anchor_reserve_sats,
 			fee_rate,
 			None,
+			&reserved,
 		)?;
 
 		Ok(max_amount)
@@ -3106,7 +3130,9 @@ impl Wallet {
 		let fee_rate = self.resolve_onchain_fee_rate(fee_rate)?;
 		validate_send_bounds(Some(amount_sats), fee_rate)?;
 
+		let open_claims = self.open_bump_claims_for_selection()?;
 		let mut locked_wallet = self.inner.lock().expect("lock");
+		let reserved = self.reserved_bump_inputs(&open_claims, &locked_wallet);
 		// A fixed drain script keeps BDK from revealing a change address.
 		let change_script =
 			locked_wallet.peek_address(KeychainKind::Internal, 0).address.script_pubkey();
@@ -3119,7 +3145,7 @@ impl Wallet {
 		if let Some(min_confirms) = min_confirmations.filter(|&n| n > 0) {
 			tx_builder.exclude_below_confirmations(min_confirms);
 		}
-		unreported.into_iter().for_each(|outpoint| {
+		unreported.into_iter().chain(reserved).for_each(|outpoint| {
 			tx_builder.add_unspendable(outpoint);
 		});
 
@@ -3173,7 +3199,9 @@ impl Wallet {
 		validate_send_bounds(None, fee_rate)?;
 		let drain_script = address.script_pubkey();
 
+		let open_claims = self.open_bump_claims_for_selection()?;
 		let mut locked_wallet = self.inner.lock().expect("lock");
+		let reserved = self.reserved_bump_inputs(&open_claims, &locked_wallet);
 		let (max_amount, tmp_psbt) = if retain_reserves && cur_anchor_reserve_sats > DUST_LIMIT_SATS
 		{
 			self.get_max_drain_amount(
@@ -3182,6 +3210,7 @@ impl Wallet {
 				cur_anchor_reserve_sats,
 				fee_rate,
 				min_confirmations,
+				&reserved,
 			)?
 		} else {
 			let tmp_psbt = self.build_drain_psbt(
@@ -3190,6 +3219,7 @@ impl Wallet {
 				0,
 				fee_rate,
 				min_confirmations,
+				&reserved,
 			)?;
 			let drain_output_value = tmp_psbt
 				.unsigned_tx
@@ -3342,7 +3372,9 @@ impl Wallet {
 	/// in full, e.g. when splicing all on-chain funds into a channel. Like coin selection, this
 	/// excludes unconfirmed outputs and immature coinbase outputs.
 	pub(crate) fn list_confirmed_funding_inputs(&self) -> Result<Vec<ConfirmedUtxo>, Error> {
+		let open_claims = self.open_bump_claims_for_selection()?;
 		let locked_wallet = self.inner.lock().expect("lock");
+		let reserved = self.reserved_bump_inputs(&open_claims, &locked_wallet);
 
 		debug_assert!(matches!(
 			locked_wallet.public_descriptor(KeychainKind::External),
@@ -3356,7 +3388,8 @@ impl Wallet {
 		let tip_height = locked_wallet.latest_checkpoint().height();
 		let mut inputs = Vec::new();
 		for utxo in locked_wallet.list_unspent() {
-			if locked_wallet.is_outpoint_locked(utxo.outpoint) {
+			if locked_wallet.is_outpoint_locked(utxo.outpoint) || reserved.contains(&utxo.outpoint)
+			{
 				continue;
 			}
 			let Some(confirmation_height) = utxo.chain_position.confirmation_height_upper_bound()
@@ -3414,7 +3447,9 @@ impl Wallet {
 			}
 		}
 
+		let open_claims = self.open_bump_claims_for_selection()?;
 		let locked_wallet = self.inner.lock().expect("lock");
+		let reserved = self.reserved_bump_inputs(&open_claims, &locked_wallet);
 		let tip_height = locked_wallet.latest_checkpoint().height();
 		let unspent: HashMap<OutPoint, _> =
 			locked_wallet.list_unspent().map(|utxo| (utxo.outpoint, utxo)).collect();
@@ -3431,6 +3466,10 @@ impl Wallet {
 			};
 			if locked_wallet.is_outpoint_locked(outpoint) {
 				log_error!(self.logger, "Outpoint {} is locked", outpoint);
+				return Err(Error::InvalidOutpoint);
+			}
+			if reserved.contains(&outpoint) {
+				log_error!(self.logger, "Outpoint {} is reserved for a bump transaction", outpoint);
 				return Err(Error::InvalidOutpoint);
 			}
 			let Some(confirmation_height) = utxo.chain_position.confirmation_height_upper_bound()
@@ -3482,7 +3521,7 @@ impl Wallet {
 	fn build_and_sign_send_tx(
 		&self, locked_wallet: &mut PersistedWallet<KVStoreWalletPersister>,
 		address: &bitcoin::Address, send_amount: &OnchainSendAmount, fee_rate: FeeRate,
-		min_confirmations: Option<u32>,
+		min_confirmations: Option<u32>, reserved_bump_inputs: &HashSet<OutPoint>,
 	) -> Result<(Transaction, u64, u64), Error> {
 		validate_send_bounds(send_amount.exact_amount_sats(), fee_rate)?;
 		let unreported = self.unreported_round_outputs(locked_wallet);
@@ -3506,6 +3545,7 @@ impl Wallet {
 					cur_anchor_reserve_sats,
 					fee_rate,
 					min_confirmations,
+					reserved_bump_inputs,
 				)?;
 				max_drain_amount = Some(max_amount);
 
@@ -3535,7 +3575,7 @@ impl Wallet {
 		if let Some(min_confirms) = min_confirmations.filter(|&n| n > 0) {
 			tx_builder.exclude_below_confirmations(min_confirms);
 		}
-		unreported.into_iter().for_each(|outpoint| {
+		unreported.into_iter().chain(reserved_bump_inputs.iter().copied()).for_each(|outpoint| {
 			tx_builder.add_unspendable(outpoint);
 		});
 
@@ -3960,15 +4000,18 @@ impl Wallet {
 		}
 
 		self.refuse_unresolved_close()?;
+		let open_claims = self.open_bump_claims_for_selection()?;
 
 		let (tx, amount_sats, fee_sats) = {
 			let mut locked_wallet = self.inner.lock().expect("lock");
+			let reserved = self.reserved_bump_inputs(&open_claims, &locked_wallet);
 			self.build_and_sign_send_tx(
 				&mut locked_wallet,
 				address,
 				&send_amount,
 				resolved_fee_rate,
 				min_confirmations,
+				&reserved,
 			)?
 		};
 		let record = PreparedOnchainTxRecord {
@@ -4264,9 +4307,23 @@ impl Wallet {
 		}
 
 		self.refuse_unresolved_close()?;
+		let open_claims = self.open_bump_claims_for_selection()?;
 
 		let record = {
 			let mut locked_wallet = self.inner.lock().expect("lock");
+			let reserved = self.reserved_bump_inputs(&open_claims, &locked_wallet);
+			if let Some(txin) =
+				old_tx.input.iter().find(|txin| reserved.contains(&txin.previous_output))
+			{
+				log_error!(
+					self.logger,
+					"Cannot prepare RBF bump for {}: {} spends bump-reserved output {}",
+					op_id.payment_id,
+					target_txid,
+					txin.previous_output,
+				);
+				return Err(Error::InvalidPaymentId);
+			}
 			if let Some(confirmed) = replaces_txids.iter().copied().find(|r| {
 				matches!(
 					Self::tx_status_inner(&locked_wallet, r),
@@ -4355,7 +4412,7 @@ impl Wallet {
 				if let Some(min_confirms) = min_confirmations.filter(|&n| n > 0) {
 					builder.exclude_below_confirmations(min_confirms);
 				}
-				for outpoint in unreported {
+				for outpoint in unreported.into_iter().chain(reserved) {
 					builder.add_unspendable(outpoint);
 				}
 				match builder.finish() {
@@ -4535,14 +4592,17 @@ impl Wallet {
 
 		let mut locked_persister = self.persister.lock().await;
 		self.input_owners.fail_stop().admit()?;
+		let open_claims = self.open_bump_claims_for_selection()?;
 		let (tx, seen_at, events, tip_height, change_set) = {
 			let mut locked_wallet = self.inner.lock().expect("lock");
+			let reserved = self.reserved_bump_inputs(&open_claims, &locked_wallet);
 			let (tx, _, _) = self.build_and_sign_send_tx(
 				&mut locked_wallet,
 				address,
 				&send_amount,
 				fee_rate,
 				min_confirmations,
+				&reserved,
 			)?;
 			// The wallet learns of the transaction here rather than from the next sync, so that
 			// nothing built before then spends the same inputs.
@@ -4620,8 +4680,10 @@ impl Wallet {
 		&self, must_spend: Vec<Input>, must_pay_to: &[TxOut], fee_rate: FeeRate,
 	) -> Result<CoinSelection, ()> {
 		let mut locked_persister = self.persister.lock().await;
+		let open_claims = self.open_bump_claims_for_selection().map_err(|_| ())?;
 		let (coin_selection, change_set) = {
 			let mut locked_wallet = self.inner.lock().expect("lock");
+			let reserved = self.reserved_bump_inputs(&open_claims, &locked_wallet);
 
 			debug_assert!(matches!(
 				locked_wallet.public_descriptor(KeychainKind::External),
@@ -4648,6 +4710,9 @@ impl Wallet {
 			let mut tx_builder = locked_wallet.build_tx();
 			tx_builder.only_witness_utxo();
 			tx_builder.unspendable(unannounceable);
+			for outpoint in reserved {
+				tx_builder.add_unspendable(outpoint);
+			}
 
 			for input in &must_spend {
 				let psbt_input = psbt::Input {
@@ -6082,7 +6147,21 @@ impl Wallet {
 
 		let mut locked_persister = self.persister.lock().await;
 		self.input_owners.fail_stop().admit()?;
+		let open_claims = self.open_bump_claims_for_selection()?;
 		let mut locked_wallet = self.inner.lock().expect("lock");
+		let reserved = self.reserved_bump_inputs(&open_claims, &locked_wallet);
+		if let Some(txin) =
+			old_tx.input.iter().find(|txin| reserved.contains(&txin.previous_output))
+		{
+			log_error!(
+				self.logger,
+				"Cannot RBF payment {}: {} spends bump-reserved output {}",
+				payment_id,
+				txid,
+				txin.previous_output,
+			);
+			return Err(Error::InvalidPaymentId);
+		}
 
 		let old_fee_rate = locked_wallet.calculate_fee_rate(&old_tx).map_err(|e| {
 			log_error!(self.logger, "Failed to calculate fee rate of transaction {}: {}", txid, e);
@@ -6123,6 +6202,9 @@ impl Wallet {
 			})?;
 
 			builder.fee_rate(final_fee_rate);
+			for &outpoint in &reserved {
+				builder.add_unspendable(outpoint);
+			}
 
 			match builder.finish() {
 				Ok(psbt) => Ok(psbt),
@@ -6158,6 +6240,9 @@ impl Wallet {
 					})?;
 
 					builder.fee_rate(required_fee_rate);
+					for &outpoint in &reserved {
+						builder.add_unspendable(outpoint);
+					}
 					builder.finish().map_err(|e| {
 						log_error!(
 							self.logger,
@@ -6652,6 +6737,7 @@ impl Listen for Wallet {
 				match locked_wallet.apply_block_events(block, height) {
 					Ok(events) => {
 						self.drop_unreported(&locked_wallet, std::iter::empty());
+						self.flush_pending_bump_syncs_locked(&mut locked_persister);
 						locked_persister.push_unfinished_sync(UnfinishedSync {
 							txids: synced_event_txids(&events),
 							events,
@@ -13384,6 +13470,7 @@ mod tests {
 	async fn max_funding_waits_for_truc_output_confirmation() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		let change_script = wallet
 			.inner
 			.lock()
@@ -13422,6 +13509,7 @@ mod tests {
 	async fn max_funding_estimate_keeps_reserved_change_address_used() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		let (funding_tx, block_id) = {
 			let mut locked_wallet = wallet.inner.lock().unwrap();
 			let outputs = vec![TxOut {
@@ -15656,6 +15744,7 @@ mod tests {
 	async fn confirmed_funding_inputs_exclude_unconfirmed_outputs() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		let (confirmed_tx, unconfirmed_tx, block_id) = {
 			let mut locked_wallet = wallet.inner.lock().unwrap();
 			let mut pay_to_wallet = |value_sats| Transaction {
@@ -15953,6 +16042,7 @@ mod tests {
 		let snapshot_store = SnapshotStore::new();
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(snapshot_store.clone()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		insert_confirmed_tx(&wallet, wallet_paying_tx(&wallet, 1), 1);
 		let baseline = snapshot_store.snapshots.lock().unwrap().len();
 
@@ -15979,6 +16069,7 @@ mod tests {
 			let store: Arc<DynStore> =
 				Arc::new(DynStoreWrapper(SnapshotStore::from_contents(snapshot)));
 			let wallet = new_test_wallet(store, true).await;
+			wallet.set_channel_liveness(TestLiveness::empty());
 			assert!(
 				!is_recorded || is_in_wallet_view(&wallet, txid),
 				"a crash point holds the payment record of a transaction the wallet lacks"
@@ -16212,6 +16303,7 @@ mod tests {
 	async fn funding_transactions_built_back_to_back_spend_distinct_inputs() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		insert_confirmed_tx(&wallet, wallet_paying_tx(&wallet, 1), 1);
 		insert_confirmed_tx(&wallet, wallet_paying_tx(&wallet, 2), 2);
 
@@ -16228,6 +16320,7 @@ mod tests {
 
 		drop(wallet);
 		let wallet = new_test_wallet(store, true).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		assert!(all_locked(&wallet, &first) && all_locked(&wallet, &second));
 	}
 
@@ -16235,6 +16328,7 @@ mod tests {
 	async fn an_unused_funding_transaction_returns_its_inputs() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		insert_confirmed_tx(&wallet, wallet_paying_tx(&wallet, 1), 1);
 
 		let unused = test_funding_tx(&wallet, 50_000).await.unwrap();
@@ -16246,6 +16340,7 @@ mod tests {
 
 		drop(wallet);
 		let wallet = new_test_wallet(store, true).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		assert!(none_locked(&wallet, &inputs));
 		assert_eq!(spent_outpoints(&test_funding_tx(&wallet, 50_000).await.unwrap()), inputs);
 	}
@@ -16256,6 +16351,7 @@ mod tests {
 	async fn funding_input_locks_last_until_the_funding_is_deep() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		insert_confirmed_tx(&wallet, wallet_paying_tx(&wallet, 1), 1);
 
 		let funding_tx = test_funding_tx(&wallet, 50_000).await.unwrap();
@@ -16307,6 +16403,7 @@ mod tests {
 	async fn splice_coin_selection_locks_inputs_until_discarded() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		insert_confirmed_tx(&wallet, wallet_paying_tx(&wallet, 1), 1);
 		insert_confirmed_tx(&wallet, wallet_paying_tx(&wallet, 2), 2);
 
@@ -16328,6 +16425,7 @@ mod tests {
 
 		drop(wallet);
 		let wallet = new_test_wallet(Arc::clone(&store), true).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		assert!(all_locked(&wallet, &first_outpoints));
 		let second =
 			Wallet::select_confirmed_utxos(&wallet, Vec::new(), &[payment.clone()], fee_rate)
@@ -16348,6 +16446,7 @@ mod tests {
 
 		drop(wallet);
 		let wallet = new_test_wallet(store, true).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		assert!(none_locked(&wallet, &first_outpoints));
 		let third = Wallet::select_confirmed_utxos(&wallet, Vec::new(), &[payment], fee_rate)
 			.await
@@ -16361,6 +16460,7 @@ mod tests {
 	async fn confirmed_unlocked_amount_does_not_depend_on_seeing_a_splice() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		insert_confirmed_tx(&wallet, wallet_paying_tx(&wallet, 1), 1);
 		insert_confirmed_tx(&wallet, wallet_paying_tx(&wallet, 2), 2);
 		assert_eq!(wallet.get_confirmed_unlocked_amount_sats(), 180_000);
@@ -16409,6 +16509,7 @@ mod tests {
 	async fn outpoints_locked_by_hand_are_kept_out_of_coin_selection() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		insert_confirmed_tx(&wallet, wallet_paying_tx(&wallet, 1), 1);
 		let inputs: Vec<OutPoint> = wallet
 			.list_confirmed_funding_inputs()
@@ -16422,6 +16523,7 @@ mod tests {
 
 		drop(wallet);
 		let wallet = new_test_wallet(store, true).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		assert!(all_locked(&wallet, &inputs));
 		assert!(wallet.list_confirmed_funding_inputs().unwrap().is_empty());
 		assert!(test_funding_tx(&wallet, 50_000).await.is_err());
@@ -16435,6 +16537,7 @@ mod tests {
 			FailSwitchStore::failing_only(crate::io::BDK_WALLET_LOCKED_OUTPOINTS_PRIMARY_NAMESPACE);
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
 		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		insert_confirmed_tx(&wallet, wallet_paying_tx(&wallet, 1), 1);
 
 		fail_store.fail_writes.store(true, Ordering::Release);
@@ -16447,6 +16550,7 @@ mod tests {
 		wallet.release_outputs(Vec::new()).await.unwrap();
 		drop(wallet);
 		let wallet = new_test_wallet(store, true).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		assert_eq!(locked_outpoint_count(&wallet), 0);
 		assert!(test_funding_tx(&wallet, 50_000).await.is_ok());
 	}
@@ -16457,6 +16561,7 @@ mod tests {
 	async fn locked_funding_inputs_are_read_back_from_the_recorded_facts() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		insert_confirmed_tx(&wallet, wallet_paying_tx(&wallet, 1), 1);
 		let funding_tx = test_funding_tx(&wallet, 50_000).await.unwrap();
 		let txid = funding_tx.compute_txid();
@@ -16478,6 +16583,7 @@ mod tests {
 	async fn splice_coin_selection_skips_inputs_too_large_to_announce() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		let mut oversized = wallet_paying_tx(&wallet, 1);
 		oversized.output.push(TxOut {
 			value: Amount::ZERO,
@@ -16517,6 +16623,7 @@ mod tests {
 			FailSwitchStore::failing_only(crate::io::BDK_WALLET_LOCKED_OUTPOINTS_PRIMARY_NAMESPACE);
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
 		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		insert_confirmed_tx(&wallet, wallet_paying_tx(&wallet, 1), 1);
 		let payment = TxOut {
 			value: Amount::from_sat(50_000),
@@ -16534,6 +16641,7 @@ mod tests {
 		wallet.release_outputs(Vec::new()).await.unwrap();
 		drop(wallet);
 		let wallet = new_test_wallet(store, true).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		assert_eq!(locked_outpoint_count(&wallet), 0);
 		assert!(Wallet::select_confirmed_utxos(&wallet, Vec::new(), &[payment], fee_rate)
 			.await
@@ -17050,6 +17158,7 @@ mod tests {
 	async fn max_send_amount_matches_drain_and_leaves_wallet_unchanged() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 
 		let dest_script = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([2; 20]));
 		let dest = Address::from_script(&dest_script, bitcoin::Network::Regtest).unwrap();
@@ -17114,6 +17223,7 @@ mod tests {
 
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		let estimate = |amount_sats, retain_reserves, reserve_sats, min_confirmations| {
 			let result = wallet.estimate_send_fee(
 				&dest,
@@ -17201,6 +17311,7 @@ mod tests {
 
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		assert_eq!(
 			wallet.estimate_send_all(&dest, false, 0, Some(rate), None),
 			Err(Error::InsufficientFunds)
@@ -17242,6 +17353,7 @@ mod tests {
 
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		let unconf_coin = wallet_paying_tx(&wallet, 1);
 		let unconf_outpoint = OutPoint::new(unconf_coin.compute_txid(), 0);
 		insert_unconfirmed_tx(&wallet, unconf_coin);
@@ -17361,6 +17473,7 @@ mod tests {
 		] {
 			let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 			let wallet = new_test_wallet(store, false).await;
+			wallet.set_channel_liveness(TestLiveness::empty());
 			let unconf = wallet_paying_tx(&wallet, 1);
 			let unconf_op = OutPoint::new(unconf.compute_txid(), 0);
 			insert_unconfirmed_tx(&wallet, unconf);
@@ -17383,6 +17496,7 @@ mod tests {
 	async fn confirmed_funding_inputs_for_selects_exact_coins_and_refuses_unavailable() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 
 		let conf_a = wallet_paying_tx(&wallet, 1);
 		let op_a = OutPoint::new(conf_a.compute_txid(), 0);
@@ -17853,6 +17967,7 @@ mod tests {
 	/// A wallet holding only `round`'s change, applied at broadcast, with `round` signed.
 	async fn wallet_with_applied_round(store: Arc<DynStore>) -> (Arc<Wallet>, Transaction) {
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		let coin = locked_coin(&wallet, 1).await;
 		let round = round_spending(&wallet, coin, 39_000).await;
 		sign_rounds(&wallet, &[&round]).await;
@@ -17917,6 +18032,7 @@ mod tests {
 		drop(wallet);
 
 		let wallet = new_test_wallet(store, true).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 
 		assert!(is_listed(&wallet, OutPoint::new(round.compute_txid(), 1)));
 		assert!(matches!(test_send(&wallet, 10_000).await, Err(Error::InsufficientFunds)));
@@ -17941,6 +18057,7 @@ mod tests {
 		drop(wallet);
 
 		let wallet = new_test_wallet(store, true).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 
 		assert!(is_listed(&wallet, OutPoint::new(round.compute_txid(), 1)));
 		assert!(matches!(test_send(&wallet, 10_000).await, Err(Error::InsufficientFunds)));
@@ -17956,6 +18073,7 @@ mod tests {
 		drop(wallet);
 
 		let wallet = new_test_wallet(store, true).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 
 		assert!(is_listed(&wallet, OutPoint::new(round.compute_txid(), 1)));
 		assert!(matches!(test_send(&wallet, 10_000).await, Err(Error::InsufficientFunds)));
@@ -18260,6 +18378,7 @@ mod tests {
 	async fn a_discard_never_frees_a_coin_a_signed_round_holds() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		let (x, y) = (owner_coin(&wallet, 1, 1), owner_coin(&wallet, 2, 2));
 		let funding = foreign_funding(9);
 		let stub =
@@ -18285,6 +18404,7 @@ mod tests {
 
 		drop(wallet);
 		let wallet = new_test_wallet(store, true).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		stub_funding_view(&wallet, signed);
 		wallet.sweep_locks_at_start().await.unwrap();
 		assert!(all_locked(&wallet, &[x]));
@@ -18313,6 +18433,7 @@ mod tests {
 	async fn a_discard_at_promotion_keeps_the_promoted_rounds_coin() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		let x = owner_coin(&wallet, 1, 1);
 		let funding = foreign_funding(9);
 		let stub =
@@ -18366,6 +18487,7 @@ mod tests {
 	async fn a_discard_frees_an_unsent_open_and_keeps_a_sent_one() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		owner_coin(&wallet, 1, 1);
 		owner_coin(&wallet, 2, 2);
 		stub_funding_view(&wallet, view_of(1, None, vec![], &[]));
@@ -18392,6 +18514,7 @@ mod tests {
 		let failing = FailSwitchStore::failing_only(INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE);
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(failing.clone()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		owner_coin(&wallet, 1, 1);
 		stub_funding_view(&wallet, view_of(1, None, vec![], &[]));
 		let open = test_funding_tx(&wallet, 50_000).await.unwrap();
@@ -18415,6 +18538,7 @@ mod tests {
 	async fn an_open_retired_unsent_is_dropped_from_its_broadcast() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		owner_coin(&wallet, 1, 1);
 		stub_funding_view(&wallet, view_of(1, None, vec![], &[]));
 		let open = test_funding_tx(&wallet, 50_000).await.unwrap();
@@ -18446,6 +18570,7 @@ mod tests {
 	async fn an_unsent_open_retires_at_its_channels_close() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		owner_coin(&wallet, 1, 1);
 		let stub = stub_funding_view(&wallet, view_of(1, None, vec![], &[]));
 		let open = test_funding_tx(&wallet, 50_000).await.unwrap();
@@ -18469,6 +18594,7 @@ mod tests {
 	async fn a_signed_round_refuses_a_coin_a_canonical_send_spends() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		let (x, y) = (owner_coin(&wallet, 1, 1), owner_coin(&wallet, 2, 2));
 		let funding = foreign_funding(9);
 		stub_funding_view(&wallet, view_of(1, Some(funding), vec![], &[]));
@@ -18552,6 +18678,7 @@ mod tests {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(failing.clone()));
 		let (cell, _woken) = FailStopCell::new(None);
 		let wallet = new_test_wallet_stopping_on(store, false, Arc::clone(&cell)).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		let (x, y) = (owner_coin(&wallet, 1, 1), owner_coin(&wallet, 2, 2));
 		let funding = foreign_funding(9);
 		let stub =
@@ -18583,6 +18710,7 @@ mod tests {
 	async fn a_dropped_contribution_frees_only_what_its_selection_locked() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		let (x, y) = (owner_coin(&wallet, 1, 1), owner_coin(&wallet, 2, 2));
 		let unowned = owner_coin(&wallet, 3, 3);
 		wallet.lock_outpoints(vec![unowned]).await.unwrap();
@@ -18608,6 +18736,7 @@ mod tests {
 		let failing = FailSwitchStore::failing_only(BDK_WALLET_DESCRIPTOR_PRIMARY_NAMESPACE);
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(failing.clone()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		owner_coin(&wallet, 1, 1);
 		stub_funding_view(&wallet, view_of(1, None, vec![], &[]));
 		let open = test_funding_tx(&wallet, 50_000).await.unwrap();
@@ -18624,6 +18753,7 @@ mod tests {
 		let failing = FailSwitchStore::failing_only(INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE);
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(failing.clone()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		owner_coin(&wallet, 1, 1);
 		stub_funding_view(&wallet, view_of(1, None, vec![], &[]));
 		let open = test_funding_tx(&wallet, 50_000).await.unwrap();
@@ -18647,6 +18777,7 @@ mod tests {
 		let (cell, _woken) = FailStopCell::new(None);
 		let wallet =
 			new_test_wallet_stopping_on(Arc::clone(&store), false, Arc::clone(&cell)).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		owner_coin(&wallet, 1, 1);
 		let open = test_funding_tx(&wallet, 50_000).await.unwrap();
 		let inputs = spent_outpoints(&open);
@@ -18666,6 +18797,7 @@ mod tests {
 		drop(wallet);
 		failing.fail_writes.store(false, Ordering::Release);
 		let wallet = new_test_wallet(store, true).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		assert_eq!(wallet.owned_outpoints(), Some(inputs.iter().copied().collect()));
 		assert!(all_locked(&wallet, &inputs));
 	}
@@ -18675,6 +18807,7 @@ mod tests {
 	async fn a_signed_round_owns_an_input_whose_parent_is_not_canonical() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		let x = owner_coin(&wallet, 1, 1);
 		let parent = wallet_paying_tx(&wallet, 2);
 		let y = OutPoint::new(parent.compute_txid(), 0);
@@ -19082,6 +19215,7 @@ mod tests {
 	async fn a_tracked_round_and_its_bump_sign_after_a_rebuild() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		let (x, held) = (owner_coin(&wallet, 1, 1), owner_coin(&wallet, 2, 2));
 		let added = owner_coin(&wallet, 3, 3);
 		let funding = foreign_funding(9);
@@ -19090,6 +19224,7 @@ mod tests {
 
 		drop(wallet);
 		let wallet = new_test_wallet(store, true).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		let round = splice_round(funding, &[x], 1);
 		let txid = round.compute_txid();
 		let awaiting = view_of(1, Some(funding), vec![(Some(txid), vec![x])], &[txid]);
@@ -19130,6 +19265,7 @@ mod tests {
 	async fn an_abandoned_round_keeps_a_coin_an_earlier_round_may_still_spend() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		let x = owner_coin(&wallet, 1, 1);
 		let channel = owner_chan(1);
 		let funding = foreign_funding(9);
@@ -19159,6 +19295,7 @@ mod tests {
 		drop(wallet);
 		write_owners_key(&store, INPUT_OWNERS_PERSISTENCE_KEY, Vec::new()).await;
 		let wallet = new_test_wallet(Arc::clone(&store), true).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		let stub = stub_funding_view(&wallet, awaiting);
 		wallet.sweep_locks_at_start().await.unwrap();
 		assert_eq!(owners_on_record(&store).await.round_txids(channel), [c_txid].into());
@@ -19174,6 +19311,7 @@ mod tests {
 
 		drop(wallet);
 		let wallet = new_test_wallet(Arc::clone(&store), true).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		stub_funding_view(&wallet, aborted);
 		wallet.sweep_locks_at_start().await.unwrap();
 		assert!(all_locked(&wallet, &[x]));
@@ -20408,6 +20546,7 @@ mod tests {
 		let gated = NamespaceGatedStore::new(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE);
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(gated.clone()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		owner_coin(&wallet, 1, 1);
 		let open = test_funding_tx(&wallet, 50_000).await.unwrap();
 		let inputs = spent_outpoints(&open);
@@ -20450,6 +20589,7 @@ mod tests {
 		let fail_store = FailSwitchStore::failing_only(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE);
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
 		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
 		stub_funding_view(&wallet, LdkView::default());
 		owner_coin(&wallet, 1, 1);
 		let open = test_funding_tx(&wallet, 50_000).await.unwrap();

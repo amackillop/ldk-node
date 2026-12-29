@@ -5,17 +5,35 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
-//! The economics of the claims a force-closed channel leaves for the on-chain wallet to fund.
+//! Economics, broadcast recording, coin reservation, and claim input eligibility for
+//! force-close and HTLC bump transactions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::{Arc, Mutex};
 
-use lightning::chain::chaininterface::FEERATE_FLOOR_SATS_PER_KW;
+use bitcoin::blockdata::constants::COINBASE_MATURITY;
+use bitcoin::{OutPoint, Psbt, Transaction, TxOut, Txid};
+use lightning::chain::chaininterface::{
+	BroadcasterInterface, TransactionType as LdkTransactionType, FEERATE_FLOOR_SATS_PER_KW,
+};
 use lightning::chain::channelmonitor::{OpenBumpClaim, OpenBumpClaimKind};
+use lightning::chain::ClaimId;
 use lightning::ln::chan_utils::{
 	aggregated_htlc_success_input_output_pair_weight,
 	aggregated_htlc_timeout_input_output_pair_weight, EMPTY_WITNESS_WEIGHT,
 };
+use lightning::ln::types::ChannelId;
+use lightning::util::wallet_utils::{
+	CoinSelection, CoinSelectionSource, Input, Wallet as LdkWallet,
+};
 use lightning_types::features::ChannelTypeFeatures;
+
+use super::persist::{KVStoreWalletPersister, UnfinishedSync};
+use super::{synced_event_txids, Wallet};
+use crate::logger::{log_error, LdkLogger, Logger};
+use crate::Broadcaster;
+use crate::Error;
 
 // Version, locktime, both counts and the segwit marker and flag.
 const TX_OVERHEAD_WEIGHT: u64 = (4 + 4 + 1 + 1) * 4 + 2;
@@ -95,6 +113,581 @@ pub(crate) fn has_economic_open_bump_claims(claims: &[OpenBumpClaim]) -> bool {
 		htlc_value_ceiling_kwu(has_preimage, total_amount_sat, htlc_count, commitment_htlc_count)
 			>= FEERATE_FLOOR_SATS_PER_KW
 	})
+}
+
+fn is_wallet_outpoint(wallet: &bdk_wallet::Wallet, outpoint: OutPoint) -> bool {
+	wallet
+		.tx_graph()
+		.get_txout(outpoint)
+		.is_some_and(|txout| wallet.is_mine(txout.script_pubkey.clone()))
+}
+
+/// Wraps a broadcaster so wallet-funded bump/claim transactions enter the in-memory wallet and
+/// `pending_bump_syncs` synchronously before broadcast, without waiting on disk I/O.
+pub(crate) struct BumpBroadcaster<B = Arc<Broadcaster>> {
+	inner: B,
+	wallet: Arc<Wallet>,
+}
+
+impl<B> BumpBroadcaster<B> {
+	pub(crate) fn new(inner: B, wallet: Arc<Wallet>) -> Self {
+		Self { inner, wallet }
+	}
+}
+
+impl<B: BroadcasterInterface> BroadcasterInterface for BumpBroadcaster<B> {
+	fn broadcast_transactions(&self, txs: &[(&Transaction, LdkTransactionType)]) {
+		self.wallet.record_bump_broadcast(txs);
+		self.inner.broadcast_transactions(txs);
+	}
+}
+
+enum ScopedSelectionSlot {
+	Consumed,
+	Ready(CoinSelection),
+}
+
+/// Releases the scoped coin selection installed on [`BumpCoinSelectionSource`] on drop.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by close_bump planner"))]
+pub(crate) struct ScopedBumpSelectionGuard {
+	source: Arc<BumpCoinSelectionSource>,
+}
+
+impl Drop for ScopedBumpSelectionGuard {
+	fn drop(&mut self) {
+		*self.source.scoped_selection.lock().expect("lock") = None;
+	}
+}
+
+/// `CoinSelectionSource` for `BumpTransactionEventHandler`.
+///
+/// Serves a single-use scoped selection when installed, fails closed if the handler retries inside
+/// that scope, and otherwise delegates to LDK's `Wallet` wrapper.
+pub(crate) struct BumpCoinSelectionSource {
+	wallet: Arc<Wallet>,
+	fallback: LdkWallet<Arc<Wallet>, Arc<Logger>>,
+	scoped_selection: Mutex<Option<ScopedSelectionSlot>>,
+}
+
+impl BumpCoinSelectionSource {
+	pub(crate) fn new(wallet: Arc<Wallet>, logger: Arc<Logger>) -> Self {
+		let fallback = LdkWallet::new(Arc::clone(&wallet), logger);
+		Self { wallet, fallback, scoped_selection: Mutex::new(None) }
+	}
+
+	#[cfg_attr(not(test), expect(dead_code, reason = "used by close_bump planner"))]
+	pub(crate) fn install_scoped_selection(
+		self: &Arc<Self>, selection: CoinSelection,
+	) -> Option<ScopedBumpSelectionGuard> {
+		let mut slot = self.scoped_selection.lock().expect("lock");
+		if slot.is_some() {
+			return None;
+		}
+		*slot = Some(ScopedSelectionSlot::Ready(selection));
+		drop(slot);
+		Some(ScopedBumpSelectionGuard { source: Arc::clone(self) })
+	}
+}
+
+impl CoinSelectionSource for BumpCoinSelectionSource {
+	fn select_confirmed_utxos<'a>(
+		&'a self, claim_id: Option<ClaimId>, must_spend: Vec<Input>, must_pay_to: &'a [TxOut],
+		target_feerate_sat_per_1000_weight: u32, max_tx_weight: u64,
+	) -> impl Future<Output = Result<CoinSelection, ()>> + Send + 'a {
+		async move {
+			let scoped = {
+				let mut slot = self.scoped_selection.lock().expect("lock");
+				match slot.take() {
+					Some(ScopedSelectionSlot::Ready(selection)) => {
+						*slot = Some(ScopedSelectionSlot::Consumed);
+						Some(Ok(selection))
+					},
+					Some(ScopedSelectionSlot::Consumed) => {
+						*slot = Some(ScopedSelectionSlot::Consumed);
+						Some(Err(()))
+					},
+					None => None,
+				}
+			};
+			if let Some(result) = scoped {
+				return result;
+			}
+			self.fallback
+				.select_confirmed_utxos(
+					claim_id,
+					must_spend,
+					must_pay_to,
+					target_feerate_sat_per_1000_weight,
+					max_tx_weight,
+				)
+				.await
+		}
+	}
+
+	fn sign_psbt<'a>(
+		&'a self, psbt: Psbt,
+	) -> impl Future<Output = Result<Transaction, ()>> + Send + 'a {
+		async move { self.wallet.sign_psbt_inner(psbt) }
+	}
+}
+
+/// Keeps a planned bump action's wallet inputs reserved in `Wallet::in_flight_bump_inputs` until
+/// the action completes or is dropped.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by close_bump planner"))]
+pub(crate) struct BumpSelectionGuard {
+	wallet: Arc<Wallet>,
+	inputs: Vec<OutPoint>,
+}
+
+impl Drop for BumpSelectionGuard {
+	fn drop(&mut self) {
+		let mut in_flight = self.wallet.in_flight_bump_inputs.lock().expect("lock");
+		for outpoint in &self.inputs {
+			if let Some(count) = in_flight.get_mut(outpoint) {
+				*count = count.saturating_sub(1);
+				if *count == 0 {
+					in_flight.remove(outpoint);
+				}
+			}
+		}
+	}
+}
+
+/// Weight and fee of a commitment transaction for package feerate calculation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CommitmentPackage {
+	pub(crate) weight_wu: u64,
+	pub(crate) fee_sat: u64,
+}
+
+/// An active (non-superseded) live bump or claim transaction tracked in BDK's tx graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LiveBumpTx {
+	pub(crate) txid: Txid,
+	pub(crate) tx: Transaction,
+	pub(crate) wallet_inputs: Vec<OutPoint>,
+	pub(crate) non_wallet_inputs: Vec<OutPoint>,
+	pub(crate) fee_sat: u64,
+	pub(crate) weight_wu: u64,
+	pub(crate) rate_kwu: u32,
+	pub(crate) child_rate_kwu: u32,
+}
+
+/// Classification of unconfirmed bump/claim transactions in BDK's tx graph.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BumpTxClassification {
+	pub(crate) confirmed_ahead_of_bdk_inputs: HashSet<OutPoint>,
+	#[cfg_attr(not(test), expect(dead_code, reason = "used by close_bump planner"))]
+	pub(crate) dead_bump_txids: HashSet<Txid>,
+	pub(crate) active_live_bump_txs: Vec<LiveBumpTx>,
+}
+
+struct BumpTxCandidate {
+	txid: Txid,
+	tx: Transaction,
+	wallet_inputs: Vec<OutPoint>,
+	non_wallet_inputs: Vec<OutPoint>,
+}
+
+fn claim_amount_sat(claim: &OpenBumpClaim) -> u64 {
+	match claim.kind {
+		OpenBumpClaimKind::ChannelCloseAnchor { amount_sat } => amount_sat,
+		OpenBumpClaimKind::HolderHtlc { amount_sat, .. } => amount_sat,
+	}
+}
+
+fn is_confirmed_ahead_of_bdk(
+	txid: Txid, non_wallet_inputs: &[OutPoint],
+	all_open_claims: &HashMap<OutPoint, (ChannelId, OpenBumpClaim)>, bdk_tip_height: u32,
+) -> bool {
+	non_wallet_inputs.iter().any(|outpoint| {
+		let Some((_, claim)) = all_open_claims.get(outpoint) else { return false };
+		let Some(spend) = claim.confirmed_spend else { return false };
+		if bdk_tip_height >= spend.height {
+			return false;
+		}
+		match claim.kind {
+			OpenBumpClaimKind::ChannelCloseAnchor { .. } => spend.txid == outpoint.txid,
+			OpenBumpClaimKind::HolderHtlc { .. } => spend.txid == txid,
+		}
+	})
+}
+
+fn is_dead_bump_tx(
+	txid: Txid, non_wallet_inputs: &[OutPoint],
+	all_open_claims: &HashMap<OutPoint, (ChannelId, OpenBumpClaim)>,
+) -> bool {
+	non_wallet_inputs.iter().any(|outpoint| {
+		let Some((_, claim)) = all_open_claims.get(outpoint) else { return false };
+		let Some(spend) = claim.confirmed_spend else { return false };
+		match claim.kind {
+			OpenBumpClaimKind::ChannelCloseAnchor { .. } => spend.txid != outpoint.txid,
+			OpenBumpClaimKind::HolderHtlc { .. } => spend.txid != txid,
+		}
+	})
+}
+
+/// Classifies unconfirmed bump/claim transactions in `wallet`'s tx graph against `all_open_claims`.
+pub(crate) fn classify_bump_txs(
+	wallet: &bdk_wallet::Wallet, all_open_claims: &HashMap<OutPoint, (ChannelId, OpenBumpClaim)>,
+	commitment_packages: &HashMap<Txid, CommitmentPackage>,
+) -> BumpTxClassification {
+	if all_open_claims.is_empty() {
+		return BumpTxClassification::default();
+	}
+	let bdk_tip_height = wallet.latest_checkpoint().height();
+	let graph = wallet.tx_graph();
+	let confirmed_txids: HashSet<Txid> = wallet
+		.transactions()
+		.filter(|tx| tx.chain_position.is_confirmed())
+		.map(|tx| tx.tx_node.txid)
+		.collect();
+
+	let candidates: Vec<BumpTxCandidate> = graph
+		.full_txs()
+		.filter(|node| !confirmed_txids.contains(&node.txid))
+		.filter_map(|node| {
+			let (wallet_inputs, non_wallet_inputs): (Vec<_>, Vec<_>) = node
+				.tx
+				.input
+				.iter()
+				.map(|txin| txin.previous_output)
+				.partition(|outpoint| is_wallet_outpoint(wallet, *outpoint));
+			if non_wallet_inputs.is_empty() {
+				return None;
+			}
+			Some(BumpTxCandidate {
+				txid: node.txid,
+				tx: node.tx.as_ref().clone(),
+				wallet_inputs,
+				non_wallet_inputs,
+			})
+		})
+		.collect();
+
+	let mut confirmed_ahead_of_bdk_inputs = HashSet::new();
+	let mut dead_bump_txids = HashSet::new();
+
+	for candidate in &candidates {
+		if is_confirmed_ahead_of_bdk(
+			candidate.txid,
+			&candidate.non_wallet_inputs,
+			all_open_claims,
+			bdk_tip_height,
+		) {
+			confirmed_ahead_of_bdk_inputs.extend(candidate.wallet_inputs.iter().copied());
+		} else if is_dead_bump_tx(candidate.txid, &candidate.non_wallet_inputs, all_open_claims) {
+			dead_bump_txids.insert(candidate.txid);
+		}
+	}
+
+	let mut raw_live: Vec<LiveBumpTx> = candidates
+		.into_iter()
+		.filter(|candidate| {
+			!graph
+				.direct_conflicts(&candidate.tx)
+				.any(|(_, conflict_txid)| confirmed_txids.contains(&conflict_txid))
+				&& candidate.non_wallet_inputs.iter().all(|outpoint| {
+					all_open_claims
+						.get(outpoint)
+						.is_some_and(|(_, claim)| claim.confirmed_spend.is_none())
+				}) && candidate
+				.wallet_inputs
+				.iter()
+				.all(|outpoint| !confirmed_ahead_of_bdk_inputs.contains(outpoint))
+		})
+		.map(|candidate| {
+			let wallet_in_sat: u64 = candidate
+				.wallet_inputs
+				.iter()
+				.filter_map(|outpoint| graph.get_txout(*outpoint))
+				.map(|txout| txout.value.to_sat())
+				.fold(0u64, u64::saturating_add);
+			let claim_in_sat: u64 = candidate
+				.non_wallet_inputs
+				.iter()
+				.filter_map(|outpoint| all_open_claims.get(outpoint))
+				.map(|(_, claim)| claim_amount_sat(claim))
+				.fold(0u64, u64::saturating_add);
+			let output_sat: u64 = candidate
+				.tx
+				.output
+				.iter()
+				.map(|txout| txout.value.to_sat())
+				.fold(0u64, u64::saturating_add);
+			let fee_sat = wallet_in_sat.saturating_add(claim_in_sat).saturating_sub(output_sat);
+			let weight_wu = candidate.tx.weight().to_wu();
+			let child_rate_kwu = rate_from_budget(fee_sat, weight_wu);
+			let rate_kwu = candidate
+				.non_wallet_inputs
+				.iter()
+				.find_map(|outpoint| {
+					let (_, claim) = all_open_claims.get(outpoint)?;
+					matches!(claim.kind, OpenBumpClaimKind::ChannelCloseAnchor { .. })
+						.then(|| commitment_packages.get(&outpoint.txid))
+						.flatten()
+				})
+				.map_or(child_rate_kwu, |pkg| {
+					rate_from_budget(
+						pkg.fee_sat.saturating_add(fee_sat),
+						pkg.weight_wu.saturating_add(weight_wu),
+					)
+				});
+			LiveBumpTx {
+				txid: candidate.txid,
+				tx: candidate.tx,
+				wallet_inputs: candidate.wallet_inputs,
+				non_wallet_inputs: candidate.non_wallet_inputs,
+				fee_sat,
+				weight_wu,
+				rate_kwu,
+				child_rate_kwu,
+			}
+		})
+		.collect();
+
+	raw_live.sort_by(|a, b| (b.fee_sat, b.rate_kwu, b.txid).cmp(&(a.fee_sat, a.rate_kwu, a.txid)));
+	let mut accepted_inputs = HashSet::new();
+	let mut active_live_bump_txs = Vec::new();
+	for live in raw_live {
+		let conflicts = live
+			.wallet_inputs
+			.iter()
+			.chain(live.non_wallet_inputs.iter())
+			.any(|outpoint| accepted_inputs.contains(outpoint));
+		if !conflicts {
+			accepted_inputs.extend(live.wallet_inputs.iter().copied());
+			accepted_inputs.extend(live.non_wallet_inputs.iter().copied());
+			active_live_bump_txs.push(live);
+		}
+	}
+
+	BumpTxClassification { confirmed_ahead_of_bdk_inputs, dead_bump_txids, active_live_bump_txs }
+}
+
+/// A confirmed wallet output eligible for bump/claim coin selection.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by close_bump planner"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EligibleBumpUtxo {
+	pub(crate) outpoint: OutPoint,
+	pub(crate) txout: TxOut,
+}
+
+/// Tiered eligible outputs and mandatory replacement inputs for a bump/claim action.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by close_bump planner"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EligibleBumpUtxos {
+	pub(crate) tier1: Vec<EligibleBumpUtxo>,
+	pub(crate) tier2: Vec<EligibleBumpUtxo>,
+	pub(crate) mandatory_inputs: HashSet<OutPoint>,
+}
+
+/// Per-action constraints for [`eligible_bump_utxos`].
+#[cfg_attr(not(test), expect(dead_code, reason = "used by close_bump planner"))]
+pub(crate) struct BumpEligibilityQuery<'a> {
+	pub(crate) locked_excluded: &'a HashSet<OutPoint>,
+	pub(crate) event_used_coins: &'a HashSet<OutPoint>,
+	pub(crate) allowed_own_outpoints: &'a HashSet<OutPoint>,
+	pub(crate) preimage_channel_id: Option<ChannelId>,
+	pub(crate) rep_wallet_inputs: &'a HashSet<OutPoint>,
+}
+
+/// Computes Tier 1 (free / own-batch / own-rep), Tier 2 (preemptable same-channel timeout), and
+/// mandatory inputs (intersected with Tier 1 so exclusion always beats mandatory).
+#[cfg_attr(not(test), expect(dead_code, reason = "used by close_bump planner"))]
+pub(crate) fn eligible_bump_utxos(
+	wallet: &bdk_wallet::Wallet, all_open_claims: &HashMap<OutPoint, (ChannelId, OpenBumpClaim)>,
+	classification: &BumpTxClassification, query: &BumpEligibilityQuery<'_>,
+) -> EligibleBumpUtxos {
+	let tip_height = wallet.latest_checkpoint().height();
+	let graph = wallet.tx_graph();
+	let confirmed_txids: HashSet<Txid> = wallet
+		.transactions()
+		.filter(|tx| tx.chain_position.is_confirmed())
+		.map(|tx| tx.tx_node.txid)
+		.collect();
+	let active_live_txids: HashSet<Txid> =
+		classification.active_live_bump_txs.iter().map(|live| live.txid).collect();
+
+	let mut tier1 = Vec::new();
+	let mut tier2 = Vec::new();
+
+	for output in wallet.list_output() {
+		let Some(confirmation_height) = output.chain_position.confirmation_height_upper_bound()
+		else {
+			continue;
+		};
+		let is_immature_coinbase =
+			graph.get_tx(output.outpoint.txid).is_some_and(|tx| tx.is_coinbase())
+				&& tip_height.saturating_sub(confirmation_height) + 1 < COINBASE_MATURITY;
+		if is_immature_coinbase {
+			continue;
+		}
+		let outspends = graph.outspends(output.outpoint);
+		if outspends.iter().any(|spender| confirmed_txids.contains(spender)) {
+			continue;
+		}
+		if query.event_used_coins.contains(&output.outpoint)
+			|| classification.confirmed_ahead_of_bdk_inputs.contains(&output.outpoint)
+		{
+			continue;
+		}
+		let has_non_bump_canonical_spender = outspends.iter().any(|spender| {
+			wallet.get_tx(*spender).is_some_and(|tx| !tx.chain_position.is_confirmed())
+				&& !active_live_txids.contains(spender)
+				&& !classification.dead_bump_txids.contains(spender)
+		});
+		if has_non_bump_canonical_spender || query.locked_excluded.contains(&output.outpoint) {
+			continue;
+		}
+
+		let live_spenders: Vec<&LiveBumpTx> = classification
+			.active_live_bump_txs
+			.iter()
+			.filter(|live| live.wallet_inputs.contains(&output.outpoint))
+			.collect();
+		let is_own = |live: &&LiveBumpTx| {
+			live.non_wallet_inputs
+				.iter()
+				.all(|outpoint| query.allowed_own_outpoints.contains(outpoint))
+		};
+		let utxo = EligibleBumpUtxo { outpoint: output.outpoint, txout: output.txout };
+
+		if live_spenders.is_empty() || live_spenders.iter().all(is_own) {
+			tier1.push(utxo);
+		} else if let Some(this_channel) = query.preimage_channel_id {
+			let all_foreign_are_preemptable_timeouts =
+				live_spenders.iter().filter(|live| !is_own(live)).all(|live| {
+					live.non_wallet_inputs.iter().all(|outpoint| {
+						matches!(
+							all_open_claims.get(outpoint),
+							Some((channel_id, claim))
+								if *channel_id == this_channel
+									&& matches!(
+										claim.kind,
+										OpenBumpClaimKind::HolderHtlc { has_preimage: false, .. }
+									)
+						)
+					})
+				});
+			if all_foreign_are_preemptable_timeouts {
+				tier2.push(utxo);
+			}
+		}
+	}
+
+	tier1.sort_by_key(|utxo| utxo.outpoint);
+	tier2.sort_by_key(|utxo| utxo.outpoint);
+	let tier1_outpoints: HashSet<OutPoint> = tier1.iter().map(|utxo| utxo.outpoint).collect();
+	let mandatory_inputs = query
+		.rep_wallet_inputs
+		.iter()
+		.copied()
+		.filter(|outpoint| tier1_outpoints.contains(outpoint))
+		.collect();
+
+	EligibleBumpUtxos { tier1, tier2, mandatory_inputs }
+}
+
+impl Wallet {
+	/// Applies newly broadcast or evicted wallet-funded bump/claim transactions to `self.inner`
+	/// and queues their `UnfinishedSync` entries before returning, without disk I/O.
+	pub(super) fn record_bump_broadcast(&self, txs: &[(&Transaction, LdkTransactionType)]) {
+		let mut locked_wallet = self.inner.lock().expect("lock");
+		for (tx, _tx_type) in txs {
+			let spends_wallet_utxo = tx
+				.input
+				.iter()
+				.any(|txin| is_wallet_outpoint(&locked_wallet, txin.previous_output));
+			if !spends_wallet_utxo || locked_wallet.get_tx(tx.compute_txid()).is_some() {
+				continue;
+			}
+			let seen_at = Self::next_seen_at(&locked_wallet, tx);
+			let events = locked_wallet.apply_unconfirmed_txs_events([((*tx).clone(), seen_at)]);
+			let change_set = locked_wallet.take_staged().unwrap_or_default();
+			let tip_height = locked_wallet.latest_checkpoint().height();
+			self.pending_bump_syncs.lock().expect("lock").push_back(UnfinishedSync {
+				txids: synced_event_txids(&events),
+				events,
+				tip_height,
+				unlock_confirmed: false,
+				change_set,
+			});
+		}
+	}
+
+	/// Moves queued bump syncs into `locked_persister.unfinished_syncs` in strict FIFO order.
+	///
+	/// Caller must hold both `self.persister` and `self.inner`.
+	pub(super) fn flush_pending_bump_syncs_locked(
+		&self, locked_persister: &mut KVStoreWalletPersister,
+	) {
+		let mut pending = self.pending_bump_syncs.lock().expect("lock");
+		while let Some(sync) = pending.pop_front() {
+			locked_persister.push_unfinished_sync(sync);
+		}
+	}
+
+	/// Flushes queued bump syncs and drains `unfinished_syncs`, logging and swallowing errors so
+	/// claim handling never fails the event.
+	pub(crate) async fn finish_bump_broadcast(&self) {
+		let mut locked_persister = self.persister.lock().await;
+		{
+			let _locked_wallet = self.inner.lock().expect("lock");
+			self.flush_pending_bump_syncs_locked(&mut locked_persister);
+		}
+		if let Err(e) = self.drain_unfinished_syncs(&mut locked_persister).await {
+			log_error!(
+				self.logger,
+				"Failed to persist bump broadcast sync, the next sync retries it: {}",
+				e
+			);
+		}
+	}
+
+	/// Reads open bump claims before locking `self.inner`. Fails closed if `channel_liveness` is
+	/// unset or returns `None`.
+	pub(super) fn open_bump_claims_for_selection(
+		&self,
+	) -> Result<HashMap<OutPoint, (ChannelId, OpenBumpClaim)>, Error> {
+		self.channel_liveness.get().and_then(|liveness| liveness.open_bump_claims()).ok_or_else(
+			|| {
+				log_error!(self.logger, "Refusing coin selection: channel state is unavailable");
+				Error::NotRunning
+			},
+		)
+	}
+
+	/// Refcount-reserves `inputs` in `self.in_flight_bump_inputs`. Safe to call under `self.inner`.
+	#[cfg_attr(not(test), expect(dead_code, reason = "used by close_bump planner"))]
+	pub(super) fn reserve_in_flight_bump_inputs(
+		self: &Arc<Self>, inputs: Vec<OutPoint>,
+	) -> BumpSelectionGuard {
+		let mut unique: Vec<OutPoint> = inputs;
+		unique.sort();
+		unique.dedup();
+		let mut in_flight = self.in_flight_bump_inputs.lock().expect("lock");
+		for &outpoint in &unique {
+			*in_flight.entry(outpoint).or_insert(0) += 1;
+		}
+		drop(in_flight);
+		BumpSelectionGuard { wallet: Arc::clone(self), inputs: unique }
+	}
+
+	/// Returns wallet inputs currently reserved by in-flight, active live, or
+	/// confirmed-ahead-of-BDK bump/claim transactions.
+	pub(super) fn reserved_bump_inputs(
+		&self, open_claims: &HashMap<OutPoint, (ChannelId, OpenBumpClaim)>,
+		locked_wallet: &bdk_wallet::Wallet,
+	) -> HashSet<OutPoint> {
+		let classification = classify_bump_txs(locked_wallet, open_claims, &HashMap::new());
+		let mut reserved = classification.confirmed_ahead_of_bdk_inputs;
+		reserved.extend(
+			classification.active_live_bump_txs.into_iter().flat_map(|live| live.wallet_inputs),
+		);
+		reserved.extend(self.in_flight_bump_inputs.lock().expect("lock").keys().copied());
+		reserved
+	}
 }
 
 #[cfg(test)]
@@ -283,5 +876,1846 @@ mod tests {
 		drop(runtime);
 
 		assert_eq!(liveness.open_bump_claims(), None);
+	}
+
+	mod bump_tx_tests {
+		use std::sync::atomic::{AtomicBool, Ordering};
+		use std::sync::{Arc, Mutex};
+		use std::time::Duration;
+
+		use bdk_chain::{BlockId, ConfirmationBlockTime, TxUpdate};
+		use bdk_wallet::KeychainKind;
+		use bitcoin::absolute::LockTime;
+		use bitcoin::block::Header;
+		use bitcoin::hashes::Hash;
+		use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+		use bitcoin::transaction::Version;
+		use bitcoin::{
+			Amount, Block, BlockHash, CompactTarget, FeeRate, Network, OutPoint, ScriptBuf,
+			Sequence, Transaction, TxIn, TxMerkleNode, TxOut, Txid, Witness,
+		};
+		use lightning::chain::chaininterface::{
+			BroadcasterInterface, TransactionType as LdkTransactionType,
+		};
+		use lightning::chain::channelmonitor::{ConfirmedSpend, OpenBumpClaim, OpenBumpClaimKind};
+		use lightning::chain::{ClaimId, Listen};
+		use lightning::io;
+		use lightning::ln::types::ChannelId;
+		use lightning::util::persist::{
+			KVStore, PageToken, PaginatedKVStore, PaginatedListResponse,
+		};
+		use lightning::util::wallet_utils::{CoinSelection, CoinSelectionSource, ConfirmedUtxo};
+
+		use super::super::*;
+		use crate::builder::NodeBuilder;
+		use crate::config::Config;
+		use crate::entropy::NodeEntropy;
+		use crate::event::Event;
+		use crate::fail_stop::{FailStopCell, FailStopOperation, FailStopRecord};
+		use crate::io::test_utils::{random_storage_path, InMemoryStore};
+		use crate::payment::store::TransactionType;
+		use crate::payment::{
+			ConfirmationStatus, OnchainOperationId, PaymentDirection, PaymentKind, PaymentStatus,
+		};
+		use crate::wallet::input_owners::{InputOwners, SignedRound};
+		use crate::wallet::owned_locks::SignedRoundError;
+		use crate::wallet::provenance::{ChannelLiveness, ChannelOutput};
+		use crate::wallet::{OnchainPaymentTracker, OnchainSendAmount, PreparedSendAmount};
+		use crate::{Error, Node, NodeMetrics, PersistedNodeMetrics};
+		use lightning::ln::channelmanager::PaymentId;
+
+		#[derive(Clone)]
+		struct ToggleFailStore {
+			inner: Arc<InMemoryStore>,
+			fail_writes: Arc<AtomicBool>,
+		}
+
+		impl ToggleFailStore {
+			fn new() -> Self {
+				Self {
+					inner: Arc::new(InMemoryStore::new()),
+					fail_writes: Arc::new(AtomicBool::new(false)),
+				}
+			}
+		}
+
+		impl KVStore for ToggleFailStore {
+			fn read(
+				&self, primary: &str, secondary: &str, key: &str,
+			) -> impl Future<Output = Result<Vec<u8>, io::Error>> + 'static + Send {
+				KVStore::read(&*self.inner, primary, secondary, key)
+			}
+
+			fn write(
+				&self, primary: &str, secondary: &str, key: &str, buf: Vec<u8>,
+			) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
+				let inner = Arc::clone(&self.inner);
+				let fail = self.fail_writes.load(Ordering::SeqCst);
+				let primary = primary.to_owned();
+				let secondary = secondary.to_owned();
+				let key = key.to_owned();
+				async move {
+					if fail {
+						return Err(io::Error::new(io::ErrorKind::Other, "injected write failure"));
+					}
+					KVStore::write(&*inner, &primary, &secondary, &key, buf).await
+				}
+			}
+
+			fn remove(
+				&self, primary: &str, secondary: &str, key: &str, lazy: bool,
+			) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
+				KVStore::remove(&*self.inner, primary, secondary, key, lazy)
+			}
+
+			fn list(
+				&self, primary: &str, secondary: &str,
+			) -> impl Future<Output = Result<Vec<String>, io::Error>> + 'static + Send {
+				KVStore::list(&*self.inner, primary, secondary)
+			}
+		}
+
+		impl PaginatedKVStore for ToggleFailStore {
+			fn list_paginated(
+				&self, primary: &str, secondary: &str, page_token: Option<PageToken>,
+			) -> impl Future<Output = Result<PaginatedListResponse, io::Error>> + 'static + Send
+			{
+				PaginatedKVStore::list_paginated(&*self.inner, primary, secondary, page_token)
+			}
+		}
+
+		struct RecordingBroadcaster {
+			calls: Mutex<Vec<Vec<Txid>>>,
+		}
+
+		impl RecordingBroadcaster {
+			fn new() -> Self {
+				Self { calls: Mutex::new(Vec::new()) }
+			}
+		}
+
+		impl BroadcasterInterface for RecordingBroadcaster {
+			fn broadcast_transactions(&self, txs: &[(&Transaction, LdkTransactionType)]) {
+				let txids = txs.iter().map(|(tx, _)| tx.compute_txid()).collect();
+				self.calls.lock().unwrap().push(txids);
+			}
+		}
+
+		struct MapLiveness {
+			claims: Mutex<Option<HashMap<OutPoint, (ChannelId, OpenBumpClaim)>>>,
+		}
+
+		impl MapLiveness {
+			fn new(claims: HashMap<OutPoint, (ChannelId, OpenBumpClaim)>) -> Arc<Self> {
+				Arc::new(Self { claims: Mutex::new(Some(claims)) })
+			}
+
+			fn unavailable() -> Arc<Self> {
+				Arc::new(Self { claims: Mutex::new(None) })
+			}
+		}
+
+		impl ChannelLiveness for MapLiveness {
+			fn live_channels(&self) -> Option<HashSet<ChannelId>> {
+				Some(HashSet::new())
+			}
+
+			fn channel_outputs(&self) -> Option<Vec<ChannelOutput>> {
+				Some(Vec::new())
+			}
+
+			fn spendable_txouts(&self) -> Option<Vec<(OutPoint, TxOut)>> {
+				Some(Vec::new())
+			}
+
+			fn has_unresolved_close(&self) -> Option<bool> {
+				Some(false)
+			}
+
+			fn open_bump_claims(&self) -> Option<HashMap<OutPoint, (ChannelId, OpenBumpClaim)>> {
+				self.claims.lock().unwrap().clone()
+			}
+		}
+
+		fn test_node_with_store<S>(store: S) -> Node
+		where
+			S: lightning::util::persist::KVStore
+				+ lightning::util::persist::PaginatedKVStore
+				+ Send
+				+ Sync
+				+ 'static,
+		{
+			let mut config = Config::default();
+			config.network = Network::Regtest;
+			config.emit_onchain_wallet_synced_events = true;
+			config.storage_dir_path = random_storage_path().to_str().unwrap().to_owned();
+			let builder = NodeBuilder::from_config(config);
+			builder.build_with_store(NodeEntropy::from_seed_bytes([7; 64]), store).unwrap()
+		}
+
+		fn test_node() -> Node {
+			test_node_with_store(InMemoryStore::new())
+		}
+
+		fn test_node_without_liveness() -> Arc<Wallet> {
+			let store: Arc<crate::types::DynStore> =
+				Arc::new(crate::types::DynStoreWrapper(InMemoryStore::new()));
+			let logger = Arc::new(Logger::new_log_facade());
+			let mut config = Config::default();
+			config.network = Network::Regtest;
+			let config = Arc::new(config);
+			let runtime = Arc::new(crate::runtime::Runtime::new(Arc::clone(&logger)).unwrap());
+			let mut persister =
+				KVStoreWalletPersister::new(Arc::clone(&store), Arc::clone(&logger));
+			let secp = Secp256k1::new();
+			let ext = "wpkh(tprv8ZgxMBicQKsPdy6LMhUtFHAgpocR8GC6QmwMSFpZs7h6Eziw3SpThFfczTDh5rW2krkqffa11UpX3XkeTTB2FvzZKWXqPY54Y6Rq4AQ5R8L/84'/1'/0'/0/*)";
+			let int = "wpkh(tprv8ZgxMBicQKsPdy6LMhUtFHAgpocR8GC6QmwMSFpZs7h6Eziw3SpThFfczTDh5rW2krkqffa11UpX3XkeTTB2FvzZKWXqPY54Y6Rq4AQ5R8L/84'/1'/0'/1/*)";
+			let (descriptor, keymap) =
+				bdk_wallet::descriptor::IntoWalletDescriptor::into_wallet_descriptor(
+					ext,
+					&secp,
+					Network::Regtest.into(),
+				)
+				.unwrap();
+			let (change_descriptor, change_keymap) =
+				bdk_wallet::descriptor::IntoWalletDescriptor::into_wallet_descriptor(
+					int,
+					&secp,
+					Network::Regtest.into(),
+				)
+				.unwrap();
+			let signers = [
+				bdk_wallet::signer::SignersContainer::build(keymap, &descriptor, &secp),
+				bdk_wallet::signer::SignersContainer::build(
+					change_keymap,
+					&change_descriptor,
+					&secp,
+				),
+			];
+			let bdk_wallet = runtime
+				.block_on(
+					bdk_wallet::Wallet::create(descriptor, change_descriptor)
+						.network(Network::Regtest)
+						.create_wallet_async(&mut persister),
+				)
+				.unwrap();
+			let fee_estimator = Arc::new(crate::fee_estimator::OnchainFeeEstimator::new());
+			let broadcaster = Arc::new(Broadcaster::new(Arc::clone(&logger)));
+			let metrics = Arc::new(PersistedNodeMetrics::new(NodeMetrics::default()));
+			let (chain_source, _) = crate::chain::ChainSource::new_esplora(
+				"http://localhost:1".to_string(),
+				HashMap::new(),
+				crate::config::EsploraSyncConfig::default(),
+				Arc::clone(&fee_estimator),
+				Arc::clone(&broadcaster),
+				Arc::clone(&store),
+				Arc::clone(&config),
+				Arc::clone(&logger),
+				metrics,
+			)
+			.unwrap();
+			let payment_store = Arc::new(crate::types::PaymentStore::new(
+				Vec::new(),
+				crate::data_store::KeepLeastRecentlyUsed::new(
+					crate::config::PAYMENT_CACHE_CAPACITY,
+				),
+				crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+				crate::io::PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+				Arc::clone(&store),
+				Arc::clone(&logger),
+			));
+			let payment_tracker = Arc::new(OnchainPaymentTracker::new(
+				Vec::new(),
+				crate::data_store::KeepAllEntries,
+				crate::io::ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+				crate::io::ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+				Arc::clone(&store),
+				Arc::clone(&logger),
+			));
+			let facts_store = Arc::new(crate::types::ChannelTxFactsStore::new(
+				Vec::new(),
+				crate::data_store::KeepLeastRecentlyUsed::new(
+					crate::config::CHANNEL_TX_FACTS_CACHE_CAPACITY,
+				),
+				crate::io::CHANNEL_TX_FACTS_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+				crate::io::CHANNEL_TX_FACTS_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+				Arc::clone(&store),
+				Arc::clone(&logger),
+			));
+			let owners_store = crate::wallet::input_owners::InputOwnersStore::new(store);
+			let owners = runtime.block_on(owners_store.read(Vec::new())).unwrap();
+			let fail_stop = FailStopCell::new(None).0;
+			Arc::new(Wallet::new(
+				bdk_wallet,
+				signers,
+				persister,
+				Vec::new(),
+				broadcaster,
+				fee_estimator,
+				Arc::new(chain_source),
+				payment_store,
+				runtime,
+				config,
+				logger,
+				payment_tracker,
+				facts_store,
+				HashSet::new(),
+				crate::wallet::owned_locks::OwnersState::new(owners_store, owners, fail_stop),
+			))
+		}
+
+		fn test_pubkey(byte: u8) -> PublicKey {
+			let secp = Secp256k1::new();
+			PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[byte; 32]).unwrap())
+		}
+
+		fn external_addr(wallet: &Wallet, idx: u32) -> bitcoin::Address {
+			wallet.inner.lock().unwrap().peek_address(KeychainKind::External, idx).address
+		}
+
+		fn foreign_script(tag: u8) -> ScriptBuf {
+			ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([tag; 20]))
+		}
+
+		fn foreign_addr(tag: u8) -> bitcoin::Address {
+			bitcoin::Address::from_script(&foreign_script(tag), Network::Regtest).unwrap()
+		}
+
+		fn block_hash(byte: u8) -> BlockHash {
+			BlockHash::from_byte_array([byte; 32])
+		}
+
+		fn fake_block(prev_hash: BlockHash, height_byte: u8, txs: Vec<Transaction>) -> Block {
+			let header = Header {
+				version: bitcoin::block::Version::TWO,
+				prev_blockhash: prev_hash,
+				merkle_root: TxMerkleNode::all_zeros(),
+				time: 1_700_000_000 + u32::from(height_byte),
+				bits: CompactTarget::from_consensus(0x207f_ffff),
+				nonce: u32::from(height_byte),
+			};
+			Block { header, txdata: txs }
+		}
+
+		fn set_confirmed_coin(
+			wallet: &Wallet, idx: u32, seed: u8, amount_sat: u64, height: u32,
+		) -> OutPoint {
+			let spk = external_addr(wallet, idx).script_pubkey();
+			let tx = Transaction {
+				version: Version::TWO,
+				lock_time: LockTime::ZERO,
+				input: vec![TxIn {
+					previous_output: OutPoint::new(Txid::from_byte_array([seed; 32]), 0),
+					script_sig: ScriptBuf::new(),
+					sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+					witness: Witness::new(),
+				}],
+				output: vec![TxOut { value: Amount::from_sat(amount_sat), script_pubkey: spk }],
+			};
+			let txid = tx.compute_txid();
+			let anchor = ConfirmationBlockTime {
+				block_id: BlockId { height, hash: block_hash(height as u8) },
+				confirmation_time: 1_700_000_000 + u64::from(height),
+			};
+			let mut locked = wallet.inner.lock().unwrap();
+			let mut tx_update = TxUpdate::default();
+			tx_update.txs.push(Arc::new(tx));
+			tx_update.anchors.insert((anchor, txid));
+			let tip = BlockId { height, hash: block_hash(height as u8) };
+			let cp = locked.latest_checkpoint().insert(tip);
+			locked
+				.apply_update(bdk_wallet::Update {
+					tx_update,
+					chain: Some(cp),
+					..Default::default()
+				})
+				.unwrap();
+			let _ = locked.take_staged();
+			OutPoint::new(txid, 0)
+		}
+
+		fn set_confirmed_coins(
+			wallet: &Wallet, coins: &[(u32, u8, u64)], height: u32,
+		) -> Vec<OutPoint> {
+			let mut tx_update = TxUpdate::default();
+			let anchor = ConfirmationBlockTime {
+				block_id: BlockId { height, hash: block_hash(height as u8) },
+				confirmation_time: 1_700_000_000 + u64::from(height),
+			};
+			let mut outpoints = Vec::new();
+			for &(idx, seed, amount_sat) in coins {
+				let spk = external_addr(wallet, idx).script_pubkey();
+				let tx = Transaction {
+					version: Version::TWO,
+					lock_time: LockTime::ZERO,
+					input: vec![TxIn {
+						previous_output: OutPoint::new(Txid::from_byte_array([seed; 32]), 0),
+						script_sig: ScriptBuf::new(),
+						sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+						witness: Witness::new(),
+					}],
+					output: vec![TxOut { value: Amount::from_sat(amount_sat), script_pubkey: spk }],
+				};
+				let txid = tx.compute_txid();
+				tx_update.txs.push(Arc::new(tx));
+				tx_update.anchors.insert((anchor, txid));
+				outpoints.push(OutPoint::new(txid, 0));
+			}
+			let mut locked = wallet.inner.lock().unwrap();
+			let tip = BlockId { height, hash: block_hash(height as u8) };
+			let cp = locked.latest_checkpoint().insert(tip);
+			locked
+				.apply_update(bdk_wallet::Update {
+					tx_update,
+					chain: Some(cp),
+					..Default::default()
+				})
+				.unwrap();
+			let _ = locked.take_staged();
+			outpoints
+		}
+
+		fn bump_tx(
+			wallet_inputs: &[OutPoint], non_wallet_inputs: &[OutPoint], output_sats: u64,
+			output_script: ScriptBuf, lock_time: u32,
+		) -> Transaction {
+			let input = non_wallet_inputs
+				.iter()
+				.chain(wallet_inputs.iter())
+				.map(|&previous_output| TxIn {
+					previous_output,
+					script_sig: ScriptBuf::new(),
+					sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+					witness: Witness::new(),
+				})
+				.collect();
+			Transaction {
+				version: Version::TWO,
+				lock_time: LockTime::from_consensus(lock_time),
+				input,
+				output: vec![TxOut {
+					value: Amount::from_sat(output_sats),
+					script_pubkey: output_script,
+				}],
+			}
+		}
+
+		fn open_anchor_claim(
+			outpoint: OutPoint, channel_id: u8, amount_sat: u64,
+			confirmed_spend: Option<ConfirmedSpend>,
+		) -> (OutPoint, (ChannelId, OpenBumpClaim)) {
+			(
+				outpoint,
+				(
+					ChannelId([channel_id; 32]),
+					OpenBumpClaim {
+						claim_id: Some(ClaimId([channel_id; 32])),
+						outpoint,
+						kind: OpenBumpClaimKind::ChannelCloseAnchor { amount_sat },
+						confirmed_spend,
+					},
+				),
+			)
+		}
+
+		fn open_htlc_claim(
+			outpoint: OutPoint, channel_id: u8, has_preimage: bool, amount_sat: u64,
+			confirmed_spend: Option<ConfirmedSpend>,
+		) -> (OutPoint, (ChannelId, OpenBumpClaim)) {
+			(
+				outpoint,
+				(
+					ChannelId([channel_id; 32]),
+					OpenBumpClaim {
+						claim_id: Some(ClaimId([outpoint.vout as u8 + 1; 32])),
+						outpoint,
+						kind: OpenBumpClaimKind::HolderHtlc {
+							has_preimage,
+							cltv_expiry: 200,
+							amount_sat,
+						},
+						confirmed_spend,
+					},
+				),
+			)
+		}
+
+		fn insert_evicted_tx(wallet: &Wallet, tx: Transaction, evicted_at: u64) {
+			let txid = tx.compute_txid();
+			let mut locked = wallet.inner.lock().unwrap();
+			locked.apply_unconfirmed_txs([(tx, evicted_at.saturating_sub(1))]);
+			locked.apply_evicted_txs([(txid, evicted_at)]);
+			let _ = locked.take_staged();
+		}
+
+		#[test]
+		fn bump_broadcaster_records_anchor_and_claim_skips_bare_commit_and_never_waits_on_persister(
+		) {
+			let node = test_node();
+			let wallet = Arc::clone(&node.wallet);
+			let coins = set_confirmed_coins(&wallet, &[(0, 0x11, 50_000), (1, 0x19, 50_000)], 100);
+			let (u1, u2) = (coins[0], coins[1]);
+			let anchor_op = OutPoint::new(Txid::from_byte_array([0xa1; 32]), 0);
+			let htlc_op = OutPoint::new(Txid::from_byte_array([0xa2; 32]), 1);
+
+			let commit = bump_tx(
+				&[],
+				&[OutPoint::new(Txid::from_byte_array([0xf0; 32]), 0)],
+				40_000,
+				foreign_script(1),
+				0,
+			);
+			let anchor_child = bump_tx(&[u1], &[anchor_op], 49_000, foreign_script(2), 0);
+			let htlc_claim = bump_tx(&[u2], &[htlc_op], 49_500, foreign_script(3), 0);
+
+			let recording = Arc::new(RecordingBroadcaster::new());
+			let broadcaster = BumpBroadcaster::new(Arc::clone(&recording), Arc::clone(&wallet));
+			let cp = test_pubkey(2);
+			let ch = ChannelId([9; 32]);
+
+			// Hold persister lock across broadcast to prove broadcast never waits on disk I/O.
+			let _persister_guard = wallet.persister.try_lock().unwrap();
+			broadcaster.broadcast_transactions(&[
+				(
+					&commit,
+					LdkTransactionType::UnilateralClose {
+						counterparty_node_id: cp,
+						channel_id: ch,
+					},
+				),
+				(
+					&anchor_child,
+					LdkTransactionType::AnchorBump { counterparty_node_id: cp, channel_id: ch },
+				),
+				(
+					&htlc_claim,
+					LdkTransactionType::Claim { counterparty_node_id: cp, channel_id: ch },
+				),
+			]);
+
+			// Inner broadcaster called synchronously with all three txs.
+			assert_eq!(
+				*recording.calls.lock().unwrap(),
+				vec![vec![
+					commit.compute_txid(),
+					anchor_child.compute_txid(),
+					htlc_claim.compute_txid()
+				]]
+			);
+			// Zero staged changes left in wallet.inner; 2 syncs queued (anchor + claim, not commit).
+			{
+				let mut locked = wallet.inner.lock().unwrap();
+				assert!(locked.take_staged().is_none());
+				assert!(locked.get_tx(commit.compute_txid()).is_none());
+				assert!(locked.get_tx(anchor_child.compute_txid()).is_some());
+				assert!(locked.get_tx(htlc_claim.compute_txid()).is_some());
+			}
+			assert_eq!(wallet.pending_bump_syncs.lock().unwrap().len(), 2);
+
+			// Re-broadcasting already-canonical htlc_claim is a no-op.
+			broadcaster.broadcast_transactions(&[(
+				&htlc_claim,
+				LdkTransactionType::Claim { counterparty_node_id: cp, channel_id: ch },
+			)]);
+			assert_eq!(wallet.pending_bump_syncs.lock().unwrap().len(), 2);
+
+			// Evicting anchor_child and rebroadcasting re-applies it with a higher seen_at.
+			let evicted_at = {
+				let mut locked = wallet.inner.lock().unwrap();
+				let prev = locked
+					.tx_graph()
+					.get_tx_node(anchor_child.compute_txid())
+					.and_then(|n| n.last_seen)
+					.unwrap();
+				let evict_ts = prev + 5;
+				locked.apply_evicted_txs([(anchor_child.compute_txid(), evict_ts)]);
+				assert!(locked.get_tx(anchor_child.compute_txid()).is_none());
+				let _ = locked.take_staged();
+				evict_ts
+			};
+			broadcaster.broadcast_transactions(&[(
+				&anchor_child,
+				LdkTransactionType::AnchorBump { counterparty_node_id: cp, channel_id: ch },
+			)]);
+			assert_eq!(wallet.pending_bump_syncs.lock().unwrap().len(), 3);
+			let locked = wallet.inner.lock().unwrap();
+			assert!(locked.get_tx(anchor_child.compute_txid()).is_some());
+			let reapplied_seen = locked
+				.tx_graph()
+				.get_tx_node(anchor_child.compute_txid())
+				.and_then(|n| n.last_seen)
+				.unwrap();
+			assert!(reapplied_seen > evicted_at);
+		}
+
+		#[test]
+		fn bump_sync_flushes_fifo_before_apply_update_block_connected_and_owned_locks() {
+			let node = test_node();
+			let wallet = Arc::clone(&node.wallet);
+			let u1 = set_confirmed_coin(&wallet, 0, 0x12, 50_000, 100);
+			let anchor_op = OutPoint::new(Txid::from_byte_array([0xb1; 32]), 0);
+			let t1 = bump_tx(&[u1], &[anchor_op], 49_000, foreign_script(1), 0);
+			let t1_id = t1.compute_txid();
+			let t2 = bump_tx(&[u1], &[anchor_op], 48_000, foreign_script(1), 0);
+			let t2_id = t2.compute_txid();
+			let cp = test_pubkey(2);
+			let ch = ChannelId([1; 32]);
+			let recording = Arc::new(RecordingBroadcaster::new());
+			let broadcaster = BumpBroadcaster::new(recording, Arc::clone(&wallet));
+
+			broadcaster.broadcast_transactions(&[(
+				&t1,
+				LdkTransactionType::AnchorBump { counterparty_node_id: cp, channel_id: ch },
+			)]);
+			broadcaster.broadcast_transactions(&[(
+				&t2,
+				LdkTransactionType::AnchorBump { counterparty_node_id: cp, channel_id: ch },
+			)]);
+			assert!(wallet.pending_bump_syncs.lock().unwrap().iter().any(|sync| sync
+				.events
+				.iter()
+				.any(|e| matches!(
+					e,
+					bdk_wallet::WalletEvent::TxReplaced { txid, conflicts, .. }
+						if *txid == t1_id && conflicts.iter().any(|(_, c)| *c == t2_id)
+				))));
+			node.runtime.block_on(wallet.finish_bump_broadcast());
+			let mut synced_events = Vec::new();
+			while let Some(ev) = node.next_event() {
+				synced_events.push(ev);
+				let _ = node.event_handled();
+			}
+			assert!(
+				synced_events.iter().any(|e| matches!(
+					e,
+					Event::OnchainWalletSynced { txids, .. } if txids.contains(&t1_id)
+				)),
+				"expected OnchainWalletSynced for T1, got {synced_events:?}"
+			);
+			assert!(
+				synced_events.iter().any(|e| matches!(
+					e,
+					Event::OnchainWalletSynced { txids, .. } if txids.contains(&t2_id)
+				)),
+				"expected OnchainWalletSynced for T2, got {synced_events:?}"
+			);
+			assert!(wallet.pending_bump_syncs.lock().unwrap().is_empty());
+
+			let t3 = bump_tx(&[u1], &[anchor_op], 47_000, foreign_script(1), 0);
+			let t3_id = t3.compute_txid();
+			broadcaster.broadcast_transactions(&[(
+				&t3,
+				LdkTransactionType::AnchorBump { counterparty_node_id: cp, channel_id: ch },
+			)]);
+			let mut tip_update = bdk_wallet::Update::default();
+			tip_update.chain = Some(
+				wallet
+					.inner
+					.lock()
+					.unwrap()
+					.latest_checkpoint()
+					.insert(BlockId { height: 101, hash: block_hash(101) }),
+			);
+			node.runtime.block_on(wallet.apply_update(tip_update)).unwrap();
+			assert!(wallet.pending_bump_syncs.lock().unwrap().is_empty());
+			let mut order = Vec::new();
+			while let Some(ev) = node.next_event() {
+				if let Event::OnchainWalletSynced { txids, tip_height, .. } = ev {
+					order.push((txids, tip_height));
+				}
+				let _ = node.event_handled();
+			}
+			let t3_pos = order.iter().position(|(txids, h)| txids.contains(&t3_id) && *h == 100);
+			let tip_pos = order.iter().position(|(_, h)| *h == 101);
+			assert!(
+				t3_pos.is_some() && tip_pos.is_some() && t3_pos.unwrap() < tip_pos.unwrap(),
+				"expected T3 sync at 100 before apply_update at 101, got {order:?}"
+			);
+
+			let t4 = bump_tx(&[u1], &[anchor_op], 46_000, foreign_script(1), 0);
+			let t4_id = t4.compute_txid();
+			broadcaster.broadcast_transactions(&[(
+				&t4,
+				LdkTransactionType::AnchorBump { counterparty_node_id: cp, channel_id: ch },
+			)]);
+			let block102 = fake_block(block_hash(101), 102, Vec::new());
+			wallet.block_connected(&block102, 102);
+			assert!(wallet.pending_bump_syncs.lock().unwrap().is_empty());
+			let mut bc_order = Vec::new();
+			while let Some(ev) = node.next_event() {
+				if let Event::OnchainWalletSynced { txids, tip_height, .. } = ev {
+					bc_order.push((txids, tip_height));
+				}
+				let _ = node.event_handled();
+			}
+			let t4_pos = bc_order.iter().position(|(txids, h)| txids.contains(&t4_id) && *h == 101);
+			let b102_pos = bc_order.iter().position(|(_, h)| *h == 102);
+			assert!(
+				t4_pos.is_some() && b102_pos.is_some() && t4_pos.unwrap() < b102_pos.unwrap(),
+				"expected T4 sync at 101 before block_connected at 102, got {bc_order:?}"
+			);
+
+			let t5 = bump_tx(&[u1], &[anchor_op], 45_000, foreign_script(1), 0);
+			broadcaster.broadcast_transactions(&[(
+				&t5,
+				LdkTransactionType::AnchorBump { counterparty_node_id: cp, channel_id: ch },
+			)]);
+			node.runtime.block_on(wallet.retire_owners()).unwrap();
+			assert!(wallet.pending_bump_syncs.lock().unwrap().is_empty());
+			assert!(node.runtime.block_on(wallet.persister.lock()).has_unfinished_sync());
+			node.runtime.block_on(wallet.finish_bump_broadcast());
+			assert!(!node.runtime.block_on(wallet.persister.lock()).has_unfinished_sync());
+
+			let t6 = bump_tx(&[u1], &[anchor_op], 44_000, foreign_script(1), 0);
+			broadcaster.broadcast_transactions(&[(
+				&t6,
+				LdkTransactionType::AnchorBump { counterparty_node_id: cp, channel_id: ch },
+			)]);
+			node.runtime.block_on(wallet.sweep_locks_at_start()).unwrap();
+			assert!(wallet.pending_bump_syncs.lock().unwrap().is_empty());
+			assert!(node.runtime.block_on(wallet.persister.lock()).has_unfinished_sync());
+			node.runtime.block_on(wallet.finish_bump_broadcast());
+			assert!(!node.runtime.block_on(wallet.persister.lock()).has_unfinished_sync());
+		}
+
+		#[cfg(feature = "chain-bitcoind")]
+		#[test]
+		fn apply_mempool_txs_flushes_pending_bump_syncs_fifo() {
+			let node = test_node();
+			let wallet = Arc::clone(&node.wallet);
+			let coins = set_confirmed_coins(&wallet, &[(0, 0x15, 50_000), (1, 0x16, 50_000)], 100);
+			let anchor_op = OutPoint::new(Txid::from_byte_array([0xb5; 32]), 0);
+			let t_bump = bump_tx(&[coins[0]], &[anchor_op], 49_000, foreign_script(1), 0);
+			let t_mempool = bump_tx(&[coins[1]], &[], 48_000, foreign_script(2), 0);
+			let (bump_id, mem_id) = (t_bump.compute_txid(), t_mempool.compute_txid());
+			let broadcaster =
+				BumpBroadcaster::new(Arc::new(RecordingBroadcaster::new()), Arc::clone(&wallet));
+			broadcaster.broadcast_transactions(&[(
+				&t_bump,
+				LdkTransactionType::AnchorBump {
+					counterparty_node_id: test_pubkey(2),
+					channel_id: ChannelId([1; 32]),
+				},
+			)]);
+			node.runtime
+				.block_on(wallet.apply_mempool_txs(vec![(t_mempool, 200)], vec![]))
+				.unwrap();
+			assert!(wallet.pending_bump_syncs.lock().unwrap().is_empty());
+			let mut order = Vec::new();
+			while let Some(ev) = node.next_event() {
+				if let Event::OnchainWalletSynced { txids, .. } = ev {
+					order.push(txids);
+				}
+				let _ = node.event_handled();
+			}
+			let bump_pos = order.iter().position(|txids| txids.contains(&bump_id));
+			let mem_pos = order.iter().position(|txids| txids.contains(&mem_id));
+			assert!(
+				bump_pos.is_some() && mem_pos.is_some() && bump_pos.unwrap() < mem_pos.unwrap(),
+				"expected bump sync before mempool sync, got {order:?}"
+			);
+		}
+
+		#[test]
+		fn finish_bump_broadcast_swallows_store_error_and_retries_successfully() {
+			let store = ToggleFailStore::new();
+			let fail_flag = Arc::clone(&store.fail_writes);
+			let node = test_node_with_store(store);
+			let wallet = Arc::clone(&node.wallet);
+			let u1 = set_confirmed_coin(&wallet, 0, 0x13, 50_000, 100);
+			let anchor_op = OutPoint::new(Txid::from_byte_array([0xc1; 32]), 0);
+			let t1 = bump_tx(&[u1], &[anchor_op], 49_000, foreign_script(1), 0);
+			let t1_id = t1.compute_txid();
+			let recording = Arc::new(RecordingBroadcaster::new());
+			let broadcaster = BumpBroadcaster::new(recording, Arc::clone(&wallet));
+			broadcaster.broadcast_transactions(&[(
+				&t1,
+				LdkTransactionType::AnchorBump {
+					counterparty_node_id: test_pubkey(2),
+					channel_id: ChannelId([1; 32]),
+				},
+			)]);
+
+			fail_flag.store(true, Ordering::SeqCst);
+			node.runtime.block_on(wallet.finish_bump_broadcast());
+			assert!(node.runtime.block_on(wallet.persister.lock()).has_unfinished_sync());
+
+			fail_flag.store(false, Ordering::SeqCst);
+			node.runtime.block_on(wallet.finish_bump_broadcast());
+			assert!(!node.runtime.block_on(wallet.persister.lock()).has_unfinished_sync());
+			let mut saw_t1 = false;
+			while let Some(ev) = node.next_event() {
+				if let Event::OnchainWalletSynced { txids, .. } = ev {
+					saw_t1 |= txids.contains(&t1_id);
+				}
+				let _ = node.event_handled();
+			}
+			assert!(saw_t1);
+		}
+
+		#[test]
+		fn classification_height_gates_confirmed_ahead_and_handles_dead_and_preempted_txs() {
+			let node = test_node();
+			let wallet = Arc::clone(&node.wallet);
+			let coins = set_confirmed_coins(&wallet, &[(0, 0x21, 50_000), (1, 0x22, 30_000)], 100);
+			let (u1, u2) = (coins[0], coins[1]);
+
+			let anchor_op = OutPoint::new(Txid::from_byte_array([0x31; 32]), 0);
+			let close_t = bump_tx(&[u1], &[anchor_op], 49_000, foreign_script(1), 0);
+			insert_evicted_tx(&wallet, close_t.clone(), 100);
+			let claims_ahead: HashMap<_, _> = [open_anchor_claim(
+				anchor_op,
+				1,
+				0,
+				Some(ConfirmedSpend { txid: anchor_op.txid, height: 101 }),
+			)]
+			.into_iter()
+			.collect();
+			let locked = wallet.inner.lock().unwrap();
+			let class = classify_bump_txs(&locked, &claims_ahead, &HashMap::new());
+			assert_eq!(class.confirmed_ahead_of_bdk_inputs, HashSet::from([u1]));
+			assert!(class.dead_bump_txids.is_empty());
+			assert!(class.active_live_bump_txs.is_empty());
+			let empty = HashSet::new();
+			let plain_query = BumpEligibilityQuery {
+				locked_excluded: &empty,
+				event_used_coins: &empty,
+				allowed_own_outpoints: &empty,
+				preimage_channel_id: None,
+				rep_wallet_inputs: &empty,
+			};
+			let eligible = eligible_bump_utxos(&locked, &claims_ahead, &class, &plain_query);
+			assert_eq!(eligible.tier1.iter().map(|u| u.outpoint).collect::<Vec<_>>(), vec![u2]);
+			drop(locked);
+
+			set_confirmed_coins(&wallet, &[(0, 0x21, 50_000), (1, 0x22, 30_000)], 101);
+			let locked = wallet.inner.lock().unwrap();
+			let class_caught_up = classify_bump_txs(&locked, &claims_ahead, &HashMap::new());
+			assert!(class_caught_up.confirmed_ahead_of_bdk_inputs.is_empty());
+			let eligible_caught_up =
+				eligible_bump_utxos(&locked, &claims_ahead, &class_caught_up, &plain_query);
+			assert_eq!(
+				eligible_caught_up.tier1.iter().map(|u| u.outpoint).collect::<HashSet<_>>(),
+				HashSet::from([u1, u2])
+			);
+			drop(locked);
+
+			// Keyed-anchor child still canonical unconfirmed after bdk_tip >= spend.height stays excluded.
+			let node_keyed = test_node();
+			let w_keyed = Arc::clone(&node_keyed.wallet);
+			let uk = set_confirmed_coin(&w_keyed, 0, 0x29, 50_000, 101);
+			let keyed_child = bump_tx(&[uk], &[anchor_op], 49_000, foreign_script(1), 0);
+			w_keyed.inner.lock().unwrap().apply_unconfirmed_txs([(keyed_child, 105)]);
+			let locked_keyed = w_keyed.inner.lock().unwrap();
+			let class_keyed = classify_bump_txs(&locked_keyed, &claims_ahead, &HashMap::new());
+			assert!(class_keyed.confirmed_ahead_of_bdk_inputs.is_empty());
+			assert!(class_keyed.dead_bump_txids.is_empty());
+			assert!(class_keyed.active_live_bump_txs.is_empty());
+			let elig_keyed =
+				eligible_bump_utxos(&locked_keyed, &claims_ahead, &class_keyed, &plain_query);
+			assert!(elig_keyed.tier1.is_empty() && elig_keyed.tier2.is_empty());
+			drop(locked_keyed);
+
+			let node2 = test_node();
+			let w2 = Arc::clone(&node2.wallet);
+			let coins2 = set_confirmed_coins(&w2, &[(0, 0x31, 50_000), (1, 0x32, 30_000)], 100);
+			let (c1, c2) = (coins2[0], coins2[1]);
+			let htlc_op = OutPoint::new(Txid::from_byte_array([0x41; 32]), 0);
+			let t1 = bump_tx(&[c1], &[htlc_op], 55_000, foreign_script(1), 0);
+			let t2 = bump_tx(&[c2], &[htlc_op], 34_000, foreign_script(1), 0);
+			insert_evicted_tx(&w2, t1.clone(), 100);
+			w2.inner.lock().unwrap().apply_unconfirmed_txs([(t2.clone(), 105)]);
+			let claims_t1_conf: HashMap<_, _> = [open_htlc_claim(
+				htlc_op,
+				1,
+				true,
+				10_000,
+				Some(ConfirmedSpend { txid: t1.compute_txid(), height: 101 }),
+			)]
+			.into_iter()
+			.collect();
+			let locked2 = w2.inner.lock().unwrap();
+			let class2 = classify_bump_txs(&locked2, &claims_t1_conf, &HashMap::new());
+			assert_eq!(class2.confirmed_ahead_of_bdk_inputs, HashSet::from([c1]));
+			assert_eq!(class2.dead_bump_txids, HashSet::from([t2.compute_txid()]));
+			assert!(class2.active_live_bump_txs.is_empty());
+			let elig2 = eligible_bump_utxos(&locked2, &claims_t1_conf, &class2, &plain_query);
+			assert_eq!(elig2.tier1.iter().map(|u| u.outpoint).collect::<Vec<_>>(), vec![c2]);
+			drop(locked2);
+
+			let node3 = test_node();
+			let w3 = Arc::clone(&node3.wallet);
+			let coin3 = set_confirmed_coin(&w3, 0, 0x41, 50_000, 100);
+			let timeout_op = OutPoint::new(Txid::from_byte_array([0x51; 32]), 0);
+			let preimage_op = OutPoint::new(Txid::from_byte_array([0x52; 32]), 1);
+			let t_t = bump_tx(&[coin3], &[timeout_op], 58_000, foreign_script(1), 0);
+			let t_p = bump_tx(&[coin3], &[preimage_op], 57_000, foreign_script(1), 0);
+			insert_evicted_tx(&w3, t_t.clone(), 100);
+			w3.inner.lock().unwrap().apply_unconfirmed_txs([(t_p.clone(), 105)]);
+			let claims_preempt: HashMap<_, _> = [
+				open_htlc_claim(timeout_op, 1, false, 10_000, None),
+				open_htlc_claim(
+					preimage_op,
+					1,
+					true,
+					10_000,
+					Some(ConfirmedSpend { txid: t_p.compute_txid(), height: 101 }),
+				),
+			]
+			.into_iter()
+			.collect();
+			let locked3 = w3.inner.lock().unwrap();
+			let class3 = classify_bump_txs(&locked3, &claims_preempt, &HashMap::new());
+			assert_eq!(class3.confirmed_ahead_of_bdk_inputs, HashSet::from([coin3]));
+			assert!(class3.active_live_bump_txs.is_empty());
+			drop(locked3);
+
+			let cp_anchor_claims: HashMap<_, _> = [open_anchor_claim(
+				anchor_op,
+				1,
+				0,
+				Some(ConfirmedSpend { txid: Txid::from_byte_array([0xee; 32]), height: 101 }),
+			)]
+			.into_iter()
+			.collect();
+			let node4 = test_node();
+			let w4 = Arc::clone(&node4.wallet);
+			let coin4 = set_confirmed_coin(&w4, 0, 0x51, 50_000, 100);
+			let cp_close_child = bump_tx(&[coin4], &[anchor_op], 49_000, foreign_script(1), 0);
+			w4.inner.lock().unwrap().apply_unconfirmed_txs([(cp_close_child.clone(), 105)]);
+			let locked4 = w4.inner.lock().unwrap();
+			let class4 = classify_bump_txs(&locked4, &cp_anchor_claims, &HashMap::new());
+			assert!(class4.confirmed_ahead_of_bdk_inputs.is_empty());
+			assert_eq!(class4.dead_bump_txids, HashSet::from([cp_close_child.compute_txid()]));
+			let elig4 = eligible_bump_utxos(&locked4, &cp_anchor_claims, &class4, &plain_query);
+			assert_eq!(elig4.tier1.iter().map(|u| u.outpoint).collect::<Vec<_>>(), vec![coin4]);
+		}
+
+		#[test]
+		fn superseded_live_txs_and_exact_fee_rate_calculation() {
+			let node = test_node();
+			let wallet = Arc::clone(&node.wallet);
+			let coins = set_confirmed_coins(&wallet, &[(0, 0x61, 50_000), (1, 0x62, 50_000)], 100);
+			let (u1, u2) = (coins[0], coins[1]);
+			let a = OutPoint::new(Txid::from_byte_array([0x71; 32]), 0);
+			let b = OutPoint::new(Txid::from_byte_array([0x72; 32]), 1);
+			let c = OutPoint::new(Txid::from_byte_array([0x73; 32]), 2);
+
+			// T1 -> T2 -> T3 fee stepping: only T3 active.
+			let t1 = bump_tx(&[u1], &[a], 59_000, foreign_script(1), 0);
+			let t2 = bump_tx(&[u1], &[a], 58_000, foreign_script(1), 0);
+			let t3 = bump_tx(&[u1], &[a], 57_000, foreign_script(1), 0);
+			// Disjoint T_BC on u2: stays active alongside T3.
+			let t_bc = bump_tx(&[u2], &[b, c], 68_000, foreign_script(2), 0);
+			{
+				let mut locked = wallet.inner.lock().unwrap();
+				locked.apply_unconfirmed_txs([
+					(t1.clone(), 10),
+					(t2.clone(), 11),
+					(t3.clone(), 12),
+					(t_bc.clone(), 13),
+				]);
+			}
+			let claims: HashMap<_, _> = [
+				open_htlc_claim(a, 1, true, 10_000, None),
+				open_htlc_claim(b, 1, true, 10_000, None),
+				open_htlc_claim(c, 1, true, 10_000, None),
+			]
+			.into_iter()
+			.collect();
+			let locked = wallet.inner.lock().unwrap();
+			let class = classify_bump_txs(&locked, &claims, &HashMap::new());
+			let active_ids: HashSet<Txid> =
+				class.active_live_bump_txs.iter().map(|live| live.txid).collect();
+			assert_eq!(active_ids, HashSet::from([t3.compute_txid(), t_bc.compute_txid()]));
+			let t3_live = class
+				.active_live_bump_txs
+				.iter()
+				.find(|live| live.txid == t3.compute_txid())
+				.unwrap();
+			assert_eq!(t3_live.fee_sat, 3_000);
+			assert_eq!(t3_live.rate_kwu, rate_from_budget(3_000, t3.weight().to_wu()));
+			assert_eq!(t3_live.child_rate_kwu, t3_live.rate_kwu);
+			drop(locked);
+
+			// T_ABC -> T_AB shrink (T_AB pays higher fee): only T_AB active.
+			let node_shrink = test_node();
+			let w_shrink = Arc::clone(&node_shrink.wallet);
+			let u_s = set_confirmed_coin(&w_shrink, 0, 0x63, 50_000, 100);
+			let t_abc = bump_tx(&[u_s], &[a, b, c], 78_000, foreign_script(1), 0);
+			let t_ab = bump_tx(&[u_s], &[a, b], 67_000, foreign_script(1), 0);
+			w_shrink.inner.lock().unwrap().apply_unconfirmed_txs([(t_abc, 10), (t_ab.clone(), 11)]);
+			let locked_s = w_shrink.inner.lock().unwrap();
+			let class_s = classify_bump_txs(&locked_s, &claims, &HashMap::new());
+			assert_eq!(
+				class_s.active_live_bump_txs.iter().map(|live| live.txid).collect::<Vec<_>>(),
+				vec![t_ab.compute_txid()]
+			);
+			drop(locked_s);
+
+			// Package feerate for ChannelCloseAnchor uses CommitmentPackage when supplied.
+			let node_pkg = test_node();
+			let w_pkg = Arc::clone(&node_pkg.wallet);
+			let u_p = set_confirmed_coin(&w_pkg, 0, 0x64, 50_000, 100);
+			let anchor_op = OutPoint::new(Txid::from_byte_array([0x88; 32]), 0);
+			let close_child = bump_tx(&[u_p], &[anchor_op], 48_240, foreign_script(1), 0);
+			w_pkg.inner.lock().unwrap().apply_unconfirmed_txs([(close_child.clone(), 10)]);
+			let anchor_claims: HashMap<_, _> =
+				[open_anchor_claim(anchor_op, 1, 240, None)].into_iter().collect();
+			let pkgs: HashMap<_, _> =
+				[(anchor_op.txid, CommitmentPackage { weight_wu: 1_000, fee_sat: 0 })]
+					.into_iter()
+					.collect();
+			let locked_p = w_pkg.inner.lock().unwrap();
+			let class_p = classify_bump_txs(&locked_p, &anchor_claims, &pkgs);
+			let live_p = &class_p.active_live_bump_txs[0];
+			assert_eq!(live_p.fee_sat, 2_000);
+			assert_eq!(
+				live_p.child_rate_kwu,
+				rate_from_budget(2_000, close_child.weight().to_wu())
+			);
+			assert_eq!(
+				live_p.rate_kwu,
+				rate_from_budget(2_000, 1_000 + close_child.weight().to_wu())
+			);
+			let class_no_pkg = classify_bump_txs(&locked_p, &anchor_claims, &HashMap::new());
+			assert_eq!(
+				class_no_pkg.active_live_bump_txs[0].rate_kwu,
+				class_no_pkg.active_live_bump_txs[0].child_rate_kwu
+			);
+			drop(locked_p);
+
+			// Live preemption T_t -> T_p (T_p pays higher fee on shared coin): only T_p active.
+			let node_pre = test_node();
+			let w_pre = Arc::clone(&node_pre.wallet);
+			let u_pre = set_confirmed_coin(&w_pre, 0, 0x65, 50_000, 100);
+			let timeout_op = OutPoint::new(Txid::from_byte_array([0x89; 32]), 0);
+			let preimage_op = OutPoint::new(Txid::from_byte_array([0x8a; 32]), 1);
+			let t_t = bump_tx(&[u_pre], &[timeout_op], 59_000, foreign_script(1), 0);
+			let t_p = bump_tx(&[u_pre], &[preimage_op], 57_000, foreign_script(1), 0);
+			w_pre.inner.lock().unwrap().apply_unconfirmed_txs([(t_t, 10), (t_p.clone(), 11)]);
+			let pre_claims: HashMap<_, _> = [
+				open_htlc_claim(timeout_op, 1, false, 10_000, None),
+				open_htlc_claim(preimage_op, 1, true, 10_000, None),
+			]
+			.into_iter()
+			.collect();
+			let locked_pre = w_pre.inner.lock().unwrap();
+			let class_pre = classify_bump_txs(&locked_pre, &pre_claims, &HashMap::new());
+			assert_eq!(
+				class_pre.active_live_bump_txs.iter().map(|live| live.txid).collect::<Vec<_>>(),
+				vec![t_p.compute_txid()]
+			);
+		}
+
+		#[test]
+		fn signed_splice_lock_filter_and_eligible_bump_utxos_tiers_and_mandatory_precedence() {
+			let op_res = OutPoint::new(Txid::from_byte_array([1; 32]), 0);
+			let op_round_ok = OutPoint::new(Txid::from_byte_array([2; 32]), 0);
+			let op_round_promoted = OutPoint::new(Txid::from_byte_array([3; 32]), 0);
+			let op_round_other = OutPoint::new(Txid::from_byte_array([4; 32]), 0);
+			let op_open = OutPoint::new(Txid::from_byte_array([5; 32]), 0);
+			let op_unattr = OutPoint::new(Txid::from_byte_array([6; 32]), 0);
+			let prev_f = OutPoint::new(Txid::from_byte_array([0xf1; 32]), 0);
+			let other_f = OutPoint::new(Txid::from_byte_array([0xf2; 32]), 0);
+
+			let unattr_owners: InputOwners = {
+				let store: Arc<crate::types::DynStore> =
+					Arc::new(crate::types::DynStoreWrapper(InMemoryStore::new()));
+				let owners_store = crate::wallet::input_owners::InputOwnersStore::new(store);
+				let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+				rt.block_on(async {
+					owners_store.write_marker().await.unwrap();
+					owners_store.read(vec![op_unattr]).await.unwrap().owners
+				})
+			};
+			let round_owners = unattr_owners
+				.reserve(ChannelId([1; 32]), &[op_res])
+				.sign(SignedRound {
+					channel_id: ChannelId([1; 32]),
+					txid: Txid::from_byte_array([0xd1; 32]),
+					inputs: vec![op_round_ok],
+					prev_funding: prev_f,
+				})
+				.unwrap()
+				.sign(SignedRound {
+					channel_id: ChannelId([1; 32]),
+					txid: Txid::from_byte_array([0xd2; 32]),
+					inputs: vec![op_round_promoted],
+					prev_funding: prev_f,
+				})
+				.unwrap()
+				.promote(ChannelId([1; 32]), Txid::from_byte_array([0xd2; 32]))
+				.sign(SignedRound {
+					channel_id: ChannelId([2; 32]),
+					txid: Txid::from_byte_array([0xd3; 32]),
+					inputs: vec![op_round_other],
+					prev_funding: other_f,
+				})
+				.unwrap()
+				.open(1, Txid::from_byte_array([0xd4; 32]), vec![op_open]);
+			assert_eq!(
+				round_owners.signed_or_unattributed_locked_outpoints(Some(prev_f)),
+				HashSet::from([op_round_promoted, op_round_other, op_open, op_unattr])
+			);
+			assert_eq!(
+				round_owners.signed_or_unattributed_locked_outpoints(None),
+				HashSet::from([op_round_ok, op_round_promoted, op_round_other, op_open, op_unattr])
+			);
+
+			// Wallet::signed_or_unattributed_locked_outpoints fails closed when fail_stop is set.
+			let node = test_node();
+			let wallet = Arc::clone(&node.wallet);
+			assert_eq!(
+				wallet.signed_or_unattributed_locked_outpoints(Some(prev_f)),
+				Some(HashSet::new())
+			);
+			let _ = wallet
+				.input_owners
+				.fail_stop()
+				.arm_on(FailStopOperation::InputOwnersWrite, FailStopRecord::InputOwners)
+				.observe(Err::<(), _>(io::Error::new(io::ErrorKind::Other, "injected")));
+			assert_eq!(wallet.signed_or_unattributed_locked_outpoints(Some(prev_f)), None);
+
+			// eligible_bump_utxos tiers and exclusion-beats-mandatory.
+			let node_el = test_node();
+			let w_el = Arc::clone(&node_el.wallet);
+			let coins = set_confirmed_coins(
+				&w_el,
+				&[
+					(0, 0x81, 10_000),
+					(1, 0x82, 10_000),
+					(2, 0x83, 10_000),
+					(3, 0x84, 10_000),
+					(4, 0x85, 10_000),
+					(5, 0x86, 10_000),
+				],
+				100,
+			);
+			let (u_free, u_own, u_timeout, u_locked, u_event_used, u_foreign_preimage) =
+				(coins[0], coins[1], coins[2], coins[3], coins[4], coins[5]);
+			let own_op = OutPoint::new(Txid::from_byte_array([0x91; 32]), 0);
+			let timeout_op = OutPoint::new(Txid::from_byte_array([0x92; 32]), 1);
+			let foreign_pre_op = OutPoint::new(Txid::from_byte_array([0x93; 32]), 2);
+			let t_own = bump_tx(&[u_own], &[own_op], 19_000, foreign_script(1), 0);
+			let t_timeout = bump_tx(&[u_timeout], &[timeout_op], 19_000, foreign_script(1), 0);
+			let t_foreign_pre =
+				bump_tx(&[u_foreign_preimage], &[foreign_pre_op], 19_000, foreign_script(1), 0);
+			w_el.inner.lock().unwrap().apply_unconfirmed_txs([
+				(t_own.clone(), 10),
+				(t_timeout.clone(), 11),
+				(t_foreign_pre.clone(), 12),
+			]);
+			let claims: HashMap<_, _> = [
+				open_htlc_claim(own_op, 1, true, 10_000, None),
+				open_htlc_claim(timeout_op, 1, false, 10_000, None),
+				open_htlc_claim(foreign_pre_op, 1, true, 10_000, None),
+			]
+			.into_iter()
+			.collect();
+			let locked = w_el.inner.lock().unwrap();
+			let class = classify_bump_txs(&locked, &claims, &HashMap::new());
+			let locked_excluded = HashSet::from([u_locked]);
+			let event_used = HashSet::from([u_event_used]);
+			let empty = HashSet::new();
+			let allowed_own = HashSet::from([own_op]);
+			let rep_inputs = HashSet::from([u_own, u_locked, u_event_used, u_foreign_preimage]);
+			let elig = eligible_bump_utxos(
+				&locked,
+				&claims,
+				&class,
+				&BumpEligibilityQuery {
+					locked_excluded: &locked_excluded,
+					event_used_coins: &event_used,
+					allowed_own_outpoints: &allowed_own,
+					preimage_channel_id: Some(ChannelId([1; 32])),
+					rep_wallet_inputs: &rep_inputs,
+				},
+			);
+			assert_eq!(
+				elig.tier1.iter().map(|u| u.outpoint).collect::<HashSet<_>>(),
+				HashSet::from([u_free, u_own])
+			);
+			assert_eq!(elig.tier2.iter().map(|u| u.outpoint).collect::<Vec<_>>(), vec![u_timeout]);
+			// Exclusion beats mandatory: locked, event-used, and foreign-preimage coins drop out.
+			assert_eq!(elig.mandatory_inputs, HashSet::from([u_own]));
+
+			// Timeout coin is excluded when preimage_channel_id is None or another channel.
+			let elig_no_pre = eligible_bump_utxos(
+				&locked,
+				&claims,
+				&class,
+				&BumpEligibilityQuery {
+					locked_excluded: &locked_excluded,
+					event_used_coins: &empty,
+					allowed_own_outpoints: &allowed_own,
+					preimage_channel_id: None,
+					rep_wallet_inputs: &empty,
+				},
+			);
+			assert!(elig_no_pre.tier2.is_empty());
+			let elig_other_chan = eligible_bump_utxos(
+				&locked,
+				&claims,
+				&class,
+				&BumpEligibilityQuery {
+					locked_excluded: &locked_excluded,
+					event_used_coins: &empty,
+					allowed_own_outpoints: &allowed_own,
+					preimage_channel_id: Some(ChannelId([2; 32])),
+					rep_wallet_inputs: &empty,
+				},
+			);
+			assert!(elig_other_chan.tier2.is_empty());
+		}
+
+		#[test]
+		fn bump_coin_selection_source_single_use_and_drop_restores_fallback() {
+			let node = test_node();
+			let wallet = Arc::clone(&node.wallet);
+			let source = Arc::new(BumpCoinSelectionSource::new(
+				Arc::clone(&wallet),
+				Arc::clone(&node.logger),
+			));
+			let u1 = set_confirmed_coin(&wallet, 0, 0x91, 50_000, 100);
+			let prevtx =
+				wallet.inner.lock().unwrap().tx_details(u1.txid).unwrap().tx.as_ref().clone();
+			let utxo = ConfirmedUtxo::new_p2wpkh(prevtx, 0).unwrap();
+			let expected = CoinSelection { confirmed_utxos: vec![utxo], change_output: None };
+
+			let expected_other = expected.clone();
+			let guard = source.install_scoped_selection(expected).expect("slot is empty");
+			// A second concurrent install fails closed without replacing or clearing the active one.
+			assert!(source.install_scoped_selection(expected_other).is_none());
+			let first =
+				node.runtime.block_on(source.select_confirmed_utxos(None, vec![], &[], 253, 4_000));
+			assert!(first.is_ok());
+			assert_eq!(first.unwrap().confirmed_utxos[0].outpoint(), u1);
+			let second =
+				node.runtime.block_on(source.select_confirmed_utxos(None, vec![], &[], 253, 4_000));
+			assert!(second.is_err());
+			drop(guard);
+			let after =
+				node.runtime.block_on(source.select_confirmed_utxos(None, vec![], &[], 253, 4_000));
+			assert!(after.is_ok());
+		}
+
+		#[test]
+		fn all_nine_wallet_paths_exclude_evicted_live_and_in_flight_bump_inputs_and_fail_closed() {
+			let wallet = test_node_without_liveness();
+			let runtime = Arc::clone(&wallet.runtime);
+			let coins = set_confirmed_coins(&wallet, &[(0, 0xa1, 100_000), (1, 0xa2, 40_000)], 100);
+			let (u_reserved, u_free) = (coins[0], coins[1]);
+			let anchor_op = OutPoint::new(Txid::from_byte_array([0xaa; 32]), 0);
+			let evicted_live = bump_tx(&[u_reserved], &[anchor_op], 99_000, foreign_script(1), 0);
+			insert_evicted_tx(&wallet, evicted_live, 100);
+			wallet.set_channel_liveness(MapLiveness::new(
+				[open_anchor_claim(anchor_op, 1, 0, None)].into_iter().collect(),
+			));
+			let dest = foreign_addr(0x77);
+			let rate = FeeRate::from_sat_per_kwu(253);
+
+			let sel = runtime
+				.block_on(CoinSelectionSource::select_confirmed_utxos(
+					&*wallet,
+					None,
+					vec![],
+					&[TxOut {
+						value: Amount::from_sat(10_000),
+						script_pubkey: dest.script_pubkey(),
+					}],
+					rate.to_sat_per_kwu() as u32,
+					400_000,
+				))
+				.unwrap();
+			assert_eq!(
+				sel.confirmed_utxos.iter().map(|u| u.outpoint()).collect::<Vec<_>>(),
+				vec![u_free]
+			);
+			wallet.inner.lock().unwrap().unlock_outpoint(u_free);
+
+			assert!(matches!(
+				wallet.confirmed_funding_inputs_for(&[u_reserved]),
+				Err(Error::InvalidOutpoint)
+			));
+			assert_eq!(
+				wallet.confirmed_funding_inputs_for(&[u_free]).unwrap()[0].outpoint(),
+				u_free
+			);
+
+			assert_eq!(
+				wallet
+					.list_confirmed_funding_inputs()
+					.unwrap()
+					.iter()
+					.map(|u| u.outpoint())
+					.collect::<Vec<_>>(),
+				vec![u_free]
+			);
+
+			let guard_sel = runtime.block_on(wallet.begin_selection()).unwrap();
+			let funding_err = runtime.block_on(wallet.create_funding_transaction(
+				&guard_sel,
+				1,
+				foreign_script(0x55),
+				Amount::from_sat(50_000),
+				crate::fee_estimator::ConfirmationTarget::OnchainPayment,
+				LockTime::ZERO,
+				Some(rate),
+			));
+			assert_eq!(funding_err, Err(Error::InsufficientFunds));
+			let funding_ok = runtime
+				.block_on(wallet.create_funding_transaction(
+					&guard_sel,
+					2,
+					foreign_script(0x55),
+					Amount::from_sat(10_000),
+					crate::fee_estimator::ConfirmationTarget::OnchainPayment,
+					LockTime::ZERO,
+					Some(rate),
+				))
+				.unwrap();
+			assert_eq!(
+				funding_ok.input.iter().map(|i| i.previous_output).collect::<Vec<_>>(),
+				vec![u_free]
+			);
+			runtime.block_on(wallet.release_unused_open(&guard_sel.owners(), funding_ok)).unwrap();
+			drop(guard_sel);
+
+			let send_err = runtime.block_on(wallet.send_to_address(
+				&dest,
+				OnchainSendAmount::ExactRetainingReserve {
+					amount_sats: 50_000,
+					cur_anchor_reserve_sats: 0,
+				},
+				Some(rate),
+				None,
+			));
+			assert_eq!(send_err, Err(Error::InsufficientFunds));
+			let op_id = OnchainOperationId { payment_id: PaymentId([1; 32]), version: 0 };
+			let prep_err = runtime.block_on(wallet.prepare_send_to_address(
+				op_id,
+				&dest,
+				PreparedSendAmount::Exact { amount_sats: 50_000, cur_anchor_reserve_sats: 0 },
+				Some(rate),
+				None,
+			));
+			assert_eq!(prep_err, Err(Error::InsufficientFunds));
+			let send_ok_txid = runtime
+				.block_on(wallet.send_to_address(
+					&dest,
+					OnchainSendAmount::ExactRetainingReserve {
+						amount_sats: 10_000,
+						cur_anchor_reserve_sats: 0,
+					},
+					Some(rate),
+					None,
+				))
+				.unwrap();
+			let send_ok_tx = wallet.inner.lock().unwrap().get_tx(send_ok_txid).unwrap().tx_node.tx;
+			assert_eq!(
+				send_ok_tx.input.iter().map(|i| i.previous_output).collect::<Vec<_>>(),
+				vec![u_free]
+			);
+			{
+				let mut locked = wallet.inner.lock().unwrap();
+				let seen =
+					locked.tx_graph().get_tx_node(send_ok_txid).and_then(|n| n.last_seen).unwrap();
+				locked.apply_evicted_txs([(send_ok_txid, seen.saturating_add(1))]);
+			}
+			let prep_ok = runtime
+				.block_on(wallet.prepare_send_to_address(
+					OnchainOperationId { payment_id: PaymentId([2; 32]), version: 0 },
+					&dest,
+					PreparedSendAmount::Exact { amount_sats: 10_000, cur_anchor_reserve_sats: 0 },
+					Some(rate),
+					None,
+				))
+				.unwrap();
+			assert_eq!(prep_ok.amount_sats, 10_000);
+			{
+				let mut locked = wallet.inner.lock().unwrap();
+				let seen =
+					locked.tx_graph().get_tx_node(prep_ok.txid).and_then(|n| n.last_seen).unwrap();
+				locked.apply_evicted_txs([(prep_ok.txid, seen.saturating_add(1))]);
+			}
+
+			let max_send = wallet.max_send_amount(&dest, false, 0, Some(rate), None).unwrap();
+			assert!(max_send < 40_000, "max_send {max_send} must exclude u_reserved (100_000)");
+			let est_all = wallet.estimate_send_all(&dest, false, 0, Some(rate), None).unwrap();
+			assert!(est_all.amount_sats < 40_000);
+
+			let round_tx = bump_tx(
+				&[u_reserved],
+				&[OutPoint::new(Txid::from_byte_array([0xf9; 32]), 0)],
+				10_000,
+				foreign_script(2),
+				0,
+			);
+			let round_err = runtime.block_on(wallet.record_signed_round(
+				ChannelId([1; 32]),
+				&round_tx,
+				&[u_reserved],
+				OutPoint::new(Txid::from_byte_array([0xf9; 32]), 0),
+			));
+			assert!(matches!(
+				round_err,
+				Err(SignedRoundError::Refused(
+					crate::wallet::input_owners::SignRefusal::ReservedForBump { outpoint }
+				)) if outpoint == u_reserved
+			));
+
+			let max_fund = wallet.get_max_funding_amount(0, rate).unwrap();
+			assert!(max_fund < 40_000, "max_fund {max_fund} must exclude u_reserved (100_000)");
+
+			assert_eq!(
+				wallet.estimate_send_fee(&dest, 50_000, false, 0, Some(rate), None),
+				Err(Error::InsufficientFunds)
+			);
+			assert!(wallet.estimate_send_fee(&dest, 10_000, false, 0, Some(rate), None).is_ok());
+
+			let w_in_flight = test_node_without_liveness();
+			w_in_flight.set_channel_liveness(MapLiveness::new(HashMap::new()));
+			let c_if =
+				set_confirmed_coins(&w_in_flight, &[(0, 0xb1, 80_000), (1, 0xb2, 30_000)], 100);
+			let (u_g, u_g_free) = (c_if[0], c_if[1]);
+			let g1 = w_in_flight.reserve_in_flight_bump_inputs(vec![u_g, u_g]);
+			let g2 = w_in_flight.reserve_in_flight_bump_inputs(vec![u_g]);
+			assert_eq!(w_in_flight.list_confirmed_funding_inputs().unwrap().len(), 1);
+			drop(g1);
+			assert_eq!(w_in_flight.list_confirmed_funding_inputs().unwrap().len(), 1);
+			drop(g2);
+			let after_drop: HashSet<_> = w_in_flight
+				.list_confirmed_funding_inputs()
+				.unwrap()
+				.into_iter()
+				.map(|u| u.outpoint())
+				.collect();
+			assert_eq!(after_drop, HashSet::from([u_g, u_g_free]));
+
+			for attach_unavailable in [false, true] {
+				let w_fail = test_node_without_liveness();
+				let u_fail = set_confirmed_coin(&w_fail, 0, 0xc1, 50_000, 100);
+				let send_fail = bump_tx(&[u_fail], &[], 49_000, foreign_script(0x56), 0);
+				let send_fail_id = send_fail.compute_txid();
+				let send_fail_pid = PaymentId(send_fail_id.to_byte_array());
+				{
+					let mut locked = w_fail.inner.lock().unwrap();
+					locked.apply_unconfirmed_txs([(send_fail, 10)]);
+				}
+				runtime.block_on(async {
+					let stores = w_fail.payment_stores.lock().await;
+					stores
+						.insert_or_update_payment(crate::payment::PaymentDetails {
+							id: send_fail_pid,
+							kind: PaymentKind::Onchain {
+								txid: send_fail_id,
+								status: ConfirmationStatus::Unconfirmed,
+								tx_type: None,
+							},
+							amount_msat: Some(49_000_000),
+							fee_paid_msat: None,
+							direction: PaymentDirection::Outbound,
+							status: PaymentStatus::Pending,
+							latest_update_timestamp: 1,
+						})
+						.await
+						.unwrap();
+				});
+				if attach_unavailable {
+					w_fail.set_channel_liveness(MapLiveness::unavailable());
+				}
+				assert!(matches!(
+					runtime.block_on(CoinSelectionSource::select_confirmed_utxos(
+						&*w_fail,
+						None,
+						vec![],
+						&[TxOut {
+							value: Amount::from_sat(10_000),
+							script_pubkey: dest.script_pubkey(),
+						}],
+						rate.to_sat_per_kwu() as u32,
+						400_000,
+					)),
+					Err(())
+				));
+				assert_eq!(
+					w_fail.confirmed_funding_inputs_for(&[u_fail]).unwrap_err(),
+					Error::NotRunning
+				);
+				assert_eq!(w_fail.list_confirmed_funding_inputs().unwrap_err(), Error::NotRunning);
+				let g_fail = runtime.block_on(w_fail.begin_selection()).unwrap();
+				assert_eq!(
+					runtime.block_on(w_fail.create_funding_transaction(
+						&g_fail,
+						1,
+						foreign_script(0x55),
+						Amount::from_sat(10_000),
+						crate::fee_estimator::ConfirmationTarget::OnchainPayment,
+						LockTime::ZERO,
+						Some(rate),
+					)),
+					Err(Error::NotRunning)
+				);
+				drop(g_fail);
+				assert_eq!(
+					runtime.block_on(w_fail.send_to_address(
+						&dest,
+						OnchainSendAmount::ExactRetainingReserve {
+							amount_sats: 10_000,
+							cur_anchor_reserve_sats: 0,
+						},
+						Some(rate),
+						None,
+					)),
+					Err(Error::NotRunning)
+				);
+				let expected_guarded_err = if attach_unavailable {
+					Error::NotRunning
+				} else {
+					Error::WalletOperationFailed
+				};
+				assert_eq!(
+					runtime.block_on(w_fail.prepare_send_to_address(
+						OnchainOperationId { payment_id: PaymentId([9; 32]), version: 0 },
+						&dest,
+						PreparedSendAmount::Exact {
+							amount_sats: 10_000,
+							cur_anchor_reserve_sats: 0,
+						},
+						Some(rate),
+						None,
+					)),
+					Err(expected_guarded_err)
+				);
+				assert_eq!(
+					runtime.block_on(w_fail.prepare_bump_fee_rbf(
+						OnchainOperationId { payment_id: PaymentId([10; 32]), version: 0 },
+						vec![send_fail_id],
+						&foreign_addr(0x56),
+						49_000,
+						FeeRate::from_sat_per_kwu(1_000),
+						0,
+						None,
+					)),
+					Err(expected_guarded_err)
+				);
+				assert_eq!(
+					runtime.block_on(w_fail.bump_fee_rbf(
+						send_fail_pid,
+						Some(FeeRate::from_sat_per_kwu(1_000)),
+						0,
+					)),
+					Err(expected_guarded_err)
+				);
+				assert_eq!(
+					w_fail.max_send_amount(&dest, false, 0, Some(rate), None),
+					Err(Error::NotRunning)
+				);
+				assert_eq!(
+					w_fail.estimate_send_all(&dest, false, 0, Some(rate), None),
+					Err(Error::NotRunning)
+				);
+				assert!(matches!(
+					runtime.block_on(w_fail.record_signed_round(
+						ChannelId([1; 32]),
+						&round_tx,
+						&[u_fail],
+						OutPoint::new(Txid::from_byte_array([0xf9; 32]), 0),
+					)),
+					Err(SignedRoundError::ChannelStateUnavailable)
+				));
+				assert_eq!(w_fail.get_max_funding_amount(0, rate), Err(Error::NotRunning));
+				assert_eq!(
+					w_fail.estimate_send_fee(&dest, 10_000, false, 0, Some(rate), None),
+					Err(Error::NotRunning)
+				);
+			}
+		}
+
+		#[test]
+		fn confirmed_ahead_of_bdk_inputs_are_excluded_by_wallet_paths() {
+			let wallet = test_node_without_liveness();
+			let runtime = Arc::clone(&wallet.runtime);
+			let coins = set_confirmed_coins(&wallet, &[(0, 0xd4, 100_000), (1, 0xd5, 40_000)], 100);
+			let (u_ahead, u_free) = (coins[0], coins[1]);
+			let anchor_op = OutPoint::new(Txid::from_byte_array([0xda; 32]), 0);
+			let close_t = bump_tx(&[u_ahead], &[anchor_op], 99_000, foreign_script(1), 0);
+			insert_evicted_tx(&wallet, close_t, 100);
+			wallet.set_channel_liveness(MapLiveness::new(
+				[open_anchor_claim(
+					anchor_op,
+					1,
+					0,
+					Some(ConfirmedSpend { txid: anchor_op.txid, height: 101 }),
+				)]
+				.into_iter()
+				.collect(),
+			));
+
+			assert_eq!(
+				wallet
+					.list_confirmed_funding_inputs()
+					.unwrap()
+					.iter()
+					.map(|u| u.outpoint())
+					.collect::<Vec<_>>(),
+				vec![u_free]
+			);
+			assert_eq!(
+				wallet.confirmed_funding_inputs_for(&[u_ahead]).unwrap_err(),
+				Error::InvalidOutpoint
+			);
+			let round_tx = bump_tx(
+				&[u_ahead],
+				&[OutPoint::new(Txid::from_byte_array([0xf8; 32]), 0)],
+				10_000,
+				foreign_script(2),
+				0,
+			);
+			assert!(matches!(
+				runtime.block_on(wallet.record_signed_round(
+					ChannelId([1; 32]),
+					&round_tx,
+					&[u_ahead],
+					OutPoint::new(Txid::from_byte_array([0xf8; 32]), 0),
+				)),
+				Err(SignedRoundError::Refused(
+					crate::wallet::input_owners::SignRefusal::ReservedForBump { outpoint }
+				)) if outpoint == u_ahead
+			));
+		}
+
+		#[test]
+		fn rbf_paths_exclude_reserved_extra_and_target_inputs() {
+			let wallet = test_node_without_liveness();
+			let runtime = Arc::clone(&wallet.runtime);
+			let coins = set_confirmed_coins(&wallet, &[(0, 0xe1, 50_000), (1, 0xe2, 50_000)], 100);
+			let anchor_op = OutPoint::new(Txid::from_byte_array([0xeb; 32]), 0);
+			let liveness = MapLiveness::new(HashMap::new());
+			wallet.set_channel_liveness(Arc::clone(&liveness) as Arc<dyn ChannelLiveness>);
+			let dest = foreign_addr(0x66);
+			let base_rate = FeeRate::from_sat_per_kwu(253);
+
+			let txid = runtime
+				.block_on(wallet.send_to_address(
+					&dest,
+					OnchainSendAmount::ExactRetainingReserve {
+						amount_sats: 49_000,
+						cur_anchor_reserve_sats: 0,
+					},
+					Some(base_rate),
+					None,
+				))
+				.unwrap();
+			let orig_tx = wallet.inner.lock().unwrap().get_tx(txid).unwrap().tx_node.tx;
+			assert_eq!(orig_tx.input.len(), 1);
+			let u_send = orig_tx.input[0].previous_output;
+			let u_extra = coins.into_iter().find(|&c| c != u_send).unwrap();
+			let payment_id = PaymentId(txid.to_byte_array());
+			let bump_rate = FeeRate::from_sat_per_kwu(5_000);
+
+			let extra_bump = bump_tx(&[u_extra], &[anchor_op], 49_000, foreign_script(1), 0);
+			insert_evicted_tx(&wallet, extra_bump, 100);
+			let (anchor_key, anchor_val) = open_anchor_claim(anchor_op, 1, 0, None);
+			liveness.claims.lock().unwrap().as_mut().unwrap().insert(anchor_key, anchor_val);
+			assert_eq!(
+				runtime.block_on(wallet.bump_fee_rbf(payment_id, Some(bump_rate), 0)),
+				Err(Error::InsufficientFunds)
+			);
+			assert_eq!(
+				runtime.block_on(wallet.prepare_bump_fee_rbf(
+					OnchainOperationId { payment_id: PaymentId([7; 32]), version: 0 },
+					vec![txid],
+					&dest,
+					49_000,
+					bump_rate,
+					0,
+					None,
+				)),
+				Err(Error::InsufficientFunds)
+			);
+			liveness.claims.lock().unwrap().as_mut().unwrap().clear();
+
+			let guard = wallet.reserve_in_flight_bump_inputs(vec![u_send]);
+			assert_eq!(
+				runtime.block_on(wallet.bump_fee_rbf(payment_id, Some(bump_rate), 0)),
+				Err(Error::InvalidPaymentId)
+			);
+			assert_eq!(
+				runtime.block_on(wallet.prepare_bump_fee_rbf(
+					OnchainOperationId { payment_id: PaymentId([8; 32]), version: 0 },
+					vec![txid],
+					&dest,
+					49_000,
+					bump_rate,
+					0,
+					None,
+				)),
+				Err(Error::InvalidPaymentId)
+			);
+			drop(guard);
+
+			let prepared = runtime
+				.block_on(wallet.prepare_bump_fee_rbf(
+					OnchainOperationId { payment_id: PaymentId([8; 32]), version: 0 },
+					vec![txid],
+					&dest,
+					49_000,
+					bump_rate,
+					0,
+					None,
+				))
+				.unwrap();
+			assert!(matches!(prepared, crate::payment::DirectBumpOutcome::Prepared(_)));
+
+			let w_ctrl = test_node_without_liveness();
+			set_confirmed_coins(&w_ctrl, &[(0, 0xe3, 50_000), (1, 0xe4, 50_000)], 100);
+			w_ctrl.set_channel_liveness(MapLiveness::new(HashMap::new()));
+			let ctrl_txid = runtime
+				.block_on(w_ctrl.send_to_address(
+					&dest,
+					OnchainSendAmount::ExactRetainingReserve {
+						amount_sats: 49_000,
+						cur_anchor_reserve_sats: 0,
+					},
+					Some(base_rate),
+					None,
+				))
+				.unwrap();
+			assert!(runtime
+				.block_on(w_ctrl.bump_fee_rbf(
+					PaymentId(ctrl_txid.to_byte_array()),
+					Some(bump_rate),
+					0,
+				))
+				.is_ok());
+		}
+
+		#[test]
+		fn chain_tip_changed_skips_anchor_bump_and_claim_but_rebroadcasts_ordinary_sends() {
+			let node = test_node();
+			let wallet = Arc::clone(&node.wallet);
+			let coins = set_confirmed_coins(
+				&wallet,
+				&[(0, 0xd1, 90_000), (1, 0xd2, 90_000), (2, 0xd3, 90_000)],
+				100,
+			);
+			let cp = test_pubkey(2);
+			let ch = ChannelId([1; 32]);
+
+			let ordinary = bump_tx(&[coins[0]], &[], 89_000, foreign_script(1), 0);
+			let anchor = bump_tx(&[coins[1]], &[], 88_000, foreign_script(2), 0);
+			let claim = bump_tx(&[coins[2]], &[], 87_000, foreign_script(3), 0);
+			let (ord_id, anc_id, clm_id) =
+				(ordinary.compute_txid(), anchor.compute_txid(), claim.compute_txid());
+			{
+				let mut locked = wallet.inner.lock().unwrap();
+				locked.apply_unconfirmed_txs([(ordinary, 10), (anchor, 11), (claim, 12)]);
+			}
+
+			let insert_payment = |txid: Txid, tx_type: Option<TransactionType>| {
+				let pid = PaymentId(txid.to_byte_array());
+				let details = crate::payment::PaymentDetails {
+					id: pid,
+					kind: PaymentKind::Onchain {
+						txid,
+						status: ConfirmationStatus::Unconfirmed,
+						tx_type,
+					},
+					amount_msat: Some(10_000),
+					fee_paid_msat: None,
+					direction: PaymentDirection::Outbound,
+					status: PaymentStatus::Pending,
+					latest_update_timestamp: 1,
+				};
+				node.runtime.block_on(async {
+					let stores = wallet.payment_stores.lock().await;
+					stores.insert_or_update_payment(details).await.unwrap();
+					let entry = crate::wallet::payment_tracker::TrackedOnchainPayment::new(
+						pid,
+						txid,
+						Vec::new(),
+					);
+					stores.mutate_tracked_payment(&pid, |_| Some(entry)).await.unwrap();
+				});
+			};
+			insert_payment(ord_id, None);
+			insert_payment(
+				anc_id,
+				Some(TransactionType::AnchorBump { counterparty_node_id: cp, channel_id: ch }),
+			);
+			insert_payment(
+				clm_id,
+				Some(TransactionType::Claim { counterparty_node_id: cp, channel_id: ch }),
+			);
+
+			let block_id = |height| BlockId { height, hash: block_hash(height as u8) };
+			let event = bdk_wallet::WalletEvent::ChainTipChanged {
+				old_tip: block_id(100),
+				new_tip: block_id(101),
+			};
+			node.runtime.block_on(wallet.update_payment_store(vec![event], 101)).unwrap();
+
+			let pkg = node
+				.runtime
+				.block_on(async {
+					tokio::time::timeout(Duration::from_secs(1), wallet.broadcaster.next_package())
+						.await
+				})
+				.expect("ordinary send should be rebroadcast");
+			assert_eq!(
+				pkg.into_sorted_transactions().iter().map(|t| t.compute_txid()).collect::<Vec<_>>(),
+				vec![ord_id]
+			);
+			assert!(node
+				.runtime
+				.block_on(async {
+					tokio::time::timeout(
+						Duration::from_millis(50),
+						wallet.broadcaster.next_package(),
+					)
+					.await
+				})
+				.is_err());
+		}
+
+		#[cfg(cycle_tests)]
+		#[test]
+		fn bump_handler_wrappers_introduce_no_reference_cycle() {
+			let runtime = tokio::runtime::Builder::new_multi_thread()
+				.worker_threads(1)
+				.enable_all()
+				.build()
+				.unwrap();
+			let mut config = Config::default();
+			config.network = Network::Regtest;
+			config.emit_onchain_wallet_synced_events = true;
+			config.storage_dir_path = random_storage_path().to_str().unwrap().to_owned();
+			let mut builder = NodeBuilder::from_config(config);
+			builder.set_runtime(runtime.handle().clone()).unwrap();
+			let node = builder
+				.build_with_store(NodeEntropy::from_seed_bytes([42; 64]), InMemoryStore::new())
+				.unwrap();
+			let weak_wallet = Arc::downgrade(&node.wallet);
+			let broadcaster = Arc::new(BumpBroadcaster::new(
+				Arc::clone(&node.tx_broadcaster),
+				Arc::clone(&node.wallet),
+			));
+			let coin_selector = Arc::new(BumpCoinSelectionSource::new(
+				Arc::clone(&node.wallet),
+				Arc::clone(&node.logger),
+			));
+			let handler = Arc::new(crate::types::BumpTransactionEventHandler::new(
+				broadcaster,
+				coin_selector,
+				Arc::clone(&node.keys_manager),
+				Arc::clone(&node.logger),
+			));
+			drop(handler);
+			drop(node);
+			drop(runtime);
+			assert_eq!(weak_wallet.strong_count(), 0);
+		}
 	}
 }

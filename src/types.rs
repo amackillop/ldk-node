@@ -340,8 +340,8 @@ pub(crate) type Sweeper = OutputSweeper<
 
 pub(crate) type BumpTransactionEventHandler =
 	lightning::events::bump_transaction::BumpTransactionEventHandler<
-		Arc<Broadcaster>,
-		Arc<lightning::util::wallet_utils::Wallet<Arc<Wallet>, Arc<Logger>>>,
+		Arc<crate::wallet::close_bump::BumpBroadcaster>,
+		Arc<crate::wallet::close_bump::BumpCoinSelectionSource>,
 		Arc<KeysManager>,
 		Arc<Logger>,
 	>;

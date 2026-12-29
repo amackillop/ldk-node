@@ -3938,6 +3938,7 @@ where
 				for facts in facts {
 					self.record_channel_tx_facts(facts).await;
 				}
+				self.wallet.finish_bump_broadcast().await;
 			},
 			LdkEvent::OnionMessageIntercepted { next_hop, message, .. } => {
 				if let NextMessageHop::NodeId(peer_node_id) = next_hop {
@@ -4083,6 +4084,14 @@ where
 							.await
 						{
 							Ok(()) => {},
+							Err(SignedRoundError::ChannelStateUnavailable) => {
+								log_error!(
+									self.logger,
+									"Failed to check bump reservations before signing splice round of channel {}",
+									channel_id,
+								);
+								return Err(ReplayEvent());
+							},
 							Err(SignedRoundError::FailStopped) => {
 								log_error!(
 									self.logger,
@@ -4433,7 +4442,6 @@ pub(crate) mod tests {
 		MigratableKVStore, PageToken, PaginatedKVStore, PaginatedListResponse,
 	};
 	use lightning::util::test_utils::TestLogger;
-	use lightning::util::wallet_utils::Wallet as LdkWallet;
 	use lightning_types::payment::PaymentSecret;
 
 	use super::*;
@@ -4677,8 +4685,14 @@ pub(crate) mod tests {
 		let node = builder.build_with_store(entropy, InMemoryStore::new()).unwrap();
 
 		let bump_tx_event_handler = Arc::new(BumpTransactionEventHandler::new(
-			Arc::clone(&node.tx_broadcaster),
-			Arc::new(LdkWallet::new(Arc::clone(&node.wallet), Arc::clone(&node.logger))),
+			Arc::new(crate::wallet::close_bump::BumpBroadcaster::new(
+				Arc::clone(&node.tx_broadcaster),
+				Arc::clone(&node.wallet),
+			)),
+			Arc::new(crate::wallet::close_bump::BumpCoinSelectionSource::new(
+				Arc::clone(&node.wallet),
+				Arc::clone(&node.logger),
+			)),
 			Arc::clone(&node.keys_manager),
 			Arc::clone(&node.logger),
 		));
@@ -6176,8 +6190,14 @@ pub(crate) mod tests {
 	/// An event handler over `node`'s own stores, as the node's background processor uses.
 	pub(crate) fn event_handler_for(node: &crate::Node) -> EventHandler<Arc<Logger>> {
 		let bump_tx_event_handler = Arc::new(BumpTransactionEventHandler::new(
-			Arc::clone(&node.tx_broadcaster),
-			Arc::new(LdkWallet::new(Arc::clone(&node.wallet), Arc::clone(&node.logger))),
+			Arc::new(crate::wallet::close_bump::BumpBroadcaster::new(
+				Arc::clone(&node.tx_broadcaster),
+				Arc::clone(&node.wallet),
+			)),
+			Arc::new(crate::wallet::close_bump::BumpCoinSelectionSource::new(
+				Arc::clone(&node.wallet),
+				Arc::clone(&node.logger),
+			)),
 			Arc::clone(&node.keys_manager),
 			Arc::clone(&node.logger),
 		));
