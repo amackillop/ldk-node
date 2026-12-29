@@ -17,7 +17,7 @@ features = ["storage-postgres-vendored-tls"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [lib]
-crate-type = ["lib", "staticlib", "cdylib"]
+crate-type = ["lib"]
 name = "ldk_node"
 
 [profile.release-smaller]

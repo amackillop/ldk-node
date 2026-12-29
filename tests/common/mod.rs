@@ -25,7 +25,7 @@ use std::path::PathBuf;
 #[cfg(hrn_tests)]
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use bitcoin::hashes::hex::FromHex;
@@ -424,7 +424,27 @@ pub(crate) fn random_storage_path() -> PathBuf {
 	temp_path
 }
 
-static NEXT_PORT: AtomicU16 = AtomicU16::new(20000);
+const MIN_TEST_PORT_BASE: u16 = 1024;
+// Linux default ip_local_port_range starts at 32768; keep a 1000-port band below it.
+const MAX_TEST_PORT_BASE: u16 = 31000;
+
+fn initial_port_base() -> u16 {
+	if let Ok(raw) = env::var("LDK_NODE_TEST_PORT_BASE") {
+		if !raw.is_empty() {
+			let base: u16 = raw.parse().unwrap_or_else(|e| {
+				panic!("LDK_NODE_TEST_PORT_BASE={raw:?} is not a valid u16: {e}")
+			});
+			assert!(
+				(MIN_TEST_PORT_BASE..=MAX_TEST_PORT_BASE).contains(&base),
+				"LDK_NODE_TEST_PORT_BASE ({base}) must be in {MIN_TEST_PORT_BASE}..={MAX_TEST_PORT_BASE}"
+			);
+			return base;
+		}
+	}
+	10000 + ((std::process::id() % 21) as u16) * 1000
+}
+
+static NEXT_PORT: LazyLock<AtomicU16> = LazyLock::new(|| AtomicU16::new(initial_port_base()));
 
 pub(crate) fn generate_listening_addresses() -> Vec<SocketAddress> {
 	let port = NEXT_PORT.fetch_add(2, Ordering::Relaxed);
