@@ -124,6 +124,7 @@ use crate::types::{
 	DynStoreWrapper, GossipSync, Graph, KeysManager, MessageRouter, OnchainPaymentTracker,
 	OnionMessenger, PaymentStore, PeerManager, TombstoneStore,
 };
+use crate::wallet::close_bump::CloseBumpConfig;
 use crate::wallet::input_owners::{InputOwnersStore, NodeFundingView};
 use crate::wallet::persist::{read_address_pool, KVStoreWalletPersister};
 use crate::wallet::provenance::NodeChannelLiveness;
@@ -421,6 +422,7 @@ pub struct NodeBuilder {
 	pathfinding_scores_sync_config: Option<PathfindingScoresSyncConfig>,
 	probing_config: Option<ProbingConfig>,
 	network_graph_capacity: Option<NetworkGraphCapacity>,
+	close_bump_config: CloseBumpConfig,
 	fail_stop_handler: Option<FailStopHandler>,
 }
 
@@ -466,6 +468,7 @@ impl NodeBuilder {
 			pathfinding_scores_sync_config,
 			probing_config,
 			network_graph_capacity: None,
+			close_bump_config: CloseBumpConfig::default(),
 			fail_stop_handler: None,
 		}
 	}
@@ -489,6 +492,13 @@ impl NodeBuilder {
 		&mut self, handler: impl Fn(&FailStop) + Send + Sync + 'static,
 	) -> &mut Self {
 		self.fail_stop_handler = Some(FailStopHandler(Arc::new(handler)));
+		self
+	}
+
+	/// Configures fee-bumping limits for unilateral channel closes and HTLC claims.
+	#[cfg_attr(feature = "uniffi", allow(dead_code))]
+	pub fn set_close_bump_config(&mut self, config: CloseBumpConfig) -> &mut Self {
+		self.close_bump_config = config;
 		self
 	}
 
@@ -1142,6 +1152,7 @@ impl NodeBuilder {
 			self.pathfinding_scores_sync_config.as_ref(),
 			self.probing_config.as_ref(),
 			self.network_graph_capacity,
+			self.close_bump_config,
 			self.async_payments_role,
 			seed_bytes,
 			runtime,
@@ -1748,8 +1759,9 @@ fn build_with_store_internal(
 	liquidity_source_config: Option<&LiquiditySourceConfig>,
 	pathfinding_scores_sync_config: Option<&PathfindingScoresSyncConfig>,
 	probing_config: Option<&ProbingConfig>, network_graph_capacity: Option<NetworkGraphCapacity>,
-	async_payments_role: Option<AsyncPaymentsRole>, seed_bytes: [u8; 64], runtime: Arc<Runtime>,
-	logger: Arc<Logger>, kv_store: Arc<DynStore>, fail_stop_handler: Option<FailStopHandler>,
+	close_bump_config: CloseBumpConfig, async_payments_role: Option<AsyncPaymentsRole>,
+	seed_bytes: [u8; 64], runtime: Arc<Runtime>, logger: Arc<Logger>, kv_store: Arc<DynStore>,
+	fail_stop_handler: Option<FailStopHandler>,
 ) -> Result<Node, BuildError> {
 	if optionally_install_rustls_cryptoprovider().is_none() {
 		log_error!(logger, "No rustls CryptoProvider is installed and aws-lc-rs is disabled.");
@@ -3018,6 +3030,7 @@ fn build_with_store_internal(
 		om_mailbox,
 		async_payments_role,
 		pending_funding_fee_rates: Arc::new(Mutex::new(std::collections::HashMap::new())),
+		close_bump_config,
 		#[cfg(feature = "unified-payments")]
 		hrn_resolver,
 		prober,

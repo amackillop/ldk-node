@@ -84,8 +84,8 @@ use crate::wallet::{
 	HandOverGuard, OwnerError, SignedFundingRecord, SignedRoundError,
 };
 use crate::{
-	apply_zero_conf_splice_min_depths, hex_utils, trusts_peer_0conf, BumpTransactionEventHandler,
-	ChannelManager, Error, Graph, PeerInfo, PeerStore, UserChannelId,
+	apply_zero_conf_splice_min_depths, hex_utils, trusts_peer_0conf, ChannelManager, Error, Graph,
+	PeerInfo, PeerStore, UserChannelId,
 };
 
 /// Identifies the channel and counterparty that a HTLC was processed with.
@@ -1139,7 +1139,7 @@ where
 {
 	event_queue: Arc<EventQueue<L>>,
 	wallet: Arc<Wallet>,
-	bump_tx_event_handler: Arc<BumpTransactionEventHandler>,
+	close_bump: Arc<crate::wallet::close_bump::CloseBumpExecutor>,
 	channel_manager: Arc<ChannelManager>,
 	chain_monitor: Arc<ChainMonitor>,
 	connection_manager: Arc<ConnectionManager<L>>,
@@ -1252,7 +1252,7 @@ where
 
 	pub fn new(
 		event_queue: Arc<EventQueue<L>>, wallet: Arc<Wallet>,
-		bump_tx_event_handler: Arc<BumpTransactionEventHandler>,
+		close_bump: Arc<crate::wallet::close_bump::CloseBumpExecutor>,
 		channel_manager: Arc<ChannelManager>, chain_monitor: Arc<ChainMonitor>,
 		connection_manager: Arc<ConnectionManager<L>>, output_sweeper: Arc<Sweeper>,
 		splice_watch: Arc<SpliceWatch>, network_graph: Arc<Graph>,
@@ -1269,7 +1269,7 @@ where
 		Self {
 			event_queue,
 			wallet,
-			bump_tx_event_handler,
+			close_bump,
 			channel_manager,
 			chain_monitor,
 			connection_manager,
@@ -3879,7 +3879,13 @@ where
 					BumpTransactionEvent::HTLCResolution { .. } => {},
 				}
 
-				self.bump_tx_event_handler.handle_event(&bte).await;
+				self.close_bump
+					.handle_event(
+						&bte,
+						&self.chain_monitor,
+						self.channel_manager.current_best_block().height,
+					)
+					.await;
 
 				// Record what the claim is spending only once it has been made: a claim must
 				// never wait on bookkeeping, and LDK re-offers the event until the claim
@@ -4684,22 +4690,17 @@ pub(crate) mod tests {
 		let entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
 		let node = builder.build_with_store(entropy, InMemoryStore::new()).unwrap();
 
-		let bump_tx_event_handler = Arc::new(BumpTransactionEventHandler::new(
-			Arc::new(crate::wallet::close_bump::BumpBroadcaster::new(
-				Arc::clone(&node.tx_broadcaster),
-				Arc::clone(&node.wallet),
-			)),
-			Arc::new(crate::wallet::close_bump::BumpCoinSelectionSource::new(
-				Arc::clone(&node.wallet),
-				Arc::clone(&node.logger),
-			)),
+		let close_bump = Arc::new(crate::wallet::close_bump::CloseBumpExecutor::new(
+			Arc::clone(&node.wallet),
+			Arc::clone(&node.tx_broadcaster),
 			Arc::clone(&node.keys_manager),
 			Arc::clone(&node.logger),
+			node.close_bump_config,
 		));
 		let event_handler = EventHandler::new(
 			Arc::clone(&node.event_queue),
 			Arc::clone(&node.wallet),
-			bump_tx_event_handler,
+			close_bump,
 			Arc::clone(&node.channel_manager),
 			Arc::clone(&node.chain_monitor),
 			Arc::clone(&node.connection_manager),
@@ -6189,22 +6190,17 @@ pub(crate) mod tests {
 
 	/// An event handler over `node`'s own stores, as the node's background processor uses.
 	pub(crate) fn event_handler_for(node: &crate::Node) -> EventHandler<Arc<Logger>> {
-		let bump_tx_event_handler = Arc::new(BumpTransactionEventHandler::new(
-			Arc::new(crate::wallet::close_bump::BumpBroadcaster::new(
-				Arc::clone(&node.tx_broadcaster),
-				Arc::clone(&node.wallet),
-			)),
-			Arc::new(crate::wallet::close_bump::BumpCoinSelectionSource::new(
-				Arc::clone(&node.wallet),
-				Arc::clone(&node.logger),
-			)),
+		let close_bump = Arc::new(crate::wallet::close_bump::CloseBumpExecutor::new(
+			Arc::clone(&node.wallet),
+			Arc::clone(&node.tx_broadcaster),
 			Arc::clone(&node.keys_manager),
 			Arc::clone(&node.logger),
+			node.close_bump_config,
 		));
 		EventHandler::new(
 			Arc::clone(&node.event_queue),
 			Arc::clone(&node.wallet),
-			bump_tx_event_handler,
+			close_bump,
 			Arc::clone(&node.channel_manager),
 			Arc::clone(&node.chain_monitor),
 			Arc::clone(&node.connection_manager),

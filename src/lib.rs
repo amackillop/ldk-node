@@ -215,9 +215,8 @@ use splice_watch::{read_rounds, SpliceWatch};
 pub use splice_watch::{SpliceOutRound, SpliceOutRoundState, SpliceTxStatus};
 pub use tokio;
 use types::{
-	Broadcaster, BumpTransactionEventHandler, ChainMonitor, ChannelManager, DynStore, Graph,
-	KeysManager, OnionMessenger, PaymentStore, PeerManager, Router, Scorer, Sweeper,
-	TombstoneStore, Wallet,
+	Broadcaster, ChainMonitor, ChannelManager, DynStore, Graph, KeysManager, OnionMessenger,
+	PaymentStore, PeerManager, Router, Scorer, Sweeper, TombstoneStore, Wallet,
 };
 pub use types::{
 	ChannelCounterparty, ChannelDetails, CustomTlvRecord, ExpectedSpliceInContribution,
@@ -226,6 +225,7 @@ pub use types::{
 };
 #[cfg(feature = "storage-vss")]
 pub use vss_client;
+pub use wallet::close_bump::CloseBumpConfig;
 pub use wallet::input_owners::{InputOwnersReport, LostRecord};
 
 use crate::config::{LIQUIDITY_DISCOVERY_RETRY_INITIAL_DELAY, LIQUIDITY_DISCOVERY_RETRY_MAX_DELAY};
@@ -317,6 +317,7 @@ pub struct Node {
 	om_mailbox: Option<Arc<OnionMessageMailbox>>,
 	async_payments_role: Option<AsyncPaymentsRole>,
 	pending_funding_fee_rates: Arc<Mutex<std::collections::HashMap<u128, bitcoin::FeeRate>>>,
+	close_bump_config: CloseBumpConfig,
 	#[cfg(feature = "unified-payments")]
 	hrn_resolver: HRNResolver,
 	prober: Option<Arc<Prober>>,
@@ -832,17 +833,12 @@ impl Node {
 				.await;
 		});
 
-		let bump_tx_event_handler = Arc::new(BumpTransactionEventHandler::new(
-			Arc::new(crate::wallet::close_bump::BumpBroadcaster::new(
-				Arc::clone(&self.tx_broadcaster),
-				Arc::clone(&self.wallet),
-			)),
-			Arc::new(crate::wallet::close_bump::BumpCoinSelectionSource::new(
-				Arc::clone(&self.wallet),
-				Arc::clone(&self.logger),
-			)),
+		let close_bump = Arc::new(crate::wallet::close_bump::CloseBumpExecutor::new(
+			Arc::clone(&self.wallet),
+			Arc::clone(&self.tx_broadcaster),
 			Arc::clone(&self.keys_manager),
 			Arc::clone(&self.logger),
+			self.close_bump_config,
 		));
 
 		let static_invoice_store = if let Some(AsyncPaymentsRole::Server) = self.async_payments_role
@@ -855,7 +851,7 @@ impl Node {
 		let event_handler = Arc::new(EventHandler::new(
 			Arc::clone(&self.event_queue),
 			Arc::clone(&self.wallet),
-			bump_tx_event_handler,
+			close_bump,
 			Arc::clone(&self.channel_manager),
 			Arc::clone(&self.chain_monitor),
 			Arc::clone(&self.connection_manager),

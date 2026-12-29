@@ -256,7 +256,6 @@ impl Wallet {
 
 	/// Locked outputs that bump coin selection must exclude (open, unattributed, promoted-round,
 	/// and other-funding-round locks), or `None` once fail-stopped.
-	#[cfg_attr(not(test), expect(dead_code, reason = "used by close_bump planner"))]
 	pub(super) fn signed_or_unattributed_locked_outpoints(
 		&self, closing_funding_txo: Option<OutPoint>,
 	) -> Option<HashSet<OutPoint>> {

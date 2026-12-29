@@ -182,7 +182,6 @@ impl InputOwners {
 
 	/// Locked outputs that force-close/HTLC bump selection must exclude: open, unattributed,
 	/// promoted-round, and other-funding-round locks.
-	#[cfg_attr(not(test), expect(dead_code, reason = "used by close_bump planner"))]
 	pub(crate) fn signed_or_unattributed_locked_outpoints(
 		&self, closing_funding_txo: Option<OutPoint>,
 	) -> HashSet<OutPoint> {
