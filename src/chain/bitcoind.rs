@@ -548,21 +548,16 @@ impl BitcoindChainSource {
 			.get_updated_mempool_transactions(cur_height, bdk_unconfirmed_txids)
 			.await
 		{
-			Ok((unconfirmed_txs, evicted_txids)) => {
+			Ok(update) => {
 				let elapsed_ms = now.elapsed().map(|d| d.as_millis()).unwrap_or(0);
 				log_trace!(
 					self.logger,
 					"Finished polling mempool of size {} and {} evicted transactions in {}ms",
-					unconfirmed_txs.len(),
-					evicted_txids.len(),
+					update.unconfirmed_txs.len(),
+					update.evicted_txids.len(),
 					elapsed_ms,
 				);
-				onchain_wallet
-					.apply_mempool_txs(unconfirmed_txs, evicted_txids)
-					.await
-					.unwrap_or_else(|e| {
-						log_error!(self.logger, "Failed to apply mempool transactions: {:?}", e);
-					});
+				self.apply_mempool_update(&onchain_wallet, update).await;
 			},
 			Err(e) => {
 				log_error!(self.logger, "Failed to poll for mempool transactions: {:?}", e);
@@ -579,6 +574,17 @@ impl BitcoindChainSource {
 		.await?;
 
 		Ok(())
+	}
+
+	async fn apply_mempool_update(&self, onchain_wallet: &Wallet, update: MempoolUpdate) {
+		let MempoolUpdate { unconfirmed_txs, evicted_txids, emitted_txids } = update;
+		onchain_wallet.apply_mempool_txs(unconfirmed_txs, evicted_txids).await.unwrap_or_else(
+			|e| {
+				log_error!(self.logger, "Failed to apply mempool transactions: {:?}", e);
+			},
+		);
+		// Marked even on Err: apply_mempool_txs applies the unconfirmed txs before any error return.
+		self.api_client.mark_mempool_txs_emitted(&emitted_txids).await;
 	}
 
 	fn new_spv_client(
@@ -1240,27 +1246,38 @@ impl BitcoindClient {
 		Ok(())
 	}
 
-	/// Returns two `Vec`s:
-	/// - mempool transactions, alongside their first-seen unix timestamps.
-	/// - transactions that have been evicted from the mempool, alongside the last time they were seen absent.
+	/// Returns mempool transactions to apply, evicted txids, and the cache keys to mark emitted
+	/// after `apply_mempool_txs` returns.
 	pub(crate) async fn get_updated_mempool_transactions(
 		&self, best_processed_height: u32, bdk_unconfirmed_txids: Vec<Txid>,
-	) -> Result<(Vec<(Transaction, u64)>, Vec<(Txid, u64)>), BitcoindClientError> {
-		let mempool_txs =
+	) -> Result<MempoolUpdate, BitcoindClientError> {
+		let (unconfirmed_txs, emitted_txids) =
 			self.get_mempool_transactions_and_timestamp_at_height(best_processed_height).await?;
 		let evicted_txids =
 			self.get_evicted_mempool_txids_and_timestamp(bdk_unconfirmed_txids).await?;
-		Ok((mempool_txs, evicted_txids))
+		Ok(MempoolUpdate { unconfirmed_txs, evicted_txids, emitted_txids })
 	}
 
-	/// Get mempool transactions, alongside their first-seen unix timestamps.
+	pub(crate) async fn mark_mempool_txs_emitted(&self, txids: &[Txid]) {
+		if txids.is_empty() {
+			return;
+		}
+		let mempool_entries_cache = match self {
+			BitcoindClient::Rpc { mempool_entries_cache, .. }
+			| BitcoindClient::Rest { mempool_entries_cache, .. } => mempool_entries_cache,
+		};
+		let mut cache = mempool_entries_cache.lock().await;
+		mark_mempool_txs_emitted_in_cache(&mut cache, txids);
+	}
+
+	/// Get mempool transactions, alongside their first-seen unix timestamps and cache txids.
 	///
 	/// This method is an adapted version of `bdk_bitcoind_rpc::Emitter::mempool`. It emits each
-	/// transaction only once, unless we cannot assume the transaction's ancestors are already
-	/// emitted.
+	/// transaction only once after the caller marks it emitted, unless we cannot assume the
+	/// transaction's ancestors are already emitted.
 	pub(crate) async fn get_mempool_transactions_and_timestamp_at_height(
 		&self, best_processed_height: u32,
-	) -> Result<Vec<(Transaction, u64)>, BitcoindClientError> {
+	) -> Result<(Vec<(Transaction, u64)>, Vec<Txid>), BitcoindClientError> {
 		match self {
 			BitcoindClient::Rpc {
 				mempool_eviction_timestamp,
@@ -1298,7 +1315,7 @@ impl BitcoindClient {
 		mempool_entries_cache: &tokio::sync::Mutex<HashMap<Txid, CachedMempoolEntry>>,
 		mempool_txs_cache: &tokio::sync::Mutex<HashMap<Txid, (Transaction, u64)>>,
 		best_processed_height: u32,
-	) -> Result<Vec<(Transaction, u64)>, BitcoindClientError> {
+	) -> Result<(Vec<(Transaction, u64)>, Vec<Txid>), BitcoindClientError> {
 		let mut latest_time = mempool_eviction_timestamp.load(Ordering::Relaxed);
 
 		self.update_mempool_entries_cache().await?;
@@ -1312,7 +1329,7 @@ impl BitcoindClient {
 			latest_time = latest_time.max(newest_entry_time);
 		}
 
-		let txs_to_emit = emit_new_mempool_txs(
+		let (txs_to_emit, emitted_txids) = emit_new_mempool_txs(
 			&mut mempool_entries_cache,
 			&mut mempool_txs_cache,
 			best_processed_height,
@@ -1323,7 +1340,7 @@ impl BitcoindClient {
 		if !txs_to_emit.is_empty() {
 			mempool_eviction_timestamp.store(latest_time, Ordering::Release);
 		}
-		Ok(txs_to_emit)
+		Ok((txs_to_emit, emitted_txids))
 	}
 
 	// Retrieve a list of Txids that have been evicted from the mempool.
@@ -1548,16 +1565,23 @@ impl TryInto<SubmitPackageResponse> for JsonResponse {
 	}
 }
 
-/// Returns the mempool transactions we haven't handed out yet, and marks them as emitted.
+pub(crate) struct MempoolUpdate {
+	pub(crate) unconfirmed_txs: Vec<(Transaction, u64)>,
+	pub(crate) evicted_txids: Vec<(Txid, u64)>,
+	pub(crate) emitted_txids: Vec<Txid>,
+}
+
+/// Returns the mempool transactions we haven't handed out yet alongside their cache keys.
 ///
 /// Entry times only have second resolution, so we track what we emitted per entry rather than
-/// comparing times. Entries are only marked once all transactions were fetched, so a failed call
-/// doesn't mark transactions the receiver never got.
+/// comparing times. Callers mark entries emitted via [`mark_mempool_txs_emitted_in_cache`] after
+/// `apply_mempool_txs` returns, so a failed fetch or cancelled apply does not suppress re-emission
+/// on the next poll.
 async fn emit_new_mempool_txs<F, Fut, E>(
 	mempool_entries: &mut HashMap<Txid, CachedMempoolEntry>,
 	mempool_txs: &mut HashMap<Txid, (Transaction, u64)>, best_processed_height: u32,
 	mut fetch_tx: F,
-) -> Result<Vec<(Transaction, u64)>, E>
+) -> Result<(Vec<(Transaction, u64)>, Vec<Txid>), E>
 where
 	F: FnMut(Txid) -> Fut,
 	Fut: Future<Output = Result<Option<Transaction>, E>>,
@@ -1601,12 +1625,17 @@ where
 		}
 	}
 
-	for txid in emitted_txids {
-		if let Some(cached) = mempool_entries.get_mut(&txid) {
+	Ok((txs_to_emit, emitted_txids))
+}
+
+fn mark_mempool_txs_emitted_in_cache(
+	mempool_entries: &mut HashMap<Txid, CachedMempoolEntry>, txids: &[Txid],
+) {
+	for txid in txids {
+		if let Some(cached) = mempool_entries.get_mut(txid) {
 			cached.emitted = true;
 		}
 	}
-	Ok(txs_to_emit)
 }
 
 #[derive(Debug, Clone)]
@@ -1661,7 +1690,7 @@ impl std::error::Error for BitcoindClientError {}
 #[cfg(test)]
 mod tests {
 	use std::collections::{HashMap, HashSet};
-	use std::sync::Mutex;
+	use std::sync::{Arc, Mutex};
 	use std::time::Duration;
 
 	use bitcoin::absolute::LockTime;
@@ -1675,9 +1704,10 @@ mod tests {
 	use serde_json::json;
 
 	use crate::chain::bitcoind::{
-		acquire_initial_wallet_sync_guard, emit_new_mempool_txs, CachedMempoolEntry, FeeResponse,
-		GetMempoolEntryResponse, GetRawMempoolResponse, GetRawTransactionResponse, MempoolEntry,
-		MempoolMinFeeResponse,
+		acquire_initial_wallet_sync_guard, emit_new_mempool_txs, mark_mempool_txs_emitted_in_cache,
+		BitcoindClient, CachedMempoolEntry, FeeResponse, GetMempoolEntryResponse,
+		GetRawMempoolResponse, GetRawTransactionResponse, MempoolEntry, MempoolMinFeeResponse,
+		MempoolUpdate,
 	};
 	use crate::chain::{WalletSyncGuard, WalletSyncStatus};
 	use crate::Error;
@@ -1697,7 +1727,7 @@ mod tests {
 		txs: &mut HashMap<Txid, (Transaction, u64)>, best_processed_height: u32,
 		failing: Option<u8>,
 	) -> Result<HashSet<u8>, ()> {
-		let emitted =
+		let (emitted, emitted_txids) =
 			emit_new_mempool_txs(entries, txs, best_processed_height, |txid| async move {
 				let seed = txid.to_byte_array()[0];
 				if failing == Some(seed) {
@@ -1711,6 +1741,7 @@ mod tests {
 				}))
 			})
 			.await?;
+		mark_mempool_txs_emitted_in_cache(entries, &emitted_txids);
 		Ok(emitted.iter().map(|(tx, _)| tx.lock_time.to_consensus_u32() as u8).collect())
 	}
 
@@ -1778,6 +1809,221 @@ mod tests {
 			"background sync should own the next sync"
 		);
 		acquired_guard.complete(Ok(()));
+	}
+
+	struct GatedStore {
+		inner: Arc<crate::io::test_utils::InMemoryStore>,
+		gate: Arc<Mutex<WriteGate>>,
+	}
+
+	enum WriteGate {
+		Open,
+		Fail(&'static str),
+		Block(&'static str, Option<tokio::sync::oneshot::Sender<()>>),
+	}
+
+	impl lightning::util::persist::KVStore for GatedStore {
+		fn read(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+		) -> impl std::future::Future<Output = Result<Vec<u8>, lightning::io::Error>> + 'static + Send
+		{
+			self.inner.read(primary_namespace, secondary_namespace, key)
+		}
+
+		fn write(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+		) -> impl std::future::Future<Output = Result<(), lightning::io::Error>> + 'static + Send
+		{
+			let action = {
+				let mut gate = self.gate.lock().unwrap();
+				match &mut *gate {
+					WriteGate::Fail(ns) if **ns == *primary_namespace => Some(None),
+					WriteGate::Block(ns, tx) if **ns == *primary_namespace => Some(tx.take()),
+					_ => None,
+				}
+			};
+			let inner = match action {
+				None => Some(self.inner.write(primary_namespace, secondary_namespace, key, buf)),
+				Some(_) => None,
+			};
+			async move {
+				match action {
+					Some(Some(entered)) => {
+						let _ = entered.send(());
+						std::future::pending::<()>().await;
+						unreachable!()
+					},
+					Some(None) => Err(lightning::io::Error::new(
+						lightning::io::ErrorKind::Other,
+						"injected write failure",
+					)),
+					None => inner.expect("inner future").await,
+				}
+			}
+		}
+
+		fn remove(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+		) -> impl std::future::Future<Output = Result<(), lightning::io::Error>> + 'static + Send
+		{
+			self.inner.remove(primary_namespace, secondary_namespace, key, lazy)
+		}
+
+		fn list(
+			&self, primary_namespace: &str, secondary_namespace: &str,
+		) -> impl std::future::Future<Output = Result<Vec<String>, lightning::io::Error>> + 'static + Send
+		{
+			self.inner.list(primary_namespace, secondary_namespace)
+		}
+	}
+
+	impl lightning::util::persist::PaginatedKVStore for GatedStore {
+		fn list_paginated(
+			&self, primary_namespace: &str, secondary_namespace: &str,
+			page_token: Option<lightning::util::persist::PageToken>,
+		) -> impl std::future::Future<
+			Output = Result<lightning::util::persist::PaginatedListResponse, lightning::io::Error>,
+		>
+		       + 'static
+		       + Send {
+			self.inner.list_paginated(primary_namespace, secondary_namespace, page_token)
+		}
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn cancelled_mempool_drain_reemits_incoming_tx_on_next_poll() {
+		let gate = Arc::new(Mutex::new(WriteGate::Open));
+		let store = GatedStore {
+			inner: Arc::new(crate::io::test_utils::InMemoryStore::new()),
+			gate: Arc::clone(&gate),
+		};
+
+		let mut builder = crate::builder::NodeBuilder::from_config(crate::Config {
+			network: bitcoin::Network::Regtest,
+			..crate::Config::default()
+		});
+		builder.set_log_facade_logger();
+		builder.set_runtime(tokio::runtime::Handle::current()).unwrap();
+		#[cfg(not(feature = "uniffi"))]
+		let entropy = crate::entropy::NodeEntropy::from_seed_bytes([42; 64]);
+		#[cfg(feature = "uniffi")]
+		let entropy = crate::entropy::NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
+		let node = builder.build_with_store(entropy, store).unwrap();
+
+		let bitcoind = crate::chain::bitcoind::BitcoindChainSource::new_rpc(
+			"127.0.0.1".into(),
+			18443,
+			"u".into(),
+			"p".into(),
+			Arc::clone(&node.fee_estimator),
+			Arc::clone(&node.kv_store),
+			Arc::clone(&node.config),
+			Arc::clone(&node.logger),
+			Arc::clone(&node.node_metrics),
+		);
+		let addr_a = node.onchain_payment().new_address().unwrap();
+		let addr_b = node.onchain_payment().new_address().unwrap();
+		let make_incoming = |addr: bitcoin::Address, seed: u8| Transaction {
+			version: Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![TxIn {
+				previous_output: OutPoint::new(Txid::from_byte_array([seed; 32]), 0),
+				..Default::default()
+			}],
+			output: vec![TxOut {
+				value: bitcoin::Amount::from_sat(100_000),
+				script_pubkey: addr.script_pubkey(),
+			}],
+		};
+
+		// Leave an unfinished sync queued in the wallet so the next eviction poll must drain it.
+		let tx_a = make_incoming(addr_a, 0xA1);
+		*gate.lock().unwrap() =
+			WriteGate::Fail(crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE);
+		assert!(node.wallet.apply_mempool_txs(vec![(tx_a, 100)], Vec::new()).await.is_err());
+
+		let tx_b = make_incoming(addr_b, 0xB2);
+		let tx_b_id = tx_b.compute_txid();
+		let (entries_lock, txs_lock) = match bitcoind.api_client.as_ref() {
+			BitcoindClient::Rpc { mempool_entries_cache, mempool_txs_cache, .. }
+			| BitcoindClient::Rest { mempool_entries_cache, mempool_txs_cache, .. } => {
+				(mempool_entries_cache, mempool_txs_cache)
+			},
+		};
+		entries_lock.lock().await.insert(
+			tx_b_id,
+			CachedMempoolEntry {
+				entry: MempoolEntry { txid: tx_b_id, time: 200, height: 0 },
+				emitted: false,
+			},
+		);
+		txs_lock.lock().await.insert(tx_b_id, (tx_b.clone(), 200));
+
+		let (unconfirmed_txs, emitted_txids) = {
+			let mut entries = entries_lock.lock().await;
+			let mut txs = txs_lock.lock().await;
+			emit_new_mempool_txs(&mut entries, &mut txs, 0, |_| async {
+				Ok::<Option<Transaction>, ()>(None)
+			})
+			.await
+			.unwrap()
+		};
+		assert_eq!(emitted_txids, vec![tx_b_id]);
+		let evicted_txids = vec![(Txid::from_byte_array([0xE3; 32]), 200)];
+		let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+		*gate.lock().unwrap() = WriteGate::Block(
+			crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+			Some(entered_tx),
+		);
+		let update =
+			MempoolUpdate { unconfirmed_txs, evicted_txids: evicted_txids.clone(), emitted_txids };
+		tokio::select! {
+			biased;
+			res = entered_rx => res.unwrap(),
+			() = bitcoind.apply_mempool_update(&node.wallet, update) => {
+				panic!("apply_mempool_update should have blocked in the pre-eviction drain");
+			}
+		}
+
+		assert!(
+			!node.wallet.get_unconfirmed_txids().contains(&tx_b_id),
+			"cancelled poll must not have applied tx_b yet",
+		);
+		assert!(
+			!entries_lock.lock().await.get(&tx_b_id).unwrap().emitted,
+			"cancelled poll must not mark tx_b as emitted",
+		);
+
+		*gate.lock().unwrap() = WriteGate::Open;
+		let (unconfirmed_txs, emitted_txids) = {
+			let mut entries = entries_lock.lock().await;
+			let mut txs = txs_lock.lock().await;
+			emit_new_mempool_txs(&mut entries, &mut txs, 0, |_| async {
+				Ok::<Option<Transaction>, ()>(None)
+			})
+			.await
+			.unwrap()
+		};
+		assert_eq!(emitted_txids, vec![tx_b_id], "next poll must re-emit tx_b");
+		let update = MempoolUpdate { unconfirmed_txs, evicted_txids, emitted_txids };
+		bitcoind.apply_mempool_update(&node.wallet, update).await;
+
+		assert!(
+			node.wallet.get_unconfirmed_txids().contains(&tx_b_id),
+			"second poll must deliver tx_b to the wallet",
+		);
+		assert!(entries_lock.lock().await.get(&tx_b_id).unwrap().emitted);
+
+		let (third_txs, third_ids) = {
+			let mut entries = entries_lock.lock().await;
+			let mut txs = txs_lock.lock().await;
+			emit_new_mempool_txs(&mut entries, &mut txs, 0, |_| async {
+				Ok::<Option<Transaction>, ()>(None)
+			})
+			.await
+			.unwrap()
+		};
+		assert!(third_txs.is_empty() && third_ids.is_empty());
 	}
 
 	prop_compose! {
