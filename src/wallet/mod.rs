@@ -1357,7 +1357,8 @@ impl Wallet {
 						}
 					}
 
-					self.classify_recorded_transactions(unclassified_transactions).await?;
+					let classified_txids =
+						self.classify_recorded_transactions(unclassified_transactions).await?;
 
 					// After the classification above, so that facts are dropped only after the
 					// records they could still classify have been classified.
@@ -1372,6 +1373,7 @@ impl Wallet {
 									let tx = locked_wallet.get_tx(*txid)?.tx_node.tx;
 									// Channel funding keeps its inputs locked until it confirms.
 									let held = *check_locked_inputs
+										&& !classified_txids.contains(txid)
 										&& tx.input.iter().any(|txin| {
 											locked_wallet.is_outpoint_locked(txin.previous_output)
 										});
@@ -1596,9 +1598,12 @@ impl Wallet {
 	/// A transaction the facts still cannot account for leaves its record as it is, and so does a
 	/// record that already classifies its transaction: whoever classified it knew more than the
 	/// facts alone say.
+	/// Returns the txids whose records are classified after this pass, including those another
+	/// writer had already classified.
 	async fn classify_recorded_transactions(
 		&self, payments: Vec<(PaymentId, Txid)>,
-	) -> Result<(), Error> {
+	) -> Result<HashSet<Txid>, Error> {
+		let mut classified_txids = HashSet::new();
 		for (payment_id, txid) in payments {
 			let tx = {
 				let locked_wallet = self.inner.lock().expect("lock");
@@ -1632,6 +1637,7 @@ impl Wallet {
 			}
 			let mut update = PaymentDetailsUpdate::new(payment_id);
 			update.tx_type = Some(Some(tx_type));
+			let mut already_classified = false;
 			let classified = stores
 				.mutate_payment(&payment_id, |existing| {
 					let current = existing?;
@@ -1639,6 +1645,8 @@ impl Wallet {
 					// critical section, where the answer cannot go stale against a
 					// classification written since this payment was listed.
 					if !matches!(current.kind, PaymentKind::Onchain { tx_type: None, .. }) {
+						already_classified =
+							matches!(current.kind, PaymentKind::Onchain { tx_type: Some(_), .. });
 						return None;
 					}
 					let mut updated = current.clone();
@@ -1646,14 +1654,17 @@ impl Wallet {
 				})
 				.await?;
 			if classified.is_some() {
+				classified_txids.insert(txid);
 				log_debug!(
 					self.logger,
 					"Classified transaction {} from what is recorded of it",
 					txid
 				);
+			} else if already_classified {
+				classified_txids.insert(txid);
 			}
 		}
-		Ok(())
+		Ok(classified_txids)
 	}
 
 	/// Drops the facts this node has no use for anymore, a bounded batch of the store at a time.
@@ -11135,6 +11146,7 @@ mod tests {
 
 		let (spend, id) = replaceable_spend(&wallet, 0x31, None).await;
 		let txid = spend.compute_txid();
+		wallet.lock_outpoints(vec![spend.input[0].previous_output]).await.unwrap();
 		assert!(wallet.pending_send_txids().await.unwrap().iter().any(|(t, _)| *t == txid));
 
 		wallet
@@ -11148,6 +11160,7 @@ mod tests {
 		let tip = WalletEvent::ChainTipChanged { old_tip: block_id(5), new_tip: block_id(6) };
 		wallet.update_payment_store(vec![tip], wallet.latest_checkpoint_height()).await.unwrap();
 
+		assert_eq!(next_broadcast_txid(&wallet).await, txid);
 		assert!(matches!(
 			record_of(&wallet, &id).await.expect("record").kind,
 			PaymentKind::Onchain { tx_type: Some(TransactionType::InteractiveFunding { .. }), .. }
@@ -11159,6 +11172,8 @@ mod tests {
 			!wallet.pending_send_txids().await.unwrap().iter().any(|(t, _)| *t == txid),
 			"a funding transaction is LDK's to rebroadcast",
 		);
+		let already = wallet.classify_recorded_transactions(vec![(id, txid)]).await.unwrap();
+		assert!(already.contains(&txid));
 	}
 
 	/// A sync that settles a replaced payment but fails to persist the wallet is replayed after a
