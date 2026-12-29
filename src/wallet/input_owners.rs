@@ -198,6 +198,23 @@ impl InputOwners {
 			.collect()
 	}
 
+	/// Txids of unpromoted splice rounds spending `closing_funding_txo`.
+	pub(crate) fn unpromoted_round_txids_for_funding(
+		&self, closing_funding_txo: OutPoint,
+	) -> HashSet<Txid> {
+		self.owners
+			.iter()
+			.filter_map(|owner| match owner {
+				Owner::Round { txid, prev_funding, promoted: false, .. }
+					if *prev_funding == closing_funding_txo =>
+				{
+					Some(*txid)
+				},
+				_ => None,
+			})
+			.collect()
+	}
+
 	/// One [`Owner::Unattributed`] for each of `locked`.
 	fn rebuilt(locked: impl IntoIterator<Item = OutPoint>) -> Self {
 		let mut locked: Vec<OutPoint> = locked.into_iter().collect();

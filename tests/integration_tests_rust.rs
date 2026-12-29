@@ -13678,12 +13678,13 @@ async fn lsps2_service_keeps_a_buy_for_an_offline_client_until_it_reconnects() {
 	.await;
 
 	// The buy waits for the operator's splice.
-	let user_channel_id = service_node
+	let existing_channel = service_node
 		.list_channels()
 		.into_iter()
 		.find(|channel| channel.counterparty.node_id == client_node.node_id())
-		.unwrap()
-		.user_channel_id;
+		.unwrap();
+	let closed_channel_id = existing_channel.channel_id;
+	let user_channel_id = existing_channel.user_channel_id;
 	service_node
 		.splice_in(&user_channel_id, client_node.node_id(), 200_000, None, None, UserSpliceId(0))
 		.unwrap();
@@ -13728,8 +13729,39 @@ async fn lsps2_service_keeps_a_buy_for_an_offline_client_until_it_reconnects() {
 	client_node.connect(service_node.node_id(), service_addr, false).unwrap();
 	expect_channel_pending_event!(service_node, client_node.node_id());
 	confirm_and_sync(&bitcoind, &electrsd, &[&service_node, &client_node]).await;
-	expect_channel_ready_event!(service_node, client_node.node_id());
-	expect_event!(service_node, PaymentForwarded);
+	// Closing now preempts the unpromoted splice's coin immediately, so the force-close confirms
+	// at the first block and reaches conflict depth during confirm_and_sync.
+	let mut saw_channel_ready = false;
+	let mut saw_payment_forwarded = false;
+	while !(saw_channel_ready && saw_payment_forwarded) {
+		let event = tokio::time::timeout(
+			Duration::from_secs(common::INTEROP_TIMEOUT_SECS),
+			service_node.next_event_async(),
+		)
+		.await
+		.expect("timed out waiting for new JIT channel ready and payment forwarded");
+		match event {
+			Event::SpliceDiscarded {
+				channel_id,
+				reason: SpliceDiscardReason::Conflicted,
+				user_splice_id: Some(UserSpliceId(0)),
+				..
+			} if channel_id == closed_channel_id => {
+				service_node.event_handled().unwrap();
+			},
+			Event::ChannelReady { counterparty_node_id, .. }
+				if !saw_channel_ready && counterparty_node_id == Some(client_node.node_id()) =>
+			{
+				saw_channel_ready = true;
+				service_node.event_handled().unwrap();
+			},
+			Event::PaymentForwarded { .. } if saw_channel_ready && !saw_payment_forwarded => {
+				saw_payment_forwarded = true;
+				service_node.event_handled().unwrap();
+			},
+			other => panic!("service_node got unexpected event!: {other:?}"),
+		}
+	}
 	expect_payment_successful_event!(payer_node, payer_payment_id, None);
 	let client_events =
 		events_until(&client_node, |e| matches!(e, Event::PaymentReceived { .. })).await;

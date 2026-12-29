@@ -254,13 +254,20 @@ impl Wallet {
 		(!self.input_owners.fail_stop.is_set()).then(|| self.owners_copy().owned())
 	}
 
-	/// Locked outputs that bump coin selection must exclude (open, unattributed, promoted-round,
-	/// and other-funding-round locks), or `None` once fail-stopped.
-	pub(super) fn signed_or_unattributed_locked_outpoints(
+	/// Locked outputs bump coin selection must exclude and unpromoted round txids on
+	/// `closing_funding_txo`, read from one snapshot, or `None` once fail-stopped.
+	pub(super) fn bump_lock_state(
 		&self, closing_funding_txo: Option<OutPoint>,
-	) -> Option<HashSet<OutPoint>> {
-		(!self.input_owners.fail_stop.is_set())
-			.then(|| self.owners_copy().signed_or_unattributed_locked_outpoints(closing_funding_txo))
+	) -> Option<(HashSet<OutPoint>, HashSet<Txid>)> {
+		if self.input_owners.fail_stop.is_set() {
+			return None;
+		}
+		let owners = self.owners_copy();
+		let excluded = owners.signed_or_unattributed_locked_outpoints(closing_funding_txo);
+		let rounds = closing_funding_txo
+			.map(|funding| owners.unpromoted_round_txids_for_funding(funding))
+			.unwrap_or_default();
+		Some((excluded, rounds))
 	}
 
 	/// Writes `after` and then, in one step, makes it the in-memory copy and updates the opens not

@@ -14,7 +14,7 @@ pub use planner::CloseBumpConfig;
 use planner::{
 	plan_channel_close as run_plan_channel_close, plan_htlc_resolution as run_plan_htlc_resolution,
 	BumpAction as PlannedAction, ChangeTemplate as PlannerChangeTemplate,
-	ChannelCloseInput as PlannerChannelCloseInput, DirectCommitmentReason,
+	ChannelCloseInput as PlannerChannelCloseInput, ConflictingRound, DirectCommitmentReason,
 	FeeEstimates as PlannerFeeEstimates, HtlcCandidate as PlannerHtlcCandidate,
 	HtlcResolutionInput as PlannerHtlcResolutionInput, PlannerCoin as CoinForPlan,
 };
@@ -32,7 +32,7 @@ use lightning::chain::chaininterface::{
 	FeeEstimator as LdkFeeEstimator, TransactionType as LdkTransactionType,
 	FEERATE_FLOOR_SATS_PER_KW,
 };
-use lightning::chain::channelmonitor::{OpenBumpClaim, OpenBumpClaimKind};
+use lightning::chain::channelmonitor::{OpenBumpClaim, OpenBumpClaimKind, ANTI_REORG_DELAY};
 use lightning::chain::ClaimId;
 use lightning::events::bump_transaction::BumpTransactionEvent;
 use lightning::ln::chan_utils::{
@@ -295,7 +295,7 @@ pub(crate) struct CommitmentPackage {
 	pub(crate) fee_sat: u64,
 }
 
-/// An active (non-superseded) live bump or claim transaction tracked in BDK's tx graph.
+/// A live bump or claim transaction tracked in BDK's tx graph.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LiveBumpTx {
 	pub(crate) txid: Txid,
@@ -312,8 +312,14 @@ pub(crate) struct LiveBumpTx {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BumpTxClassification {
 	pub(crate) confirmed_ahead_of_bdk_inputs: HashSet<OutPoint>,
+	/// Anchor-child inputs whose commitment confirmed at or before BDK's tip while the child is
+	/// still unconfirmed in BDK (within `ANTI_REORG_DELAY`). Reserved from ordinary sends, but
+	/// freed for HTLC claims once BDK catches up to the commitment height so a third-party P2A
+	/// spend cannot delay HTLC claims by 6 blocks.
+	pub(crate) confirmed_anchor_child_inputs: HashSet<OutPoint>,
 	pub(crate) dead_bump_txids: HashSet<Txid>,
 	pub(crate) active_live_bump_txs: Vec<LiveBumpTx>,
+	pub(crate) superseded_live_bump_txs: Vec<LiveBumpTx>,
 }
 
 struct BumpTxCandidate {
@@ -337,13 +343,26 @@ fn is_confirmed_ahead_of_bdk(
 	non_wallet_inputs.iter().any(|outpoint| {
 		let Some((_, claim)) = all_open_claims.get(outpoint) else { return false };
 		let Some(spend) = claim.confirmed_spend else { return false };
-		if bdk_tip_height >= spend.height {
-			return false;
-		}
 		match claim.kind {
-			OpenBumpClaimKind::ChannelCloseAnchor { .. } => spend.txid == outpoint.txid,
+			OpenBumpClaimKind::ChannelCloseAnchor { .. } => {
+				spend.txid == outpoint.txid && bdk_tip_height < spend.height
+			},
 			OpenBumpClaimKind::HolderHtlc { .. } => spend.txid == txid,
 		}
+	})
+}
+
+fn is_confirmed_anchor_child_within_anti_reorg(
+	non_wallet_inputs: &[OutPoint],
+	all_open_claims: &HashMap<OutPoint, (ChannelId, OpenBumpClaim)>, bdk_tip_height: u32,
+) -> bool {
+	non_wallet_inputs.iter().any(|outpoint| {
+		let Some((_, claim)) = all_open_claims.get(outpoint) else { return false };
+		let Some(spend) = claim.confirmed_spend else { return false };
+		matches!(claim.kind, OpenBumpClaimKind::ChannelCloseAnchor { .. })
+			&& spend.txid == outpoint.txid
+			&& bdk_tip_height >= spend.height
+			&& bdk_tip_height < spend.height.saturating_add(ANTI_REORG_DELAY)
 	})
 }
 
@@ -400,6 +419,7 @@ pub(crate) fn classify_bump_txs(
 		.collect();
 
 	let mut confirmed_ahead_of_bdk_inputs = HashSet::new();
+	let mut confirmed_anchor_child_inputs = HashSet::new();
 	let mut dead_bump_txids = HashSet::new();
 
 	for candidate in &candidates {
@@ -410,6 +430,12 @@ pub(crate) fn classify_bump_txs(
 			bdk_tip_height,
 		) {
 			confirmed_ahead_of_bdk_inputs.extend(candidate.wallet_inputs.iter().copied());
+		} else if is_confirmed_anchor_child_within_anti_reorg(
+			&candidate.non_wallet_inputs,
+			all_open_claims,
+			bdk_tip_height,
+		) {
+			confirmed_anchor_child_inputs.extend(candidate.wallet_inputs.iter().copied());
 		} else if is_dead_bump_tx(candidate.txid, &candidate.non_wallet_inputs, all_open_claims) {
 			dead_bump_txids.insert(candidate.txid);
 		}
@@ -483,6 +509,7 @@ pub(crate) fn classify_bump_txs(
 	raw_live.sort_by(|a, b| (b.fee_sat, b.rate_kwu, b.txid).cmp(&(a.fee_sat, a.rate_kwu, a.txid)));
 	let mut accepted_inputs = HashSet::new();
 	let mut active_live_bump_txs = Vec::new();
+	let mut superseded_live_bump_txs = Vec::new();
 	for live in raw_live {
 		let conflicts = live
 			.wallet_inputs
@@ -493,10 +520,18 @@ pub(crate) fn classify_bump_txs(
 			accepted_inputs.extend(live.wallet_inputs.iter().copied());
 			accepted_inputs.extend(live.non_wallet_inputs.iter().copied());
 			active_live_bump_txs.push(live);
+		} else {
+			superseded_live_bump_txs.push(live);
 		}
 	}
 
-	BumpTxClassification { confirmed_ahead_of_bdk_inputs, dead_bump_txids, active_live_bump_txs }
+	BumpTxClassification {
+		confirmed_ahead_of_bdk_inputs,
+		confirmed_anchor_child_inputs,
+		dead_bump_txids,
+		active_live_bump_txs,
+		superseded_live_bump_txs,
+	}
 }
 
 /// A confirmed wallet output eligible for bump/claim coin selection.
@@ -517,6 +552,7 @@ pub(crate) struct EligibleBumpUtxos {
 /// Per-action constraints for [`eligible_bump_utxos`].
 pub(crate) struct BumpEligibilityQuery<'a> {
 	pub(crate) locked_excluded: &'a HashSet<OutPoint>,
+	pub(crate) closing_unpromoted_round_txids: &'a HashSet<Txid>,
 	pub(crate) event_used_coins: &'a HashSet<OutPoint>,
 	pub(crate) allowed_own_outpoints: &'a HashSet<OutPoint>,
 	pub(crate) preimage_channel_id: Option<ChannelId>,
@@ -538,6 +574,28 @@ pub(crate) fn eligible_bump_utxos(
 		.collect();
 	let active_live_txids: HashSet<Txid> =
 		classification.active_live_bump_txs.iter().map(|live| live.txid).collect();
+	let superseded_by_txid: HashMap<Txid, &LiveBumpTx> =
+		classification.superseded_live_bump_txs.iter().map(|sup| (sup.txid, sup)).collect();
+	let is_own = |live: &LiveBumpTx| {
+		live.non_wallet_inputs
+			.iter()
+			.all(|outpoint| query.allowed_own_outpoints.contains(outpoint))
+	};
+	let is_preemptable_timeout = |live: &LiveBumpTx| {
+		query.preimage_channel_id.is_some_and(|this_channel| {
+			live.non_wallet_inputs.iter().all(|outpoint| {
+				matches!(
+					all_open_claims.get(outpoint),
+					Some((channel_id, claim))
+						if *channel_id == this_channel
+							&& matches!(
+								claim.kind,
+								OpenBumpClaimKind::HolderHtlc { has_preimage: false, .. }
+							)
+				)
+			})
+		})
+	};
 
 	let mut tier1 = Vec::new();
 	let mut tier2 = Vec::new();
@@ -566,6 +624,10 @@ pub(crate) fn eligible_bump_utxos(
 			wallet.get_tx(*spender).is_some_and(|tx| !tx.chain_position.is_confirmed())
 				&& !active_live_txids.contains(spender)
 				&& !classification.dead_bump_txids.contains(spender)
+				&& !query.closing_unpromoted_round_txids.contains(spender)
+				&& !superseded_by_txid
+					.get(spender)
+					.is_some_and(|sup| is_own(sup) || is_preemptable_timeout(sup))
 		});
 		if has_non_bump_canonical_spender || query.locked_excluded.contains(&output.outpoint) {
 			continue;
@@ -576,33 +638,28 @@ pub(crate) fn eligible_bump_utxos(
 			.iter()
 			.filter(|live| live.wallet_inputs.contains(&output.outpoint))
 			.collect();
-		let is_own = |live: &&LiveBumpTx| {
-			live.non_wallet_inputs
-				.iter()
-				.all(|outpoint| query.allowed_own_outpoints.contains(outpoint))
-		};
+		let canonical_superseded_spenders: Vec<&LiveBumpTx> = outspends
+			.iter()
+			.filter(|spender| {
+				wallet.get_tx(**spender).is_some_and(|tx| !tx.chain_position.is_confirmed())
+			})
+			.filter_map(|spender| superseded_by_txid.get(spender).copied())
+			.collect();
 		let utxo = EligibleBumpUtxo { outpoint: output.outpoint, txout: output.txout };
 
-		if live_spenders.is_empty() || live_spenders.iter().all(is_own) {
+		if (live_spenders.is_empty()
+			&& canonical_superseded_spenders.iter().all(|sup| is_own(sup)))
+			|| (!live_spenders.is_empty() && live_spenders.iter().all(|live| is_own(live)))
+		{
 			tier1.push(utxo);
-		} else if let Some(this_channel) = query.preimage_channel_id {
-			let all_foreign_are_preemptable_timeouts =
-				live_spenders.iter().filter(|live| !is_own(live)).all(|live| {
-					live.non_wallet_inputs.iter().all(|outpoint| {
-						matches!(
-							all_open_claims.get(outpoint),
-							Some((channel_id, claim))
-								if *channel_id == this_channel
-									&& matches!(
-										claim.kind,
-										OpenBumpClaimKind::HolderHtlc { has_preimage: false, .. }
-									)
-						)
-					})
-				});
-			if all_foreign_are_preemptable_timeouts {
-				tier2.push(utxo);
-			}
+		} else if query.preimage_channel_id.is_some()
+			&& live_spenders
+				.iter()
+				.chain(canonical_superseded_spenders.iter())
+				.filter(|tx| !is_own(tx))
+				.all(|tx| is_preemptable_timeout(tx))
+		{
+			tier2.push(utxo);
 		}
 	}
 
@@ -703,7 +760,7 @@ impl Wallet {
 		BumpSelectionGuard { wallet: Arc::clone(self), inputs: unique }
 	}
 
-	/// Returns wallet inputs currently reserved by in-flight, active live, or
+	/// Returns wallet inputs currently reserved by in-flight, active live, superseded live, or
 	/// confirmed-ahead-of-BDK bump/claim transactions.
 	pub(super) fn reserved_bump_inputs(
 		&self, open_claims: &HashMap<OutPoint, (ChannelId, OpenBumpClaim)>,
@@ -711,8 +768,13 @@ impl Wallet {
 	) -> HashSet<OutPoint> {
 		let classification = classify_bump_txs(locked_wallet, open_claims, &HashMap::new());
 		let mut reserved = classification.confirmed_ahead_of_bdk_inputs;
+		reserved.extend(classification.confirmed_anchor_child_inputs);
 		reserved.extend(
-			classification.active_live_bump_txs.into_iter().flat_map(|live| live.wallet_inputs),
+			classification
+				.active_live_bump_txs
+				.into_iter()
+				.chain(classification.superseded_live_bump_txs)
+				.flat_map(|live| live.wallet_inputs),
 		);
 		reserved.extend(self.in_flight_bump_inputs.lock().expect("lock").keys().copied());
 		reserved
@@ -896,8 +958,8 @@ impl CloseBumpExecutor {
 				},
 			};
 
-		let Some(locked_excluded) =
-			self.wallet.signed_or_unattributed_locked_outpoints(closing_funding_txo)
+		let Some((locked_excluded, closing_unpromoted_rounds)) =
+			self.wallet.bump_lock_state(closing_funding_txo)
 		else {
 			log_error!(
 				self.logger,
@@ -906,11 +968,28 @@ impl CloseBumpExecutor {
 			);
 			return;
 		};
+		let mut recorded_round_fees = HashMap::new();
+		if matches!(event, BumpTransactionEvent::ChannelClose { .. }) {
+			for &round_txid in &closing_unpromoted_rounds {
+				if let Some(fee_sat) = self
+					.wallet
+					.channel_tx_facts(&round_txid)
+					.await
+					.and_then(|facts| facts.local_figures)
+					.and_then(|figures| figures.fee_paid_msat)
+					.map(|msat| msat / 1000)
+				{
+					recorded_round_fees.insert(round_txid, fee_sat);
+				}
+			}
+		}
 
 		let actions = self.plan_and_reserve_actions(
 			event,
 			&open_claims,
 			&locked_excluded,
+			&closing_unpromoted_rounds,
+			&recorded_round_fees,
 			estimates,
 			&last_stepped_tip,
 			current_tip,
@@ -1022,7 +1101,8 @@ impl CloseBumpExecutor {
 	fn plan_and_reserve_actions(
 		&self, event: &BumpTransactionEvent,
 		open_claims: &HashMap<OutPoint, (ChannelId, OpenBumpClaim)>,
-		locked_excluded: &HashSet<OutPoint>, estimates: PlannerFeeEstimates,
+		locked_excluded: &HashSet<OutPoint>, closing_unpromoted_rounds: &HashSet<Txid>,
+		recorded_round_fees: &HashMap<Txid, u64>, estimates: PlannerFeeEstimates,
 		last_stepped_tip: &HashMap<OutPoint, u32>, current_tip: u32,
 		close_claimed: Option<(usize, u64)>,
 	) -> Vec<ExecutableAction> {
@@ -1055,6 +1135,14 @@ impl CloseBumpExecutor {
 			);
 		}
 		let classification = classify_bump_txs(&locked_wallet, open_claims, &commitment_packages);
+		let canonical_superseded: Vec<LiveBumpTx> = classification
+			.superseded_live_bump_txs
+			.iter()
+			.filter(|live| {
+				locked_wallet.get_tx(live.txid).is_some_and(|tx| !tx.chain_position.is_confirmed())
+			})
+			.cloned()
+			.collect();
 
 		let plan = match event {
 			BumpTransactionEvent::ChannelClose {
@@ -1081,6 +1169,23 @@ impl CloseBumpExecutor {
 					claimed_inbound_htlc_count,
 					claimed_inbound_htlc_msat_sum,
 				};
+				let conflicting_rounds: Vec<ConflictingRound> = closing_unpromoted_rounds
+					.iter()
+					.filter_map(|round_txid| {
+						let tx = locked_wallet.get_tx(*round_txid)?;
+						if tx.chain_position.is_confirmed() {
+							return None;
+						}
+						let fee_sat = locked_wallet
+							.calculate_fee(&tx.tx_node.tx)
+							.ok()
+							.map(Amount::to_sat)
+							.or_else(|| recorded_round_fees.get(round_txid).copied())
+							.unwrap_or(0);
+						let rate_kwu = rate_from_budget(fee_sat, tx.tx_node.tx.weight().to_wu());
+						Some(ConflictingRound { fee_sat, rate_kwu })
+					})
+					.collect();
 				let rep_wallet_inputs: HashSet<OutPoint> = classification
 					.active_live_bump_txs
 					.iter()
@@ -1096,6 +1201,7 @@ impl CloseBumpExecutor {
 					&classification,
 					&BumpEligibilityQuery {
 						locked_excluded,
+						closing_unpromoted_round_txids: closing_unpromoted_rounds,
 						event_used_coins: &empty,
 						allowed_own_outpoints: &allowed_own_outpoints,
 						preimage_channel_id: None,
@@ -1106,6 +1212,8 @@ impl CloseBumpExecutor {
 				run_plan_channel_close(
 					&input,
 					&classification.active_live_bump_txs,
+					&canonical_superseded,
+					&conflicting_rounds,
 					&eligible,
 					estimates,
 					self.config,
@@ -1187,6 +1295,7 @@ impl CloseBumpExecutor {
 					&input,
 					open_claims,
 					&classification.active_live_bump_txs,
+					&canonical_superseded,
 					estimates,
 					self.config,
 					change_template,
@@ -1201,8 +1310,14 @@ impl CloseBumpExecutor {
 							confirmed_ahead_of_bdk_inputs: classification
 								.confirmed_ahead_of_bdk_inputs
 								.clone(),
+							confirmed_anchor_child_inputs: classification
+								.confirmed_anchor_child_inputs
+								.clone(),
 							dead_bump_txids: classification.dead_bump_txids.clone(),
 							active_live_bump_txs: working_active.to_vec(),
+							superseded_live_bump_txs: classification
+								.superseded_live_bump_txs
+								.clone(),
 						};
 						let eligible_raw = eligible_bump_utxos(
 							&locked_wallet,
@@ -1210,6 +1325,7 @@ impl CloseBumpExecutor {
 							&working_classification,
 							&BumpEligibilityQuery {
 								locked_excluded,
+								closing_unpromoted_round_txids: closing_unpromoted_rounds,
 								event_used_coins,
 								allowed_own_outpoints,
 								preimage_channel_id,
@@ -2322,8 +2438,10 @@ mod tests {
 			assert!(class.dead_bump_txids.is_empty());
 			assert!(class.active_live_bump_txs.is_empty());
 			let empty = HashSet::new();
+			let empty_txids = HashSet::new();
 			let plain_query = BumpEligibilityQuery {
 				locked_excluded: &empty,
+				closing_unpromoted_round_txids: &empty_txids,
 				event_used_coins: &empty,
 				allowed_own_outpoints: &empty,
 				preimage_channel_id: None,
@@ -2333,10 +2451,45 @@ mod tests {
 			assert_eq!(eligible.tier1.iter().map(|u| u.outpoint).collect::<Vec<_>>(), vec![u2]);
 			drop(locked);
 
+			// ChannelCloseAnchor stays reserved for ordinary sends (confirmed_anchor_child_inputs)
+			// from spend.height (101) through spend.height + ANTI_REORG_DELAY - 1 (106), while
+			// freeing the coin in eligible_bump_utxos so HTLC claims are not delayed if another
+			// child spent the P2A anchor. Clears completely at 107.
 			set_confirmed_coins(&wallet, &[(0, 0x21, 50_000), (1, 0x22, 30_000)], 101);
+			let locked_101 = wallet.inner.lock().unwrap();
+			let class_101 = classify_bump_txs(&locked_101, &claims_ahead, &HashMap::new());
+			assert!(class_101.confirmed_ahead_of_bdk_inputs.is_empty());
+			assert_eq!(class_101.confirmed_anchor_child_inputs, HashSet::from([u1]));
+			assert!(wallet.reserved_bump_inputs(&claims_ahead, &locked_101).contains(&u1));
+			let elig_101 = eligible_bump_utxos(&locked_101, &claims_ahead, &class_101, &plain_query);
+			assert_eq!(
+				elig_101.tier1.iter().map(|u| u.outpoint).collect::<HashSet<_>>(),
+				HashSet::from([u1, u2])
+			);
+			drop(locked_101);
+
+			set_confirmed_coins(
+				&wallet,
+				&[(0, 0x21, 50_000), (1, 0x22, 30_000)],
+				101 + ANTI_REORG_DELAY - 1,
+			);
+			let locked_106 = wallet.inner.lock().unwrap();
+			let class_106 = classify_bump_txs(&locked_106, &claims_ahead, &HashMap::new());
+			assert!(class_106.confirmed_ahead_of_bdk_inputs.is_empty());
+			assert_eq!(class_106.confirmed_anchor_child_inputs, HashSet::from([u1]));
+			assert!(wallet.reserved_bump_inputs(&claims_ahead, &locked_106).contains(&u1));
+			drop(locked_106);
+
+			set_confirmed_coins(
+				&wallet,
+				&[(0, 0x21, 50_000), (1, 0x22, 30_000)],
+				101 + ANTI_REORG_DELAY,
+			);
 			let locked = wallet.inner.lock().unwrap();
 			let class_caught_up = classify_bump_txs(&locked, &claims_ahead, &HashMap::new());
 			assert!(class_caught_up.confirmed_ahead_of_bdk_inputs.is_empty());
+			assert!(class_caught_up.confirmed_anchor_child_inputs.is_empty());
+			assert!(!wallet.reserved_bump_inputs(&claims_ahead, &locked).contains(&u1));
 			let eligible_caught_up =
 				eligible_bump_utxos(&locked, &claims_ahead, &class_caught_up, &plain_query);
 			assert_eq!(
@@ -2354,6 +2507,8 @@ mod tests {
 			let locked_keyed = w_keyed.inner.lock().unwrap();
 			let class_keyed = classify_bump_txs(&locked_keyed, &claims_ahead, &HashMap::new());
 			assert!(class_keyed.confirmed_ahead_of_bdk_inputs.is_empty());
+			assert_eq!(class_keyed.confirmed_anchor_child_inputs, HashSet::from([uk]));
+			assert!(w_keyed.reserved_bump_inputs(&claims_ahead, &locked_keyed).contains(&uk));
 			assert!(class_keyed.dead_bump_txids.is_empty());
 			assert!(class_keyed.active_live_bump_txs.is_empty());
 			let elig_keyed =
@@ -2608,19 +2763,19 @@ mod tests {
 				HashSet::from([op_round_ok, op_round_promoted, op_round_other, op_open, op_unattr])
 			);
 
-			// Wallet::signed_or_unattributed_locked_outpoints fails closed when fail_stop is set.
+			// Wallet::bump_lock_state fails closed when fail_stop is set.
 			let node = test_node();
 			let wallet = Arc::clone(&node.wallet);
 			assert_eq!(
-				wallet.signed_or_unattributed_locked_outpoints(Some(prev_f)),
-				Some(HashSet::new())
+				wallet.bump_lock_state(Some(prev_f)),
+				Some((HashSet::new(), HashSet::new()))
 			);
 			let _ = wallet
 				.input_owners
 				.fail_stop()
 				.arm_on(FailStopOperation::InputOwnersWrite, FailStopRecord::InputOwners)
 				.observe(Err::<(), _>(io::Error::new(io::ErrorKind::Other, "injected")));
-			assert_eq!(wallet.signed_or_unattributed_locked_outpoints(Some(prev_f)), None);
+			assert_eq!(wallet.bump_lock_state(Some(prev_f)), None);
 
 			// eligible_bump_utxos tiers and exclusion-beats-mandatory.
 			let node_el = test_node();
@@ -2665,12 +2820,14 @@ mod tests {
 			let empty = HashSet::new();
 			let allowed_own = HashSet::from([own_op]);
 			let rep_inputs = HashSet::from([u_own, u_locked, u_event_used, u_foreign_preimage]);
+			let empty_txids = HashSet::new();
 			let elig = eligible_bump_utxos(
 				&locked,
 				&claims,
 				&class,
 				&BumpEligibilityQuery {
 					locked_excluded: &locked_excluded,
+					closing_unpromoted_round_txids: &empty_txids,
 					event_used_coins: &event_used,
 					allowed_own_outpoints: &allowed_own,
 					preimage_channel_id: Some(ChannelId([1; 32])),
@@ -2692,6 +2849,7 @@ mod tests {
 				&class,
 				&BumpEligibilityQuery {
 					locked_excluded: &locked_excluded,
+					closing_unpromoted_round_txids: &empty_txids,
 					event_used_coins: &empty,
 					allowed_own_outpoints: &allowed_own,
 					preimage_channel_id: None,
@@ -2705,6 +2863,7 @@ mod tests {
 				&class,
 				&BumpEligibilityQuery {
 					locked_excluded: &locked_excluded,
+					closing_unpromoted_round_txids: &empty_txids,
 					event_used_coins: &empty,
 					allowed_own_outpoints: &allowed_own,
 					preimage_channel_id: Some(ChannelId([2; 32])),
@@ -3458,6 +3617,8 @@ mod tests {
 				&event,
 				&claims1,
 				&HashSet::new(),
+				&HashSet::new(),
+				&HashMap::new(),
 				estimates,
 				&HashMap::new(),
 				100,
@@ -3529,6 +3690,8 @@ mod tests {
 				&event2,
 				&claims2,
 				&HashSet::new(),
+				&HashSet::new(),
+				&HashMap::new(),
 				PlannerFeeEstimates::floored(10_000, 10_000, 500),
 				&HashMap::new(),
 				100,
@@ -3591,6 +3754,8 @@ mod tests {
 				&keyed_event,
 				&claims3,
 				&HashSet::new(),
+				&HashSet::new(),
+				&HashMap::new(),
 				PlannerFeeEstimates::floored(2_000, 1_000, 500),
 				&HashMap::new(),
 				100,
@@ -3781,6 +3946,8 @@ mod tests {
 				&event,
 				&claims,
 				&HashSet::new(),
+				&HashSet::new(),
+				&HashMap::new(),
 				PlannerFeeEstimates::floored(1_000, 1_000, 500),
 				&HashMap::new(),
 				100,
@@ -4441,6 +4608,8 @@ mod tests {
 				&event,
 				&claims,
 				&HashSet::new(),
+				&HashSet::new(),
+				&HashMap::new(),
 				exec.current_fee_estimates(),
 				&HashMap::new(),
 				100,
@@ -4488,6 +4657,7 @@ mod tests {
 				&class_ahead,
 				&BumpEligibilityQuery {
 					locked_excluded: &HashSet::new(),
+					closing_unpromoted_round_txids: &HashSet::new(),
 					event_used_coins: &HashSet::new(),
 					allowed_own_outpoints: &HashSet::new(),
 					preimage_channel_id: None,
@@ -4532,10 +4702,11 @@ mod tests {
 			);
 			drop(locked);
 
-			// After BDK catches up to height 101 and evicts the foreign-beaten close child, u1 frees.
+			// After BDK reaches spend.height (101) without confirming, u1 remains reserved until
+			// ANTI_REORG_DELAY has elapsed (107).
 			let mut locked = wallet.inner.lock().unwrap();
 			let tip_101 = BlockId { height: 101, hash: block_hash(101) };
-			let cp = locked.latest_checkpoint().insert(tip_101);
+			let cp_101 = locked.latest_checkpoint().insert(tip_101);
 			let mut tx_update = TxUpdate::default();
 			tx_update.evicted_ats.insert((close_child_txid, 101));
 			tx_update.evicted_ats.insert((t_t.compute_txid(), 101));
@@ -4543,18 +4714,30 @@ mod tests {
 			locked
 				.apply_update(bdk_wallet::Update {
 					tx_update,
-					chain: Some(cp),
+					chain: Some(cp_101),
 					..Default::default()
 				})
 				.unwrap();
+			let class_101 = classify_bump_txs(&locked, &claims_ahead, &HashMap::new());
+			assert!(class_101.confirmed_ahead_of_bdk_inputs.is_empty());
+			assert!(class_101.confirmed_anchor_child_inputs.contains(&u1));
+			assert!(wallet.reserved_bump_inputs(&claims_ahead, &locked).contains(&u1));
+
+			let tip_107 = BlockId { height: 101 + ANTI_REORG_DELAY, hash: block_hash(107) };
+			let cp_107 = locked.latest_checkpoint().insert(tip_107);
+			locked
+				.apply_update(bdk_wallet::Update { chain: Some(cp_107), ..Default::default() })
+				.unwrap();
 			let class_caught_up = classify_bump_txs(&locked, &claims_ahead, &HashMap::new());
 			assert!(class_caught_up.confirmed_ahead_of_bdk_inputs.is_empty());
+			assert!(class_caught_up.confirmed_anchor_child_inputs.is_empty());
 			let elig_caught_up = eligible_bump_utxos(
 				&locked,
 				&claims_ahead,
 				&class_caught_up,
 				&BumpEligibilityQuery {
 					locked_excluded: &HashSet::new(),
+					closing_unpromoted_round_txids: &HashSet::new(),
 					event_used_coins: &HashSet::new(),
 					allowed_own_outpoints: &HashSet::new(),
 					preimage_channel_id: None,
@@ -4562,6 +4745,226 @@ mod tests {
 				},
 			);
 			assert!(elig_caught_up.tier1.iter().any(|u| u.outpoint == u1));
+		}
+
+		#[test]
+		fn superseded_canonical_bump_stays_eligible_for_own_and_preemptable_claims() {
+			let node = test_node();
+			let wallet = Arc::clone(&node.wallet);
+			let coins = set_confirmed_coins(
+				&wallet,
+				&[(0, 0xa1, 50_000), (1, 0xa2, 50_000), (2, 0xa3, 50_000)],
+				100,
+			);
+			let (u1, u2, u3) = (coins[0], coins[1], coins[2]);
+			let anchor_op = OutPoint::new(Txid::from_byte_array([0xb1; 32]), 0);
+			let timeout_op = OutPoint::new(Txid::from_byte_array([0xb2; 32]), 1);
+			let preimage_op = OutPoint::new(Txid::from_byte_array([0xb3; 32]), 2);
+
+			// B1 is canonical unconfirmed; B2 is evicted with higher fee, so B1 is superseded.
+			let b1 = bump_tx(&[u1], &[anchor_op], 49_000, foreign_script(1), 0);
+			let b2 = bump_tx(&[u1], &[anchor_op], 47_000, foreign_script(1), 0);
+			// T1 (timeout) canonical on u2 & u3, preempted by P1 (preimage) on u2 (u3 only has T1).
+			let t1 = bump_tx(&[u2, u3], &[timeout_op], 109_000, foreign_script(2), 0);
+			let p1 = bump_tx(&[u2], &[preimage_op], 57_000, foreign_script(3), 0);
+			{
+				let mut locked = wallet.inner.lock().unwrap();
+				locked.apply_unconfirmed_txs([(b1.clone(), 100), (t1.clone(), 100)]);
+				let _ = locked.take_staged();
+			}
+			insert_evicted_tx(&wallet, b2.clone(), 90);
+			insert_evicted_tx(&wallet, p1.clone(), 90);
+			let claims: HashMap<_, _> = [
+				open_anchor_claim(anchor_op, 1, 0, None),
+				open_htlc_claim(timeout_op, 1, false, 10_000, None),
+				open_htlc_claim(preimage_op, 1, true, 10_000, None),
+			]
+			.into_iter()
+			.collect();
+			let locked = wallet.inner.lock().unwrap();
+			let class = classify_bump_txs(&locked, &claims, &HashMap::new());
+			let sup_ids: HashSet<Txid> =
+				class.superseded_live_bump_txs.iter().map(|s| s.txid).collect();
+			assert_eq!(sup_ids, HashSet::from([b1.compute_txid(), t1.compute_txid()]));
+
+			// Reserved inputs include canonical superseded bumps too.
+			let reserved = wallet.reserved_bump_inputs(&claims, &locked);
+			assert!(reserved.contains(&u1));
+			assert!(reserved.contains(&u2));
+			assert!(reserved.contains(&u3));
+
+			let empty = HashSet::new();
+			let empty_txids = HashSet::new();
+			// Own anchor query gets u1 in tier1 & mandatory_inputs (B1 does not deadlock B3).
+			let own_anchor = HashSet::from([anchor_op]);
+			let rep_u1 = HashSet::from([u1]);
+			let elig_anchor = eligible_bump_utxos(
+				&locked,
+				&claims,
+				&class,
+				&BumpEligibilityQuery {
+					locked_excluded: &empty,
+					closing_unpromoted_round_txids: &empty_txids,
+					event_used_coins: &empty,
+					allowed_own_outpoints: &own_anchor,
+					preimage_channel_id: None,
+					rep_wallet_inputs: &rep_u1,
+				},
+			);
+			assert_eq!(elig_anchor.tier1.iter().map(|u| u.outpoint).collect::<Vec<_>>(), vec![u1]);
+			assert_eq!(elig_anchor.mandatory_inputs, HashSet::from([u1]));
+
+			// Same-channel preimage query sees u2 in tier1 (active own P1) and u3 in tier2
+			// (canonical superseded preemptable timeout T1 only).
+			let own_pre = HashSet::from([preimage_op]);
+			let rep_u2 = HashSet::from([u2]);
+			let elig_pre = eligible_bump_utxos(
+				&locked,
+				&claims,
+				&class,
+				&BumpEligibilityQuery {
+					locked_excluded: &empty,
+					closing_unpromoted_round_txids: &empty_txids,
+					event_used_coins: &empty,
+					allowed_own_outpoints: &own_pre,
+					preimage_channel_id: Some(ChannelId([1; 32])),
+					rep_wallet_inputs: &rep_u2,
+				},
+			);
+			assert_eq!(elig_pre.tier1.iter().map(|u| u.outpoint).collect::<Vec<_>>(), vec![u2]);
+			assert_eq!(elig_pre.mandatory_inputs, HashSet::from([u2]));
+			assert_eq!(elig_pre.tier2.iter().map(|u| u.outpoint).collect::<Vec<_>>(), vec![u3]);
+
+			// Foreign query (timeout/other channel) excludes u1, u2, and u3.
+			let elig_foreign = eligible_bump_utxos(
+				&locked,
+				&claims,
+				&class,
+				&BumpEligibilityQuery {
+					locked_excluded: &empty,
+					closing_unpromoted_round_txids: &empty_txids,
+					event_used_coins: &empty,
+					allowed_own_outpoints: &empty,
+					preimage_channel_id: Some(ChannelId([2; 32])),
+					rep_wallet_inputs: &empty,
+				},
+			);
+			assert!(elig_foreign.tier1.is_empty() && elig_foreign.tier2.is_empty());
+		}
+
+		#[test]
+		fn unpromoted_closing_round_coin_is_eligible_while_promoted_or_other_is_rejected() {
+			let node = test_node();
+			let wallet = Arc::clone(&node.wallet);
+			let coins = set_confirmed_coins(
+				&wallet,
+				&[(0, 0xc1, 50_000), (1, 0xc2, 50_000), (2, 0xc3, 50_000)],
+				100,
+			);
+			let (u_unpromoted, u_promoted, u_other) = (coins[0], coins[1], coins[2]);
+			let prev_f = OutPoint::new(Txid::from_byte_array([0xf1; 32]), 0);
+			let other_f = OutPoint::new(Txid::from_byte_array([0xf2; 32]), 0);
+
+			let r_unpromoted = bump_tx(&[u_unpromoted], &[prev_f], 49_000, foreign_script(1), 0);
+			let r_promoted = bump_tx(&[u_promoted], &[prev_f], 49_000, foreign_script(2), 0);
+			let r_other = bump_tx(&[u_other], &[other_f], 49_000, foreign_script(3), 0);
+			{
+				let mut locked = wallet.inner.lock().unwrap();
+				locked.apply_unconfirmed_txs([
+					(r_unpromoted.clone(), 100),
+					(r_promoted.clone(), 100),
+					(r_other.clone(), 100),
+				]);
+				let _ = locked.take_staged();
+			}
+
+			let owners = InputOwners::default()
+				.sign(SignedRound {
+					channel_id: ChannelId([1; 32]),
+					txid: r_unpromoted.compute_txid(),
+					inputs: vec![u_unpromoted],
+					prev_funding: prev_f,
+				})
+				.unwrap()
+				.sign(SignedRound {
+					channel_id: ChannelId([1; 32]),
+					txid: r_promoted.compute_txid(),
+					inputs: vec![u_promoted],
+					prev_funding: prev_f,
+				})
+				.unwrap()
+				.promote(ChannelId([1; 32]), r_promoted.compute_txid())
+				.sign(SignedRound {
+					channel_id: ChannelId([2; 32]),
+					txid: r_other.compute_txid(),
+					inputs: vec![u_other],
+					prev_funding: other_f,
+				})
+				.unwrap();
+			let closing_rounds = owners.unpromoted_round_txids_for_funding(prev_f);
+			assert_eq!(closing_rounds, HashSet::from([r_unpromoted.compute_txid()]));
+			let locked_excluded = owners.signed_or_unattributed_locked_outpoints(Some(prev_f));
+
+			let locked = wallet.inner.lock().unwrap();
+			let empty = HashSet::new();
+			let elig = eligible_bump_utxos(
+				&locked,
+				&HashMap::new(),
+				&BumpTxClassification::default(),
+				&BumpEligibilityQuery {
+					locked_excluded: &locked_excluded,
+					closing_unpromoted_round_txids: &closing_rounds,
+					event_used_coins: &empty,
+					allowed_own_outpoints: &empty,
+					preimage_channel_id: None,
+					rep_wallet_inputs: &empty,
+				},
+			);
+			assert_eq!(
+				elig.tier1.iter().map(|u| u.outpoint).collect::<Vec<_>>(),
+				vec![u_unpromoted]
+			);
+		}
+
+		#[test]
+		fn holder_htlc_confirmed_ahead_of_bdk_stays_reserved_past_spend_height() {
+			let node = test_node();
+			let wallet = Arc::clone(&node.wallet);
+			let u1 = set_confirmed_coin(&wallet, 0, 0xd1, 50_000, 100);
+			let htlc_op = OutPoint::new(Txid::from_byte_array([0xd2; 32]), 0);
+			let h_tx = bump_tx(&[u1], &[htlc_op], 55_000, foreign_script(1), 0);
+			let h_txid = h_tx.compute_txid();
+			insert_evicted_tx(&wallet, h_tx.clone(), 100);
+			let claims: HashMap<_, _> = [open_htlc_claim(
+				htlc_op,
+				1,
+				true,
+				10_000,
+				Some(ConfirmedSpend { txid: h_txid, height: 101 }),
+			)]
+			.into_iter()
+			.collect();
+
+			// Advance BDK tip well past spend.height + ANTI_REORG_DELAY without confirming h_tx.
+			set_confirmed_coin(&wallet, 0, 0xd1, 50_000, 120);
+			let locked = wallet.inner.lock().unwrap();
+			let class_unconf = classify_bump_txs(&locked, &claims, &HashMap::new());
+			assert_eq!(class_unconf.confirmed_ahead_of_bdk_inputs, HashSet::from([u1]));
+			assert!(class_unconf.active_live_bump_txs.is_empty());
+			drop(locked);
+
+			// Once BDK actually confirms h_tx, the confirmed-ahead reservation clears.
+			let mut locked = wallet.inner.lock().unwrap();
+			let anchor = ConfirmationBlockTime {
+				block_id: BlockId { height: 120, hash: block_hash(120) },
+				confirmation_time: 120,
+			};
+			let mut tx_update = TxUpdate::default();
+			tx_update.txs.push(Arc::new(h_tx));
+			tx_update.anchors.insert((anchor, h_txid));
+			locked.apply_update(bdk_wallet::Update { tx_update, ..Default::default() }).unwrap();
+			let class_conf = classify_bump_txs(&locked, &claims, &HashMap::new());
+			assert!(class_conf.confirmed_ahead_of_bdk_inputs.is_empty());
 		}
 
 		#[test]
