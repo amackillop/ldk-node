@@ -26,7 +26,7 @@ use common::{
 use electrsd::corepc_node::Node as BitcoinD;
 use electrsd::electrum_client::ElectrumApi;
 use electrsd::ElectrsD;
-use ldk_node::{Builder, CloseBumpConfig, Event};
+use ldk_node::{Builder, CloseBumpConfig, CloseChannelError, Event};
 use lightning_invoice::{Bolt11InvoiceDescription, Description};
 use lightning_types::payment::{PaymentHash, PaymentPreimage};
 use serde_json::json;
@@ -403,5 +403,118 @@ async fn close_bump_config_fee_cap_rebroadcasts_stably_at_ceiling() {
 
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
 	node_b.sync_wallets().unwrap();
+	node_b.stop().unwrap();
+}
+
+async fn wait_for_channel_closed(
+	node: &TestNode, expected_channel_id: ldk_node::lightning::ln::types::ChannelId,
+) -> Option<ldk_node::lightning::events::ClosureReason> {
+	loop {
+		let event = node.next_event_async().await;
+		node.event_handled().unwrap();
+		if let Event::ChannelClosed { channel_id, reason, .. } = event {
+			assert_eq!(channel_id, expected_channel_id);
+			return reason;
+		}
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn close_channel_detailed_coop_and_offline_force_close() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::BitcoindRpcSync(&bitcoind);
+	let zero_fee_node = || {
+		let mut config = random_config();
+		config.node_config.anchor_channels_config.enable_zero_fee_commitments = true;
+		setup_node(&chain_source, config)
+	};
+	let (node_a, node_b) = (zero_fee_node(), zero_fee_node());
+
+	let addr_a = node_a.onchain_payment().new_address().unwrap();
+	let addr_b = node_b.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![addr_a, addr_b],
+		Amount::from_sat(1_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	// Channel 1: online cooperative close via close_channel_detailed.
+	open_channel_push_amt(&node_a, &node_b, 300_000, Some(100_000_000), false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	let coop_channel_id = node_b.list_channels()[0].channel_id;
+	node_b.close_channel_detailed(&coop_channel_id, node_a.node_id()).unwrap();
+	let reason = tokio::time::timeout(
+		Duration::from_secs(30),
+		wait_for_channel_closed(&node_b, coop_channel_id),
+	)
+	.await
+	.expect("timed out waiting for cooperative ChannelClosed");
+	assert!(matches!(
+		reason,
+		Some(ldk_node::lightning::events::ClosureReason::LocallyInitiatedCooperativeClosure)
+	));
+	let reason_a = tokio::time::timeout(
+		Duration::from_secs(30),
+		wait_for_channel_closed(&node_a, coop_channel_id),
+	)
+	.await
+	.expect("timed out waiting for node_a cooperative ChannelClosed");
+	assert!(matches!(
+		reason_a,
+		Some(ldk_node::lightning::events::ClosureReason::CounterpartyInitiatedCooperativeClosure)
+	));
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+
+	// Channel 2: peer stopped -> PeerDisconnected on coop close, Ok on force-close.
+	open_channel_push_amt(&node_a, &node_b, 300_000, Some(100_000_000), false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	let force_channel_id = node_b.list_channels()[0].channel_id;
+	node_a.stop().unwrap();
+	let peer_a = node_a.node_id();
+	exponential_backoff_poll(|| {
+		node_b
+			.list_peers()
+			.into_iter()
+			.all(|peer| peer.node_id != peer_a || !peer.is_connected)
+			.then_some(())
+	})
+	.await;
+	assert_eq!(
+		node_b.close_channel_detailed(&force_channel_id, peer_a),
+		Err(CloseChannelError::PeerDisconnected)
+	);
+	node_b
+		.force_close_channel_detailed(
+			&force_channel_id,
+			peer_a,
+			Some("peer offline".to_owned()),
+		)
+		.unwrap();
+	let reason = tokio::time::timeout(
+		Duration::from_secs(30),
+		wait_for_channel_closed(&node_b, force_channel_id),
+	)
+	.await
+	.expect("timed out waiting for force ChannelClosed");
+	assert!(matches!(
+		reason,
+		Some(ldk_node::lightning::events::ClosureReason::HolderForceClosed { .. })
+	));
 	node_b.stop().unwrap();
 }

@@ -87,6 +87,7 @@ compile_error!("at least one chain source feature must be enabled");
 mod balance;
 mod builder;
 mod chain;
+mod close_channel;
 pub mod config;
 mod connection;
 mod data_store;
@@ -130,6 +131,7 @@ pub use bitcoin::FeeRate;
 use bitcoin::{Address, Amount, BlockHash, Network, Txid};
 pub use builder::{BuildError, Builder};
 use chain::ChainSource;
+pub use close_channel::CloseChannelError;
 use config::{
 	default_user_config, may_announce_channel, splice_config_update,
 	zero_conf_splice_min_depth_update, AsyncPaymentsRole, ChannelConfig, Config, SpliceSettings,
@@ -3470,6 +3472,23 @@ impl Node {
 			return Err(Error::NotRunning);
 		}
 		self.close_channel_internal(user_channel_id, counterparty_node_id, true, reason)
+	}
+
+	/// Cooperatively close the channel identified by `channel_id`, returning a typed error when
+	/// the close cannot start.
+	pub fn close_channel_detailed(
+		&self, channel_id: &lightning::ln::types::ChannelId, counterparty_node_id: PublicKey,
+	) -> Result<(), CloseChannelError> {
+		close_channel::close_channel_detailed(self, channel_id, counterparty_node_id)
+	}
+
+	/// Force-close the channel identified by `channel_id`, returning a typed error when the close
+	/// cannot start.
+	pub fn force_close_channel_detailed(
+		&self, channel_id: &lightning::ln::types::ChannelId, counterparty_node_id: PublicKey,
+		reason: Option<String>,
+	) -> Result<(), CloseChannelError> {
+		close_channel::force_close_channel_detailed(self, channel_id, counterparty_node_id, reason)
 	}
 
 	fn close_channel_internal(
