@@ -500,11 +500,7 @@ async fn close_channel_detailed_coop_and_offline_force_close() {
 		Err(CloseChannelError::PeerDisconnected)
 	);
 	node_b
-		.force_close_channel_detailed(
-			&force_channel_id,
-			peer_a,
-			Some("peer offline".to_owned()),
-		)
+		.force_close_channel_detailed(&force_channel_id, peer_a, Some("peer offline".to_owned()))
 		.unwrap();
 	let reason = tokio::time::timeout(
 		Duration::from_secs(30),
@@ -516,5 +512,142 @@ async fn close_channel_detailed_coop_and_offline_force_close() {
 		reason,
 		Some(ldk_node::lightning::events::ClosureReason::HolderForceClosed { .. })
 	));
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn zero_coin_force_close_reports_funding_needed_until_funded_and_broadcast() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::BitcoindRpcSync(&bitcoind);
+	let mut config_a = random_config();
+	config_a.node_config.anchor_channels_config.enable_zero_fee_commitments = true;
+	let node_a = setup_node(&chain_source, config_a);
+
+	// per_channel_reserve_sats = 0 allows a zero-coin anchor channel without adding node_a
+	// to trusted_peers_no_reserve (which would skip BumpTransactionEvent::ChannelClose).
+	let mut config_b = random_config();
+	config_b.node_config.anchor_channels_config.enable_zero_fee_commitments = true;
+	config_b.node_config.anchor_channels_config.per_channel_reserve_sats = 0;
+	let node_b = setup_node(&chain_source, config_b);
+
+	let addr_a = node_a.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![addr_a],
+		Amount::from_sat(1_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	assert!(node_b.onchain_payment().list_unspent().is_empty());
+	assert_eq!(node_b.close_bump_status(), None);
+
+	let funding_txo =
+		open_channel_push_amt(&node_a, &node_b, 500_000, Some(200_000_000), false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	let channel_type = node_b.list_channels()[0].channel_type.clone().unwrap();
+	assert!(
+		channel_type.requires_anchor_zero_fee_commitments(),
+		"expected zero-fee commitments, got {channel_type:?}"
+	);
+	let channel_id = node_b.list_channels()[0].channel_id;
+	let peer_a = node_a.node_id();
+	node_a.stop().unwrap();
+	node_b.force_close_channel_detailed(&channel_id, peer_a, None).unwrap();
+	let reason =
+		tokio::time::timeout(Duration::from_secs(30), wait_for_channel_closed(&node_b, channel_id))
+			.await
+			.expect("timed out waiting for ChannelClosed");
+	assert!(matches!(
+		reason,
+		Some(ldk_node::lightning::events::ClosureReason::HolderForceClosed { .. })
+	));
+
+	let initial_need = tokio::time::timeout(Duration::from_secs(15), async {
+		loop {
+			if let Some(status) = node_b.close_bump_status() {
+				break status;
+			}
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+	})
+	.await
+	.unwrap_or_else(|_| {
+		let mp = mempool_txs(&bitcoind);
+		panic!(
+			"initial close_bump_status stayed None (has_open_bump_claims={}, unspent={:?}, mempool_len={}, funding_txo={})",
+			node_b.has_open_bump_claims(),
+			node_b.onchain_payment().list_unspent(),
+			mp.len(),
+			funding_txo
+		)
+	});
+	assert!(initial_need.min_sat >= 546, "min_sat below dust floor: {initial_need:?}");
+	assert!(
+		initial_need.recommended_sat >= initial_need.min_sat,
+		"recommended_sat below min_sat: {initial_need:?}"
+	);
+	assert_eq!(initial_need.unconfirmed_coins_sat, 0);
+
+	let deposit_sat = initial_need.recommended_sat;
+	let addr_b = node_b.onchain_payment().new_address().unwrap();
+	common::distribute_funds_unconfirmed(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![addr_b],
+		Amount::from_sat(deposit_sat),
+	)
+	.await;
+	node_b.sync_wallets().unwrap();
+	let with_unconfirmed = tokio::time::timeout(Duration::from_secs(15), async {
+		loop {
+			if let Some(status) = node_b.close_bump_status() {
+				if status.unconfirmed_coins_sat == deposit_sat {
+					break status;
+				}
+			}
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+	})
+	.await
+	.unwrap_or_else(|_| {
+		panic!(
+			"unconfirmed deposit {deposit_sat} sat not reflected: status={:?}, unspent={:?}",
+			node_b.close_bump_status(),
+			node_b.onchain_payment().list_unspent()
+		)
+	});
+	assert!(with_unconfirmed.min_sat >= 546);
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_b.sync_wallets().unwrap();
+	tokio::time::timeout(Duration::from_secs(30), async {
+		loop {
+			if find_commitment_and_child(&bitcoind, funding_txo).is_some()
+				&& node_b.close_bump_status().is_none()
+			{
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(150)).await;
+		}
+	})
+	.await
+	.unwrap_or_else(|_| {
+		panic!(
+			"close not broadcast/cleared after confirm: status={:?}, has_pkg={}",
+			node_b.close_bump_status(),
+			find_commitment_and_child(&bitcoind, funding_txo).is_some()
+		)
+	});
+
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_b.sync_wallets().unwrap();
+	assert_eq!(node_b.close_bump_status(), None);
 	node_b.stop().unwrap();
 }

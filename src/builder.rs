@@ -124,7 +124,7 @@ use crate::types::{
 	DynStoreWrapper, GossipSync, Graph, KeysManager, MessageRouter, OnchainPaymentTracker,
 	OnionMessenger, PaymentStore, PeerManager, TombstoneStore,
 };
-use crate::wallet::close_bump::CloseBumpConfig;
+use crate::wallet::close_bump::{CloseBumpConfig, CloseBumpExecutor};
 use crate::wallet::input_owners::{InputOwnersStore, NodeFundingView};
 use crate::wallet::persist::{read_address_pool, KVStoreWalletPersister};
 use crate::wallet::provenance::NodeChannelLiveness;
@@ -2951,6 +2951,14 @@ fn build_with_store_internal(
 
 	runtime.block_on(inbound_payment_hash_index.backfill_if_needed(&payment_store))?;
 
+	let close_bump_executor = Arc::new(CloseBumpExecutor::new(
+		Arc::clone(&wallet),
+		Arc::clone(&tx_broadcaster),
+		Arc::clone(&keys_manager),
+		Arc::clone(&logger),
+		close_bump_config,
+	));
+
 	let stop_sequence = StopSequence {
 		runtime: Arc::clone(&runtime),
 		stop_sender: stop_sender.clone(),
@@ -2996,6 +3004,7 @@ fn build_with_store_internal(
 		config,
 		wallet,
 		chain_source,
+		#[cfg(test)]
 		tx_broadcaster,
 		fee_estimator,
 		event_queue,
@@ -3030,7 +3039,7 @@ fn build_with_store_internal(
 		om_mailbox,
 		async_payments_role,
 		pending_funding_fee_rates: Arc::new(Mutex::new(std::collections::HashMap::new())),
-		close_bump_config,
+		close_bump_executor,
 		#[cfg(feature = "unified-payments")]
 		hrn_resolver,
 		prober,

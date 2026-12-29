@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use bitcoin::hashes::Hash;
 use bitcoin::policy::MAX_STANDARD_TX_WEIGHT;
 use bitcoin::{OutPoint, Transaction, Txid, VarInt};
 use lightning::chain::chaininterface::FEERATE_FLOOR_SATS_PER_KW;
@@ -33,6 +34,28 @@ const INCREMENTAL_RELAY_FEE_RATE_KWU: u32 = 250;
 const USER_COINS_WEIGHT_BUDGET: u64 = 1000;
 // Deferring later-expiring preimage claims stops once expiry is within this many blocks.
 const PREIMAGE_DEADLINE_BLOCKS: u32 = 12;
+// Floor for external P2WPKH deposits so users are never asked to send dust.
+const MIN_DEPOSIT_DUST_SAT: u64 = 546;
+// Upper bound for probing whether a waiting claim can be funded by adding a deposit coin.
+const MAX_PROBE_SAT: u64 = 100_000_000;
+// Satisfaction weight of a real P2WPKH input in this build (with low-R signature grinding).
+pub(crate) const P2WPKH_SATISFACTION_WEIGHT: u64 = P2WPKH_INPUT_WEIGHT - BASE_INPUT_WEIGHT;
+
+/// Confirmed on-chain funds needed before waiting force-close or HTLC claim transactions can
+/// broadcast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CloseBumpFundingNeeded {
+	/// Minimum confirmed satoshis to deposit so the waiting close or HTLC claim can broadcast
+	/// (floored at 546 sat safe external deposit dust).
+	pub min_sat: u64,
+	/// Estimated confirmed satoshis to deposit to broadcast at the current capped target rate
+	/// (including claim reserve when claimed inbound HTLCs exist and change-output weight
+	/// headroom), at least `min_sat`.
+	pub recommended_sat: u64,
+	/// Unlocked unconfirmed wallet outputs already seen on chain (excluding live and dead bump tx
+	/// outputs) that can fund the close once they confirm.
+	pub unconfirmed_coins_sat: u64,
+}
 
 /// Fee-bumping policy for unilateral channel closes and HTLC claim transactions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -473,8 +496,8 @@ fn try_close_selection_at_rate(
 		let max_child_fee_at_ceiling =
 			fee_for_weight(ceiling, pkg_w).saturating_sub(input.commitment_fee_sat);
 		let required_fee = target_child_fee.max(floor_child_fee);
-		let capped_required_fee_with_change =
-			target_child_fee_change.max(floor_child_fee_change.min(max_child_fee_at_ceiling_change));
+		let capped_required_fee_with_change = target_child_fee_change
+			.max(floor_child_fee_change.min(max_child_fee_at_ceiling_change));
 		// Accept no-change only when available cannot fund a change output within the ceiling, not
 		// when the weight cap alone rejected change or the burn would exceed the ceiling.
 		if (!floors.has_replacements() || floor_child_fee <= max_child_fee_at_ceiling)
@@ -495,7 +518,8 @@ fn pack_close_at_rate(
 	conflicting_rounds: &[ConflictingRound], rate_kwu: u32, ceiling: u32,
 	base_floors: ReplacementFloors, change_template: ChangeTemplate, require_claim_reserve: bool,
 ) -> Option<(Vec<OutPoint>, Option<u64>)> {
-	if eligible.is_empty() || (base_floors.has_replacements() && rate_kwu < base_floors.min_replace_rate)
+	if eligible.is_empty()
+		|| (base_floors.has_replacements() && rate_kwu < base_floors.min_replace_rate)
 	{
 		return None;
 	}
@@ -510,8 +534,7 @@ fn pack_close_at_rate(
 		None => &[],
 	};
 	let floors_for = |coins: &[&PlannerCoin]| {
-		let sel_superseded =
-			replaced_txs_for(canonical_superseded_bump_txs, &anchor_set, coins);
+		let sel_superseded = replaced_txs_for(canonical_superseded_bump_txs, &anchor_set, coins);
 		replacement_floors_combined(rep_slice, &sel_superseded, conflicting_rounds)
 	};
 	let extra_reserve = if require_claim_reserve {
@@ -668,13 +691,9 @@ pub(crate) fn plan_channel_close(
 
 	let (capped, rep_floors, commitment_meets_floors) = if let Some(rep) = rep {
 		let rep_wallet_set: HashSet<OutPoint> = rep.wallet_inputs.iter().copied().collect();
-		let rep_superseded = replaced_txs_for_outpoints(
-			canonical_superseded_bump_txs,
-			&anchor_set,
-			&rep_wallet_set,
-		);
-		let base_floors =
-			replacement_floors_combined(&[rep], &rep_superseded, conflicting_rounds);
+		let rep_superseded =
+			replaced_txs_for_outpoints(canonical_superseded_bump_txs, &anchor_set, &rep_wallet_set);
+		let base_floors = replacement_floors_combined(&[rep], &rep_superseded, conflicting_rounds);
 		let same_tip = last_stepped_tip.get(&input.anchor_outpoint) == Some(&current_tip);
 		let min_step = base_floors.min_replace_rate;
 		let wanted = if same_tip {
@@ -707,13 +726,9 @@ pub(crate) fn plan_channel_close(
 		(capped, base_floors, false)
 	} else {
 		let empty_wallet = HashSet::new();
-		let anchor_superseded = replaced_txs_for_outpoints(
-			canonical_superseded_bump_txs,
-			&anchor_set,
-			&empty_wallet,
-		);
-		let base_floors =
-			replacement_floors_combined(&[], &anchor_superseded, conflicting_rounds);
+		let anchor_superseded =
+			replaced_txs_for_outpoints(canonical_superseded_bump_txs, &anchor_set, &empty_wallet);
+		let base_floors = replacement_floors_combined(&[], &anchor_superseded, conflicting_rounds);
 		let commitment_meets_floors = !base_floors.has_replacements()
 			|| (commitment_rate >= base_floors.min_replace_rate
 				&& base_floors.child_replaced_fee.is_none()
@@ -839,9 +854,9 @@ fn try_htlc_selection_at_rate(
 	let available = coins.iter().fold(htlc_contrib, |acc, c| acc.saturating_add(c.value_sat));
 	let max_fee_at_ceiling = |w: u64| fee_for_weight(ceiling, w);
 	let required_floor = |w: u64| {
-		floors.child_replaced_fee.map_or(0, |sum| {
-			sum.saturating_add(fee_for_weight(INCREMENTAL_RELAY_FEE_RATE_KWU, w))
-		})
+		floors
+			.child_replaced_fee
+			.map_or(0, |sum| sum.saturating_add(fee_for_weight(INCREMENTAL_RELAY_FEE_RATE_KWU, w)))
 	};
 
 	let w_change = htlc_tx_weight(htlcs, coins, Some(change_template.output_weight_wu));
@@ -1362,11 +1377,8 @@ where
 			estimates,
 			config,
 		);
-		let rep_superseded = replaced_txs_for_outpoints(
-			&working_superseded,
-			&rep_outpoints_set,
-			&rep_wallet_set,
-		);
+		let rep_superseded =
+			replaced_txs_for_outpoints(&working_superseded, &rep_outpoints_set, &rep_wallet_set);
 		let rep_floors = replacement_floors_combined(&[&rep], &rep_superseded, &[]);
 		let same_tip = rep_outpoints.iter().all(|o| last_stepped_tip.get(o) == Some(&current_tip));
 		let min_step = rep_floors.min_replace_rate;
@@ -1545,6 +1557,304 @@ where
 	}
 
 	Plan { actions }
+}
+
+/// One uncovered waiting claim unit evaluated by [`plan_close_bump_funding_needed`].
+pub(crate) enum FundingClaimUnit {
+	ChannelClose {
+		input: ChannelCloseInput,
+		conflicting_rounds: Vec<ConflictingRound>,
+		eligible: PlannerCoins,
+		current_tip: u32,
+	},
+	HtlcResolution {
+		input: HtlcResolutionInput,
+		unit_id: usize,
+		current_tip: u32,
+	},
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UnitOutcome {
+	/// Minimum `target_feerate_sat_per_1000_weight` across all `Build` actions in the plan.
+	rate_kwu: u32,
+	htlcs_covered: usize,
+	/// True for HTLC units and for `ChannelClose` units with `claimed_inbound_htlc_count == 0`;
+	/// for `ChannelClose` with claimed inbound HTLCs, true iff
+	/// `change_sat >= fee_for_weight(rate_kwu, claims_reserve_weight(..))`.
+	claim_reserve_held: bool,
+}
+
+impl UnitOutcome {
+	fn meets_target(self, target: Self, low_rate_kwu: u32) -> bool {
+		self.claim_reserve_held >= target.claim_reserve_held
+			&& ((self.htlcs_covered >= target.htlcs_covered && self.rate_kwu >= target.rate_kwu)
+				|| (self.htlcs_covered > target.htlcs_covered && self.rate_kwu >= low_rate_kwu))
+	}
+}
+
+fn synthetic_coin_outpoint() -> OutPoint {
+	OutPoint::new(bitcoin::Txid::all_zeros(), u32::MAX)
+}
+
+fn with_consumed_and_deposit(
+	base: &PlannerCoins, consumed: &HashSet<OutPoint>, deposit_sat: Option<u64>,
+) -> PlannerCoins {
+	let keep = |coin: &PlannerCoin| !consumed.contains(&coin.outpoint);
+	let mut tier1: Vec<PlannerCoin> = base.tier1.iter().filter(|c| keep(c)).cloned().collect();
+	if let Some(value_sat) = deposit_sat {
+		tier1.push(PlannerCoin {
+			outpoint: synthetic_coin_outpoint(),
+			value_sat,
+			satisfaction_weight: P2WPKH_SATISFACTION_WEIGHT,
+		});
+	}
+	let tier2: Vec<PlannerCoin> = base.tier2.iter().filter(|c| keep(c)).cloned().collect();
+	let mandatory: HashSet<OutPoint> =
+		base.mandatory.iter().copied().filter(|op| !consumed.contains(op)).collect();
+	PlannerCoins { tier1, tier2, mandatory }
+}
+
+fn close_unit_outcome(input: &ChannelCloseInput, plan: &Plan) -> Option<UnitOutcome> {
+	let mut builds = plan.actions.iter().filter_map(|action| match action {
+		BumpAction::Build(bp) => Some(bp),
+		_ => None,
+	});
+	let first = builds.next()?;
+	let mut rate_kwu = first.target_feerate_sat_per_1000_weight;
+	let mut all_builds = vec![first];
+	for bp in builds {
+		rate_kwu = rate_kwu.min(bp.target_feerate_sat_per_1000_weight);
+		all_builds.push(bp);
+	}
+	let claim_reserve_held = if input.claimed_inbound_htlc_count == 0 {
+		true
+	} else {
+		let reserve = fee_for_weight(
+			rate_kwu,
+			claims_reserve_weight(&input.channel_type, input.claimed_inbound_htlc_count),
+		);
+		all_builds.iter().all(|bp| bp.change_sat.is_some_and(|c| c >= reserve))
+	};
+	Some(UnitOutcome { rate_kwu, htlcs_covered: 0, claim_reserve_held })
+}
+
+fn htlc_unit_outcome(plan: &Plan) -> Option<UnitOutcome> {
+	let mut rate_kwu: Option<u32> = None;
+	let mut htlcs_covered = 0usize;
+	for action in &plan.actions {
+		if let BumpAction::Build(bp) = action {
+			rate_kwu = Some(rate_kwu.map_or(bp.target_feerate_sat_per_1000_weight, |cur| {
+				cur.min(bp.target_feerate_sat_per_1000_weight)
+			}));
+			htlcs_covered = htlcs_covered.saturating_add(bp.covered_outpoints.len());
+		}
+	}
+	Some(UnitOutcome { rate_kwu: rate_kwu?, htlcs_covered, claim_reserve_held: true })
+}
+
+fn plan_has_build(plan: &Plan) -> bool {
+	plan.actions.iter().any(|a| matches!(a, BumpAction::Build(_)))
+}
+
+fn synthetic_has_change(plan: &Plan) -> bool {
+	let syn = synthetic_coin_outpoint();
+	plan.actions.iter().any(|a| {
+		matches!(a, BumpAction::Build(bp) if bp.selected_coins.contains(&syn) && bp.change_sat.is_some())
+	})
+}
+
+/// Finds a deposit in `lo..=hi` on the with-change branch satisfying `eval(d).0`.
+/// Every deposit at or above a with-change build also builds, avoiding no-change dead zones.
+fn find_upward_closed_threshold(
+	lo: u64, hi: u64, mut eval: impl FnMut(u64) -> (bool, bool),
+) -> u64 {
+	let (mut a, mut b) = (lo, hi);
+	while a < b {
+		let mid = a + (b - a) / 2;
+		let (ok, has_change) = eval(mid);
+		if ok && has_change {
+			b = mid;
+		} else {
+			a = mid + 1;
+		}
+	}
+	a
+}
+
+/// Computes confirmed deposit amounts needed for uncovered waiting close or HTLC claims by
+/// invoking the real planner over each unit in caller-provided deterministic sorted order.
+pub(crate) fn plan_close_bump_funding_needed<F>(
+	units: &[FundingClaimUnit], all_open_claims: &HashMap<OutPoint, (ChannelId, OpenBumpClaim)>,
+	active_live_bump_txs: &[LiveBumpTx], canonical_superseded_bump_txs: &[LiveBumpTx],
+	estimates: FeeEstimates, config: CloseBumpConfig, change_template: ChangeTemplate,
+	unconfirmed_coins_sat: u64, eligible_for: F,
+) -> Option<CloseBumpFundingNeeded>
+where
+	F: Fn(
+		usize,
+		&[LiveBumpTx],
+		&HashSet<OutPoint>,
+		Option<ChannelId>,
+		&HashSet<OutPoint>,
+	) -> PlannerCoins,
+{
+	let empty_stepped = HashMap::new();
+	let active_non_wallet: HashSet<OutPoint> =
+		active_live_bump_txs.iter().flat_map(|tx| tx.non_wallet_inputs.iter().copied()).collect();
+	let mut consumed_coins: HashSet<OutPoint> = HashSet::new();
+	let mut total_min_shortfall = 0u64;
+	let mut total_rec_shortfall = 0u64;
+
+	for unit in units {
+		match unit {
+			FundingClaimUnit::ChannelClose { input, conflicting_rounds, eligible, current_tip } => {
+				let eval_close = |deposit: Option<u64>| {
+					let coins = with_consumed_and_deposit(eligible, &consumed_coins, deposit);
+					plan_channel_close(
+						input,
+						active_live_bump_txs,
+						canonical_superseded_bump_txs,
+						conflicting_rounds,
+						&coins,
+						estimates,
+						config,
+						change_template,
+						&empty_stepped,
+						*current_tip,
+					)
+				};
+				let base_plan = eval_close(None);
+				if !base_plan.actions.is_empty() {
+					for action in base_plan.actions {
+						if let BumpAction::Build(bp) = action {
+							consumed_coins.extend(bp.selected_coins);
+						}
+					}
+					continue;
+				}
+				let probe_plan = eval_close(Some(MAX_PROBE_SAT));
+				let Some(target) = close_unit_outcome(input, &probe_plan) else {
+					continue;
+				};
+				let min_shortfall = find_upward_closed_threshold(1, MAX_PROBE_SAT, |d| {
+					let plan = eval_close(Some(d));
+					(plan_has_build(&plan), synthetic_has_change(&plan))
+				});
+				let rec_shortfall =
+					find_upward_closed_threshold(min_shortfall, MAX_PROBE_SAT, |d| {
+						let plan = eval_close(Some(d));
+						let ok = close_unit_outcome(input, &plan)
+							.is_some_and(|o| o.meets_target(target, estimates.low_kwu));
+						(ok, synthetic_has_change(&plan))
+					});
+				total_min_shortfall = total_min_shortfall.saturating_add(min_shortfall);
+				total_rec_shortfall = total_rec_shortfall.saturating_add(rec_shortfall);
+				consumed_coins.extend(eligible.tier1.iter().map(|c| c.outpoint));
+			},
+			FundingClaimUnit::HtlcResolution { input, unit_id, current_tip } => {
+				// Filter already-covered and confirmed candidates while keeping commitment_htlc_count
+				// from the full set so a partly covered batch cannot mask uncovered HTLCs.
+				let filtered_candidates: Vec<HtlcCandidate> = input
+					.candidates
+					.iter()
+					.filter(|c| {
+						!active_non_wallet.contains(&c.outpoint)
+							&& all_open_claims
+								.get(&c.outpoint)
+								.map_or(true, |(_, claim)| claim.confirmed_spend.is_none())
+					})
+					.cloned()
+					.collect();
+				if filtered_candidates.is_empty() {
+					continue;
+				}
+				let filtered_input = HtlcResolutionInput {
+					channel_id: input.channel_id,
+					channel_type: input.channel_type.clone(),
+					candidates: filtered_candidates,
+					commitment_htlc_count: input.commitment_htlc_count,
+				};
+				let is_preimage = filtered_input.candidates.iter().any(|c| c.has_preimage);
+				let eval_htlc = |deposit: Option<u64>| {
+					plan_htlc_resolution(
+						&filtered_input,
+						all_open_claims,
+						active_live_bump_txs,
+						canonical_superseded_bump_txs,
+						estimates,
+						config,
+						change_template,
+						&empty_stepped,
+						*current_tip,
+						|working_active,
+						 allowed_own,
+						 event_used,
+						 preimage_channel_id,
+						 rep_wallet| {
+							let mut combined_consumed = consumed_coins.clone();
+							combined_consumed.extend(event_used.iter().copied());
+							let base = eligible_for(
+								*unit_id,
+								working_active,
+								allowed_own,
+								preimage_channel_id,
+								rep_wallet,
+							);
+							with_consumed_and_deposit(&base, &combined_consumed, deposit)
+						},
+					)
+				};
+				let base_plan = eval_htlc(None);
+				if !base_plan.actions.is_empty() {
+					for action in base_plan.actions {
+						if let BumpAction::Build(bp) = action {
+							consumed_coins.extend(bp.selected_coins);
+						}
+					}
+					continue;
+				}
+				let probe_plan = eval_htlc(Some(MAX_PROBE_SAT));
+				let Some(target) = htlc_unit_outcome(&probe_plan) else {
+					continue;
+				};
+				let min_shortfall = find_upward_closed_threshold(1, MAX_PROBE_SAT, |d| {
+					let plan = eval_htlc(Some(d));
+					(plan_has_build(&plan), synthetic_has_change(&plan))
+				});
+				let rec_shortfall =
+					find_upward_closed_threshold(min_shortfall, MAX_PROBE_SAT, |d| {
+						let plan = eval_htlc(Some(d));
+						let ok = htlc_unit_outcome(&plan)
+							.is_some_and(|o| o.meets_target(target, estimates.low_kwu));
+						(ok, synthetic_has_change(&plan))
+					});
+				total_min_shortfall = total_min_shortfall.saturating_add(min_shortfall);
+				total_rec_shortfall = total_rec_shortfall.saturating_add(rec_shortfall);
+				let all_own: HashSet<OutPoint> =
+					filtered_input.candidates.iter().map(|c| c.outpoint).collect();
+				let empty_set = HashSet::new();
+				let usable = eligible_for(
+					*unit_id,
+					active_live_bump_txs,
+					&all_own,
+					is_preimage.then_some(filtered_input.channel_id),
+					&empty_set,
+				);
+				consumed_coins.extend(usable.tier1.iter().map(|c| c.outpoint));
+				if is_preimage {
+					consumed_coins.extend(usable.tier2.iter().map(|c| c.outpoint));
+				}
+			},
+		}
+	}
+
+	if total_min_shortfall == 0 {
+		return None;
+	}
+	let min_sat = total_min_shortfall.max(MIN_DEPOSIT_DUST_SAT);
+	let recommended_sat = total_rec_shortfall.max(min_sat);
+	Some(CloseBumpFundingNeeded { min_sat, recommended_sat, unconfirmed_coins_sat })
 }
 
 #[cfg(test)]
@@ -3120,11 +3430,8 @@ mod tests {
 		input.commitment_weight_wu = 1_000;
 		input.commitment_fee_sat = 0;
 		let u1 = coin(0x01, 0, 50_000);
-		let eligible = PlannerCoins {
-			tier1: vec![u1.clone()],
-			tier2: Vec::new(),
-			mandatory: HashSet::new(),
-		};
+		let eligible =
+			PlannerCoins { tier1: vec![u1.clone()], tier2: Vec::new(), mandatory: HashSet::new() };
 		let round = ConflictingRound { fee_sat: 2_000, rate_kwu: 1_500 };
 
 		// With target_e = 1,000 and ceiling = 4,000, the close package must beat round.rate + 250
@@ -3202,5 +3509,869 @@ mod tests {
 				DirectCommitmentReason::KeyedAnchorNoCoin
 			)]
 		);
+	}
+
+	fn coin_p2wpkh(tx_byte: u8, vout: u32, value_sat: u64) -> PlannerCoin {
+		PlannerCoin {
+			outpoint: outpoint(tx_byte, vout),
+			value_sat,
+			satisfaction_weight: P2WPKH_SATISFACTION_WEIGHT,
+		}
+	}
+
+	fn make_htlc_candidate(
+		index: usize, tx_byte: u8, vout: u32, amount_msat: u64, cltv_expiry: u32,
+		has_preimage: bool,
+	) -> HtlcCandidate {
+		let ch_type = ChannelTypeFeatures::anchors_zero_fee_commitments();
+		let witness_weight = if has_preimage {
+			HTLC_SUCCESS_INPUT_P2A_ANCHOR_WITNESS_WEIGHT
+		} else {
+			HTLC_TIMEOUT_INPUT_P2A_ANCHOR_WITNESS_WEIGHT
+		};
+		let pair_weight_wu = if has_preimage {
+			aggregated_htlc_success_input_output_pair_weight(&ch_type)
+		} else {
+			aggregated_htlc_timeout_input_output_pair_weight(&ch_type)
+		};
+		let sat = amount_msat / 1000;
+		HtlcCandidate {
+			index,
+			outpoint: outpoint(tx_byte, vout),
+			amount_msat,
+			cltv_expiry,
+			has_preimage,
+			input_value_sat: sat,
+			output_value_sat: sat,
+			output_weight_wu: (8 + 1 + 34) * 4,
+			satisfaction_weight: EMPTY_SCRIPT_SIG_WEIGHT + witness_weight,
+			pair_weight_wu,
+		}
+	}
+
+	fn single_unit_eval(
+		unit: &FundingClaimUnit, all_open_claims: &HashMap<OutPoint, (ChannelId, OpenBumpClaim)>,
+		active_live: &[LiveBumpTx], estimates: FeeEstimates, config: CloseBumpConfig,
+		change_template: ChangeTemplate, base_coins: &PlannerCoins, deposit_sat: Option<u64>,
+	) -> Plan {
+		let empty_stepped = HashMap::new();
+		let coins = with_consumed_and_deposit(base_coins, &HashSet::new(), deposit_sat);
+		match unit {
+			FundingClaimUnit::ChannelClose { input, conflicting_rounds, current_tip, .. } => {
+				plan_channel_close(
+					input,
+					active_live,
+					&[],
+					conflicting_rounds,
+					&coins,
+					estimates,
+					config,
+					change_template,
+					&empty_stepped,
+					*current_tip,
+				)
+			},
+			FundingClaimUnit::HtlcResolution { input, current_tip, .. } => {
+				let active_non_wallet: HashSet<OutPoint> =
+					active_live.iter().flat_map(|t| t.non_wallet_inputs.iter().copied()).collect();
+				let filtered = HtlcResolutionInput {
+					channel_id: input.channel_id,
+					channel_type: input.channel_type.clone(),
+					candidates: input
+						.candidates
+						.iter()
+						.filter(|c| {
+							!active_non_wallet.contains(&c.outpoint)
+								&& all_open_claims
+									.get(&c.outpoint)
+									.map_or(true, |(_, cl)| cl.confirmed_spend.is_none())
+						})
+						.cloned()
+						.collect(),
+					commitment_htlc_count: input.commitment_htlc_count,
+				};
+				plan_htlc_resolution(
+					&filtered,
+					all_open_claims,
+					active_live,
+					&[],
+					estimates,
+					config,
+					change_template,
+					&empty_stepped,
+					*current_tip,
+					|_, _, _, _, _| coins.clone(),
+				)
+			},
+		}
+	}
+
+	fn unit_outcome_for(unit: &FundingClaimUnit, plan: &Plan) -> Option<UnitOutcome> {
+		match unit {
+			FundingClaimUnit::ChannelClose { input, .. } => close_unit_outcome(input, plan),
+			FundingClaimUnit::HtlcResolution { .. } => htlc_unit_outcome(plan),
+		}
+	}
+
+	#[test]
+	fn p2wpkh_satisfaction_weight_is_111() {
+		assert_eq!(P2WPKH_SATISFACTION_WEIGHT, 111);
+	}
+
+	#[test]
+	fn funding_needed_plain_close_default_vs_tight_cap_dead_zone() {
+		let input = ChannelCloseInput {
+			channel_type: ChannelTypeFeatures::anchors_zero_fee_commitments(),
+			anchor_outpoint: outpoint(0x10, 0),
+			anchor_value_sat: 0,
+			commitment_weight_wu: 724,
+			commitment_fee_sat: 0,
+			has_any_pending_htlcs: false,
+			claimed_inbound_htlc_count: 0,
+			claimed_inbound_htlc_msat_sum: 0,
+		};
+		let estimates = FeeEstimates::floored(253, 253, 253);
+		let unit = FundingClaimUnit::ChannelClose {
+			input: input.clone(),
+			conflicting_rounds: Vec::new(),
+			eligible: PlannerCoins::default(),
+			current_tip: 100,
+		};
+		let open_claims = HashMap::new();
+
+		let default_need = plan_close_bump_funding_needed(
+			&[unit],
+			&open_claims,
+			&[],
+			&[],
+			estimates,
+			CloseBumpConfig::default(),
+			p2wpkh_change(),
+			0,
+			|_, _, _, _, _| PlannerCoins::default(),
+		)
+		.unwrap();
+		assert!(default_need.min_sat > MIN_DEPOSIT_DUST_SAT);
+		assert_eq!(default_need.recommended_sat, default_need.min_sat);
+
+		let tight_unit = FundingClaimUnit::ChannelClose {
+			input: input.clone(),
+			conflicting_rounds: Vec::new(),
+			eligible: PlannerCoins::default(),
+			current_tip: 100,
+		};
+		let tight_cfg = CloseBumpConfig {
+			max_fee_rate_sat_per_kwu: Some(253),
+			allow_above_limit_for_claimed_htlcs: false,
+		};
+		let tight_need = plan_close_bump_funding_needed(
+			&[tight_unit],
+			&open_claims,
+			&[],
+			&[],
+			estimates,
+			tight_cfg,
+			p2wpkh_change(),
+			0,
+			|_, _, _, _, _| PlannerCoins::default(),
+		)
+		.unwrap();
+		assert!(
+			tight_need.min_sat > MIN_DEPOSIT_DUST_SAT,
+			"expected tight cap to skip no-change dead zone, got {:?}",
+			tight_need
+		);
+		let check_coins = PlannerCoins {
+			tier1: vec![coin_p2wpkh(0x20, 0, tight_need.min_sat)],
+			..PlannerCoins::default()
+		};
+		let plan = plan_channel_close(
+			&input,
+			&[],
+			&[],
+			&[],
+			&check_coins,
+			estimates,
+			tight_cfg,
+			p2wpkh_change(),
+			&HashMap::new(),
+			100,
+		);
+		assert!(plan_has_build(&plan), "depositing min_sat must build, got {:?}", plan.actions);
+	}
+
+	#[test]
+	fn funding_needed_claimed_inbound_htlcs_holds_claim_reserve() {
+		let input = ChannelCloseInput {
+			channel_type: ChannelTypeFeatures::anchors_zero_fee_commitments(),
+			anchor_outpoint: outpoint(0x11, 0),
+			anchor_value_sat: 0,
+			commitment_weight_wu: 724 + 172,
+			commitment_fee_sat: 0,
+			has_any_pending_htlcs: true,
+			claimed_inbound_htlc_count: 1,
+			claimed_inbound_htlc_msat_sum: 100_000_000,
+		};
+		let estimates = FeeEstimates::floored(1_000, 1_000, 253);
+		let unit = FundingClaimUnit::ChannelClose {
+			input: input.clone(),
+			conflicting_rounds: Vec::new(),
+			eligible: PlannerCoins::default(),
+			current_tip: 100,
+		};
+		let need = plan_close_bump_funding_needed(
+			&[unit],
+			&HashMap::new(),
+			&[],
+			&[],
+			estimates,
+			CloseBumpConfig::default(),
+			p2wpkh_change(),
+			0,
+			|_, _, _, _, _| PlannerCoins::default(),
+		)
+		.unwrap();
+		assert!(need.recommended_sat > need.min_sat);
+		let rec_coins = PlannerCoins {
+			tier1: vec![coin_p2wpkh(0x21, 0, need.recommended_sat)],
+			..PlannerCoins::default()
+		};
+		let rec_plan = plan_channel_close(
+			&input,
+			&[],
+			&[],
+			&[],
+			&rec_coins,
+			estimates,
+			CloseBumpConfig::default(),
+			p2wpkh_change(),
+			&HashMap::new(),
+			100,
+		);
+		let outcome = close_unit_outcome(&input, &rec_plan).unwrap();
+		assert!(outcome.claim_reserve_held);
+		assert_eq!(outcome.rate_kwu, 1_000);
+	}
+
+	#[test]
+	fn funding_needed_keyed_anchor_and_uneconomic_htlc_return_none() {
+		let keyed = FundingClaimUnit::ChannelClose {
+			input: ChannelCloseInput {
+				channel_type: ChannelTypeFeatures::anchors_zero_htlc_fee_and_dependencies(),
+				anchor_outpoint: outpoint(0x12, 0),
+				anchor_value_sat: 330,
+				commitment_weight_wu: 1124,
+				commitment_fee_sat: 285,
+				has_any_pending_htlcs: false,
+				claimed_inbound_htlc_count: 0,
+				claimed_inbound_htlc_msat_sum: 0,
+			},
+			conflicting_rounds: Vec::new(),
+			eligible: PlannerCoins::default(),
+			current_tip: 100,
+		};
+		assert_eq!(
+			plan_close_bump_funding_needed(
+				&[keyed],
+				&HashMap::new(),
+				&[],
+				&[],
+				FeeEstimates::floored(500, 500, 253),
+				CloseBumpConfig::default(),
+				p2wpkh_change(),
+				0,
+				|_, _, _, _, _| PlannerCoins::default(),
+			),
+			None
+		);
+
+		let tiny_htlc = FundingClaimUnit::HtlcResolution {
+			input: HtlcResolutionInput {
+				channel_id: ChannelId([1; 32]),
+				channel_type: ChannelTypeFeatures::anchors_zero_fee_commitments(),
+				candidates: vec![make_htlc_candidate(0, 0x13, 0, 100_000, 200, true)],
+				commitment_htlc_count: 1,
+			},
+			unit_id: 0,
+			current_tip: 100,
+		};
+		assert_eq!(
+			plan_close_bump_funding_needed(
+				&[tiny_htlc],
+				&HashMap::new(),
+				&[],
+				&[],
+				FeeEstimates::floored(500, 500, 253),
+				CloseBumpConfig::default(),
+				p2wpkh_change(),
+				0,
+				|_, _, _, _, _| PlannerCoins::default(),
+			),
+			None
+		);
+	}
+
+	#[test]
+	fn funding_needed_partly_covered_1_of_5_htlc_batch_reports_remaining_four() {
+		let ch = ChannelId([5; 32]);
+		let ch_type = ChannelTypeFeatures::anchors_zero_fee_commitments();
+		let candidates: Vec<HtlcCandidate> =
+			(0..5).map(|i| make_htlc_candidate(i, 0x30, i as u32, 50_000_000, 200, true)).collect();
+		let mut open_claims = HashMap::new();
+		for c in &candidates {
+			open_claims.insert(
+				c.outpoint,
+				(
+					ch,
+					OpenBumpClaim {
+						claim_id: Some(ClaimId([0xaa; 32])),
+						outpoint: c.outpoint,
+						kind: OpenBumpClaimKind::HolderHtlc {
+							has_preimage: true,
+							cltv_expiry: 200,
+							amount_sat: 50_000,
+						},
+						confirmed_spend: None,
+					},
+				),
+			);
+		}
+		let covered_op = candidates[0].outpoint;
+		let wallet_in = outpoint(0x40, 0);
+		let live = LiveBumpTx {
+			txid: Txid::from_byte_array([0x50; 32]),
+			tx: dummy_tx(&[covered_op], &[wallet_in], 1),
+			wallet_inputs: vec![wallet_in],
+			non_wallet_inputs: vec![covered_op],
+			fee_sat: 500,
+			weight_wu: 1000,
+			rate_kwu: 500,
+			child_rate_kwu: 500,
+		};
+		let unit = FundingClaimUnit::HtlcResolution {
+			input: HtlcResolutionInput {
+				channel_id: ch,
+				channel_type: ch_type.clone(),
+				candidates: candidates.clone(),
+				commitment_htlc_count: 5,
+			},
+			unit_id: 0,
+			current_tip: 100,
+		};
+		let estimates = FeeEstimates::floored(500, 500, 253);
+		let need = plan_close_bump_funding_needed(
+			&[unit],
+			&open_claims,
+			&[live.clone()],
+			&[],
+			estimates,
+			CloseBumpConfig::default(),
+			p2wpkh_change(),
+			0,
+			|_, _, _, _, _| PlannerCoins::default(),
+		)
+		.expect("4 uncovered HTLCs in a 1-of-5 covered batch must report funding needed");
+
+		let uncovered_only = HtlcResolutionInput {
+			channel_id: ch,
+			channel_type: ch_type,
+			candidates: candidates[1..].to_vec(),
+			commitment_htlc_count: 5,
+		};
+		let rec_coins = PlannerCoins {
+			tier1: vec![coin_p2wpkh(0x60, 0, need.recommended_sat)],
+			..PlannerCoins::default()
+		};
+		let plan = plan_htlc_resolution(
+			&uncovered_only,
+			&open_claims,
+			&[live],
+			&[],
+			estimates,
+			CloseBumpConfig::default(),
+			p2wpkh_change(),
+			&HashMap::new(),
+			100,
+			|_, _, _, _, _| rec_coins.clone(),
+		);
+		let outcome = htlc_unit_outcome(&plan).unwrap();
+		assert_eq!(outcome.htlcs_covered, 4);
+		assert_eq!(outcome.rate_kwu, 500);
+		assert!(outcome.claim_reserve_held);
+	}
+
+	#[test]
+	fn funding_needed_multi_claim_does_not_double_count_existing_coin() {
+		let small_coin = coin_p2wpkh(0x70, 0, 1_500);
+		let eligible = PlannerCoins { tier1: vec![small_coin], ..PlannerCoins::default() };
+		let unit1 = FundingClaimUnit::ChannelClose {
+			input: ChannelCloseInput {
+				channel_type: ChannelTypeFeatures::anchors_zero_fee_commitments(),
+				anchor_outpoint: outpoint(0x71, 0),
+				anchor_value_sat: 0,
+				commitment_weight_wu: 724,
+				commitment_fee_sat: 0,
+				has_any_pending_htlcs: false,
+				claimed_inbound_htlc_count: 0,
+				claimed_inbound_htlc_msat_sum: 0,
+			},
+			conflicting_rounds: Vec::new(),
+			eligible: eligible.clone(),
+			current_tip: 100,
+		};
+		let unit2 = FundingClaimUnit::ChannelClose {
+			input: ChannelCloseInput {
+				channel_type: ChannelTypeFeatures::anchors_zero_fee_commitments(),
+				anchor_outpoint: outpoint(0x72, 0),
+				anchor_value_sat: 0,
+				commitment_weight_wu: 724,
+				commitment_fee_sat: 0,
+				has_any_pending_htlcs: false,
+				claimed_inbound_htlc_count: 0,
+				claimed_inbound_htlc_msat_sum: 0,
+			},
+			conflicting_rounds: Vec::new(),
+			eligible,
+			current_tip: 100,
+		};
+		let need = plan_close_bump_funding_needed(
+			&[unit1, unit2],
+			&HashMap::new(),
+			&[],
+			&[],
+			FeeEstimates::floored(253, 253, 253),
+			CloseBumpConfig::default(),
+			p2wpkh_change(),
+			0,
+			|_, _, _, _, _| PlannerCoins::default(),
+		);
+		assert!(need.is_some(), "second close must not reuse coin consumed by first close");
+	}
+
+	#[test]
+	fn funding_needed_skips_non_contiguous_no_change_windows() {
+		let change = p2wpkh_change();
+
+		let ch = ChannelId([0x99; 32]);
+		let ch_type = ChannelTypeFeatures::anchors_zero_fee_commitments();
+		let htlc_amounts = [1_489u64, 1_153, 769];
+		let candidates: Vec<HtlcCandidate> = htlc_amounts
+			.iter()
+			.enumerate()
+			.map(|(i, &sat)| make_htlc_candidate(i, 0xa1, i as u32, sat * 1000, 100, true))
+			.collect();
+		let mut open_claims = HashMap::new();
+		for (c, &sat) in candidates.iter().zip(&htlc_amounts) {
+			open_claims.insert(
+				c.outpoint,
+				(
+					ch,
+					OpenBumpClaim {
+						claim_id: Some(ClaimId([0xa2; 32])),
+						outpoint: c.outpoint,
+						kind: OpenBumpClaimKind::HolderHtlc {
+							has_preimage: true,
+							cltv_expiry: 100,
+							amount_sat: sat,
+						},
+						confirmed_spend: None,
+					},
+				),
+			);
+		}
+		let htlc_unit = FundingClaimUnit::HtlcResolution {
+			input: HtlcResolutionInput {
+				channel_id: ch,
+				channel_type: ch_type.clone(),
+				candidates,
+				commitment_htlc_count: 3,
+			},
+			unit_id: 0,
+			current_tip: 100,
+		};
+		let htlc_est = FeeEstimates::floored(482, 482, 338);
+		let htlc_need = plan_close_bump_funding_needed(
+			std::slice::from_ref(&htlc_unit),
+			&open_claims,
+			&[],
+			&[],
+			htlc_est,
+			CloseBumpConfig::default(),
+			change,
+			0,
+			|_, _, _, _, _| PlannerCoins::default(),
+		)
+		.expect("small preimage HTLCs with zero coins need funding");
+		for offset in [0u64, 1, 10, 100, 1_000, 10_000] {
+			let plan = single_unit_eval(
+				&htlc_unit,
+				&open_claims,
+				&[],
+				htlc_est,
+				CloseBumpConfig::default(),
+				change,
+				&PlannerCoins::default(),
+				Some(htlc_need.min_sat + offset),
+			);
+			assert!(
+				plan_has_build(&plan),
+				"min_sat + {offset} ({}) did not build: {:?}",
+				htlc_need.min_sat + offset,
+				plan.actions
+			);
+		}
+
+		let close_eligible =
+			PlannerCoins { tier1: vec![coin_p2wpkh(0xa3, 0, 350)], ..PlannerCoins::default() };
+		let close_unit = FundingClaimUnit::ChannelClose {
+			input: ChannelCloseInput {
+				channel_type: ch_type,
+				anchor_outpoint: outpoint(0xa4, 0),
+				anchor_value_sat: 0,
+				commitment_weight_wu: 724 + 172 * 6,
+				commitment_fee_sat: 0,
+				has_any_pending_htlcs: true,
+				claimed_inbound_htlc_count: 0,
+				claimed_inbound_htlc_msat_sum: 0,
+			},
+			conflicting_rounds: Vec::new(),
+			eligible: close_eligible.clone(),
+			current_tip: 100,
+		};
+		let close_cfg = CloseBumpConfig {
+			max_fee_rate_sat_per_kwu: Some(268),
+			allow_above_limit_for_claimed_htlcs: false,
+		};
+		let close_est = FeeEstimates::floored(268, 268, 253);
+		let close_need = plan_close_bump_funding_needed(
+			std::slice::from_ref(&close_unit),
+			&HashMap::new(),
+			&[],
+			&[],
+			close_est,
+			close_cfg,
+			change,
+			0,
+			|_, _, _, _, _| PlannerCoins::default(),
+		)
+		.expect("zero-fee close with 6 HTLCs and one 350 sat coin under 268 cap needs funding");
+		for offset in [0u64, 1, 10, 100, 1_000, 10_000] {
+			let plan = single_unit_eval(
+				&close_unit,
+				&HashMap::new(),
+				&[],
+				close_est,
+				close_cfg,
+				change,
+				&close_eligible,
+				Some(close_need.min_sat + offset),
+			);
+			assert!(
+				plan_has_build(&plan),
+				"close min_sat + {offset} ({}) did not build: {:?}",
+				close_need.min_sat + offset,
+				plan.actions
+			);
+		}
+
+		let timeout_ch = ChannelId([0x9a; 32]);
+		let timeout_amounts = [2_240u64, 1_754, 622, 285];
+		let timeout_candidates: Vec<HtlcCandidate> = timeout_amounts
+			.iter()
+			.enumerate()
+			.map(|(i, &sat)| make_htlc_candidate(i, 0xa5, i as u32, sat * 1000, 100, false))
+			.collect();
+		let mut timeout_claims = HashMap::new();
+		for (c, &sat) in timeout_candidates.iter().zip(&timeout_amounts) {
+			timeout_claims.insert(
+				c.outpoint,
+				(
+					timeout_ch,
+					OpenBumpClaim {
+						claim_id: Some(ClaimId([0xa6; 32])),
+						outpoint: c.outpoint,
+						kind: OpenBumpClaimKind::HolderHtlc {
+							has_preimage: false,
+							cltv_expiry: 100,
+							amount_sat: sat,
+						},
+						confirmed_spend: None,
+					},
+				),
+			);
+		}
+		let timeout_unit = FundingClaimUnit::HtlcResolution {
+			input: HtlcResolutionInput {
+				channel_id: timeout_ch,
+				channel_type: ChannelTypeFeatures::anchors_zero_fee_commitments(),
+				candidates: timeout_candidates,
+				commitment_htlc_count: 4,
+			},
+			unit_id: 0,
+			current_tip: 100,
+		};
+		let timeout_est = FeeEstimates::floored(1_913, 1_913, 1_747);
+		let timeout_need = plan_close_bump_funding_needed(
+			std::slice::from_ref(&timeout_unit),
+			&timeout_claims,
+			&[],
+			&[],
+			timeout_est,
+			CloseBumpConfig::default(),
+			change,
+			0,
+			|_, _, _, _, _| PlannerCoins::default(),
+		)
+		.expect("mixed timeout HTLCs need funding");
+		let timeout_probe = single_unit_eval(
+			&timeout_unit,
+			&timeout_claims,
+			&[],
+			timeout_est,
+			CloseBumpConfig::default(),
+			change,
+			&PlannerCoins::default(),
+			Some(MAX_PROBE_SAT),
+		);
+		let timeout_target = unit_outcome_for(&timeout_unit, &timeout_probe).unwrap();
+		for deposit in [
+			timeout_need.recommended_sat,
+			4_889,
+			timeout_need.recommended_sat + 200,
+			timeout_need.recommended_sat + 1_000,
+		] {
+			let plan = single_unit_eval(
+				&timeout_unit,
+				&timeout_claims,
+				&[],
+				timeout_est,
+				CloseBumpConfig::default(),
+				change,
+				&PlannerCoins::default(),
+				Some(deposit),
+			);
+			let actual = unit_outcome_for(&timeout_unit, &plan);
+			assert!(
+				actual.is_some_and(|o| o.meets_target(timeout_target, timeout_est.low_kwu)),
+				"deposit={deposit} gave {actual:?}, target {timeout_target:?}"
+			);
+		}
+	}
+
+	mod funding_proptests {
+		use proptest::prelude::*;
+
+		use super::*;
+
+		proptest! {
+			#![proptest_config(ProptestConfig::with_cases(128))]
+
+			#[test]
+			fn close_unit_funding_matches_real_planner(
+				h in 0usize..=20,
+				anchor in 0u64..=240,
+				claimed in 0usize..=5,
+				keyed in any::<bool>(),
+				urgent in 253u32..=2_500,
+				output in 253u32..=2_000,
+				low in 253u32..=1_500,
+				cap_opt in prop_oneof![Just(None), (253u32..=2_000).prop_map(Some)],
+				allow_above in any::<bool>(),
+				existing_vals in prop::collection::vec(200u64..=10_000, 0..=3),
+			) {
+				let channel_type = if keyed {
+					ChannelTypeFeatures::anchors_zero_htlc_fee_and_dependencies()
+				} else {
+					ChannelTypeFeatures::anchors_zero_fee_commitments()
+				};
+				let commitment_weight_wu = 724 + 172 * h as u64;
+				let commitment_fee_sat = if keyed { fee_for_weight(253, commitment_weight_wu) } else { 0 };
+				let input = ChannelCloseInput {
+					channel_type,
+					anchor_outpoint: outpoint(0x80, 0),
+					anchor_value_sat: anchor,
+					commitment_weight_wu,
+					commitment_fee_sat,
+					has_any_pending_htlcs: h > 0 || claimed > 0,
+					claimed_inbound_htlc_count: claimed,
+					claimed_inbound_htlc_msat_sum: (claimed as u64) * 50_000_000,
+				};
+				let eligible = PlannerCoins {
+					tier1: existing_vals
+						.into_iter()
+						.enumerate()
+						.map(|(i, v)| coin_p2wpkh(0x81, i as u32, v))
+						.collect(),
+					..PlannerCoins::default()
+				};
+				let estimates = FeeEstimates::floored(urgent, output.min(urgent), low.min(output).min(urgent));
+				let config = CloseBumpConfig {
+					max_fee_rate_sat_per_kwu: cap_opt,
+					allow_above_limit_for_claimed_htlcs: allow_above,
+				};
+				let unit = FundingClaimUnit::ChannelClose {
+					input,
+					conflicting_rounds: Vec::new(),
+					eligible: eligible.clone(),
+					current_tip: 100,
+				};
+				let open_claims = HashMap::new();
+				let change = p2wpkh_change();
+
+				let need = plan_close_bump_funding_needed(
+					std::slice::from_ref(&unit),
+					&open_claims,
+					&[],
+					&[],
+					estimates,
+					config,
+					change,
+					0,
+					|_, _, _, _, _| PlannerCoins::default(),
+				);
+				let base = single_unit_eval(&unit, &open_claims, &[], estimates, config, change, &eligible, None);
+				let probe = single_unit_eval(&unit, &open_claims, &[], estimates, config, change, &eligible, Some(MAX_PROBE_SAT));
+				let target = unit_outcome_for(&unit, &probe);
+
+				prop_assert_eq!(need.is_none(), !base.actions.is_empty() || target.is_none());
+
+				if let Some(need) = need {
+					for offset in [0u64, 1, 10, 100, 1_000, 10_000] {
+						let at_min = single_unit_eval(&unit, &open_claims, &[], estimates, config, change, &eligible, Some(need.min_sat + offset));
+						prop_assert!(plan_has_build(&at_min), "min_sat+{offset}={} did not build: {:?}", need.min_sat + offset, at_min.actions);
+					}
+
+					let target = target.unwrap();
+					for offset in [0u64, 1, 10, 100, 1_000, 10_000] {
+						let at_rec = single_unit_eval(&unit, &open_claims, &[], estimates, config, change, &eligible, Some(need.recommended_sat + offset));
+						let actual = unit_outcome_for(&unit, &at_rec);
+						prop_assert!(
+							actual.is_some_and(|o| o.meets_target(target, estimates.low_kwu)),
+							"recommended_sat+{offset}={} gave {:?}, target {:?}",
+							need.recommended_sat + offset,
+							actual,
+							target
+						);
+					}
+				}
+			}
+
+			#[test]
+			fn htlc_unit_funding_matches_real_planner(
+				amounts in prop::collection::vec(prop_oneof![250u64..=3_000, 500u64..=100_000], 1..=5),
+				covered_first in any::<bool>(),
+				has_preimage in any::<bool>(),
+				urgent in 253u32..=2_500,
+				output in 253u32..=2_000,
+				low in 253u32..=1_500,
+				cap_opt in prop_oneof![Just(None), (253u32..=2_000).prop_map(Some)],
+				allow_above in any::<bool>(),
+				existing_vals in prop::collection::vec(200u64..=5_000, 0..=2),
+			) {
+				let count = amounts.len();
+				let ch = ChannelId([9; 32]);
+				let ch_type = ChannelTypeFeatures::anchors_zero_fee_commitments();
+				let candidates: Vec<HtlcCandidate> = amounts
+					.iter()
+					.enumerate()
+					.map(|(i, &amt)| make_htlc_candidate(i, 0x90, i as u32, amt * 1000, 100, has_preimage))
+					.collect();
+				let mut open_claims = HashMap::new();
+				for (c, &amt) in candidates.iter().zip(&amounts) {
+					open_claims.insert(
+						c.outpoint,
+						(
+							ch,
+							OpenBumpClaim {
+								claim_id: Some(ClaimId([0xbb; 32])),
+								outpoint: c.outpoint,
+								kind: OpenBumpClaimKind::HolderHtlc {
+									has_preimage,
+									cltv_expiry: 100,
+									amount_sat: amt,
+								},
+								confirmed_spend: None,
+							},
+						),
+					);
+				}
+				let active_live = if covered_first && count > 1 {
+					let wallet_in = outpoint(0x95, 0);
+					vec![LiveBumpTx {
+						txid: Txid::from_byte_array([0x96; 32]),
+						tx: dummy_tx(&[candidates[0].outpoint], &[wallet_in], 1),
+						wallet_inputs: vec![wallet_in],
+						non_wallet_inputs: vec![candidates[0].outpoint],
+						fee_sat: 400,
+						weight_wu: 1000,
+						rate_kwu: 400,
+						child_rate_kwu: 400,
+					}]
+				} else {
+					Vec::new()
+				};
+				let eligible = PlannerCoins {
+					tier1: existing_vals
+						.into_iter()
+						.enumerate()
+						.map(|(i, v)| coin_p2wpkh(0x91, i as u32, v))
+						.collect(),
+					..PlannerCoins::default()
+				};
+				let estimates = FeeEstimates::floored(urgent, output.min(urgent), low.min(output).min(urgent));
+				let config = CloseBumpConfig {
+					max_fee_rate_sat_per_kwu: cap_opt,
+					allow_above_limit_for_claimed_htlcs: allow_above,
+				};
+				let unit = FundingClaimUnit::HtlcResolution {
+					input: HtlcResolutionInput {
+						channel_id: ch,
+						channel_type: ch_type,
+						candidates,
+						commitment_htlc_count: count,
+					},
+					unit_id: 0,
+					current_tip: 100,
+				};
+				let change = p2wpkh_change();
+
+				let need = plan_close_bump_funding_needed(
+					std::slice::from_ref(&unit),
+					&open_claims,
+					&active_live,
+					&[],
+					estimates,
+					config,
+					change,
+					0,
+					|_, _, _, _, _| eligible.clone(),
+				);
+				let base = single_unit_eval(&unit, &open_claims, &active_live, estimates, config, change, &eligible, None);
+				let probe = single_unit_eval(&unit, &open_claims, &active_live, estimates, config, change, &eligible, Some(MAX_PROBE_SAT));
+				let target = unit_outcome_for(&unit, &probe);
+
+				prop_assert_eq!(need.is_none(), !base.actions.is_empty() || target.is_none());
+
+				if let Some(need) = need {
+					for offset in [0u64, 1, 10, 100, 1_000, 10_000] {
+						let at_min = single_unit_eval(&unit, &open_claims, &active_live, estimates, config, change, &eligible, Some(need.min_sat + offset));
+						prop_assert!(plan_has_build(&at_min), "min_sat+{offset}={} did not build: {:?}", need.min_sat + offset, at_min.actions);
+					}
+
+					let target = target.unwrap();
+					for offset in [0u64, 1, 10, 100, 1_000, 10_000] {
+						let at_rec = single_unit_eval(&unit, &open_claims, &active_live, estimates, config, change, &eligible, Some(need.recommended_sat + offset));
+						let actual = unit_outcome_for(&unit, &at_rec);
+						prop_assert!(
+							actual.is_some_and(|o| o.meets_target(target, estimates.low_kwu)),
+							"recommended_sat+{offset}={} gave {:?}, target {:?}",
+							need.recommended_sat + offset,
+							actual,
+							target
+						);
+					}
+				}
+			}
+		}
 	}
 }

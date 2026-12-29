@@ -4690,17 +4690,10 @@ pub(crate) mod tests {
 		let entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
 		let node = builder.build_with_store(entropy, InMemoryStore::new()).unwrap();
 
-		let close_bump = Arc::new(crate::wallet::close_bump::CloseBumpExecutor::new(
-			Arc::clone(&node.wallet),
-			Arc::clone(&node.tx_broadcaster),
-			Arc::clone(&node.keys_manager),
-			Arc::clone(&node.logger),
-			node.close_bump_config,
-		));
 		let event_handler = EventHandler::new(
 			Arc::clone(&node.event_queue),
 			Arc::clone(&node.wallet),
-			close_bump,
+			Arc::clone(&node.close_bump_executor),
 			Arc::clone(&node.channel_manager),
 			Arc::clone(&node.chain_monitor),
 			Arc::clone(&node.connection_manager),
@@ -6190,17 +6183,10 @@ pub(crate) mod tests {
 
 	/// An event handler over `node`'s own stores, as the node's background processor uses.
 	pub(crate) fn event_handler_for(node: &crate::Node) -> EventHandler<Arc<Logger>> {
-		let close_bump = Arc::new(crate::wallet::close_bump::CloseBumpExecutor::new(
-			Arc::clone(&node.wallet),
-			Arc::clone(&node.tx_broadcaster),
-			Arc::clone(&node.keys_manager),
-			Arc::clone(&node.logger),
-			node.close_bump_config,
-		));
 		EventHandler::new(
 			Arc::clone(&node.event_queue),
 			Arc::clone(&node.wallet),
-			close_bump,
+			Arc::clone(&node.close_bump_executor),
 			Arc::clone(&node.channel_manager),
 			Arc::clone(&node.chain_monitor),
 			Arc::clone(&node.connection_manager),

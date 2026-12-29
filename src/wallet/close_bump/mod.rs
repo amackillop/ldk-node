@@ -10,16 +10,19 @@
 
 mod planner;
 
-pub use planner::CloseBumpConfig;
 use planner::{
-	plan_channel_close as run_plan_channel_close, plan_htlc_resolution as run_plan_htlc_resolution,
-	BumpAction as PlannedAction, ChangeTemplate as PlannerChangeTemplate,
-	ChannelCloseInput as PlannerChannelCloseInput, ConflictingRound, DirectCommitmentReason,
-	FeeEstimates as PlannerFeeEstimates, HtlcCandidate as PlannerHtlcCandidate,
+	plan_channel_close as run_plan_channel_close,
+	plan_close_bump_funding_needed as run_plan_close_bump_funding_needed,
+	plan_htlc_resolution as run_plan_htlc_resolution, BumpAction as PlannedAction,
+	ChangeTemplate as PlannerChangeTemplate, ChannelCloseInput as PlannerChannelCloseInput,
+	ConflictingRound, DirectCommitmentReason, FeeEstimates as PlannerFeeEstimates,
+	FundingClaimUnit, HtlcCandidate as PlannerHtlcCandidate,
 	HtlcResolutionInput as PlannerHtlcResolutionInput, PlannerCoin as CoinForPlan,
 };
+pub use planner::{CloseBumpConfig, CloseBumpFundingNeeded};
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -579,9 +582,7 @@ pub(crate) fn eligible_bump_utxos(
 	let superseded_by_txid: HashMap<Txid, &LiveBumpTx> =
 		classification.superseded_live_bump_txs.iter().map(|sup| (sup.txid, sup)).collect();
 	let is_own = |live: &LiveBumpTx| {
-		live.non_wallet_inputs
-			.iter()
-			.all(|outpoint| query.allowed_own_outpoints.contains(outpoint))
+		live.non_wallet_inputs.iter().all(|outpoint| query.allowed_own_outpoints.contains(outpoint))
 	};
 	let is_preemptable_timeout = |live: &LiveBumpTx| {
 		query.preimage_channel_id.is_some_and(|this_channel| {
@@ -649,8 +650,7 @@ pub(crate) fn eligible_bump_utxos(
 			.collect();
 		let utxo = EligibleBumpUtxo { outpoint: output.outpoint, txout: output.txout };
 
-		if (live_spenders.is_empty()
-			&& canonical_superseded_spenders.iter().all(|sup| is_own(sup)))
+		if (live_spenders.is_empty() && canonical_superseded_spenders.iter().all(|sup| is_own(sup)))
 			|| (!live_spenders.is_empty() && live_spenders.iter().all(|live| is_own(live)))
 		{
 			tier1.push(utxo);
@@ -678,9 +678,7 @@ pub(crate) fn eligible_bump_utxos(
 	EligibleBumpUtxos { tier1, tier2, mandatory_inputs }
 }
 
-fn bump_self_role_facts(
-	tx: &Transaction, tx_type: &LdkTransactionType,
-) -> Option<ChannelTxFacts> {
+fn bump_self_role_facts(tx: &Transaction, tx_type: &LdkTransactionType) -> Option<ChannelTxFacts> {
 	let self_role = match tx_type {
 		LdkTransactionType::AnchorBump { counterparty_node_id, channel_id } => {
 			TransactionType::AnchorBump {
@@ -688,11 +686,9 @@ fn bump_self_role_facts(
 				channel_id: *channel_id,
 			}
 		},
-		LdkTransactionType::Claim { counterparty_node_id, channel_id } => {
-			TransactionType::Claim {
-				counterparty_node_id: *counterparty_node_id,
-				channel_id: *channel_id,
-			}
+		LdkTransactionType::Claim { counterparty_node_id, channel_id } => TransactionType::Claim {
+			counterparty_node_id: *counterparty_node_id,
+			channel_id: *channel_id,
 		},
 		_ => return None,
 	};
@@ -922,6 +918,162 @@ enum ExecutableAction {
 	},
 }
 
+// P2WSH output weight: 8-byte value, 1-byte length, 34-byte script_pubkey.
+const P2WSH_TXOUT_WEIGHT: u64 = (8 + 1 + 34) * 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum HtlcUnitKey {
+	ClaimId([u8; 32]),
+	OutPoint(OutPoint),
+}
+
+#[derive(Clone, Default)]
+struct CloseBumpInputCache {
+	/// Keyed by anchor outpoint; stores `(channel_id, funding_txo, input)`.
+	channel_closes: BTreeMap<OutPoint, (ChannelId, Option<OutPoint>, PlannerChannelCloseInput)>,
+	/// Keyed by `ClaimId.0` (`[u8; 32]`, since `ClaimId` derives `Hash`/`Eq` without `Ord`);
+	/// stores `(channel_id, funding_txo, input)`.
+	htlc_resolutions: BTreeMap<[u8; 32], (ChannelId, Option<OutPoint>, PlannerHtlcResolutionInput)>,
+	/// Conflicting unpromoted splice-round fees cached from `handle_event` so synchronous
+	/// `close_bump_status` never awaits.
+	recorded_round_fees: BTreeMap<ChannelId, BTreeMap<Txid, u64>>,
+}
+
+impl CloseBumpInputCache {
+	fn prune_for_open_claims(
+		&mut self, open_claims: &HashMap<OutPoint, (ChannelId, OpenBumpClaim)>,
+	) {
+		self.channel_closes.retain(|anchor_outpoint, _| open_claims.contains_key(anchor_outpoint));
+		self.htlc_resolutions.retain(|_, (_, _, input)| {
+			input.candidates.iter().any(|c| open_claims.contains_key(&c.outpoint))
+		});
+		let open_channels: HashSet<ChannelId> =
+			open_claims.values().map(|(channel_id, _)| *channel_id).collect();
+		self.recorded_round_fees.retain(|channel_id, _| open_channels.contains(channel_id));
+	}
+}
+
+fn change_template_for_wallet(wallet: &bdk_wallet::Wallet) -> PlannerChangeTemplate {
+	let change_spk_template =
+		wallet.peek_address(KeychainKind::Internal, 0).address.script_pubkey();
+	PlannerChangeTemplate {
+		output_weight_wu: TxOut { value: Amount::ZERO, script_pubkey: change_spk_template.clone() }
+			.weight()
+			.to_wu(),
+		dust_sat: change_spk_template.minimal_non_dust().to_sat(),
+	}
+}
+
+fn compute_conflicting_rounds(
+	wallet: &bdk_wallet::Wallet, closing_unpromoted_rounds: &HashSet<Txid>,
+	recorded_round_fees: &HashMap<Txid, u64>,
+) -> Vec<ConflictingRound> {
+	closing_unpromoted_rounds
+		.iter()
+		.filter_map(|round_txid| {
+			let tx = wallet.get_tx(*round_txid)?;
+			if tx.chain_position.is_confirmed() {
+				return None;
+			}
+			let fee_sat = wallet
+				.calculate_fee(&tx.tx_node.tx)
+				.ok()
+				.map(Amount::to_sat)
+				.or_else(|| recorded_round_fees.get(round_txid).copied())
+				.unwrap_or(0);
+			let rate_kwu = rate_from_budget(fee_sat, tx.tx_node.tx.weight().to_wu());
+			Some(ConflictingRound { fee_sat, rate_kwu })
+		})
+		.collect()
+}
+
+fn build_channel_close_input(
+	commitment_tx: &Transaction, commitment_tx_fee_satoshis: u64,
+	anchor_descriptor: &lightning::events::bump_transaction::AnchorDescriptor,
+	has_any_pending_htlcs: bool, close_claimed: Option<(usize, u64)>,
+) -> PlannerChannelCloseInput {
+	let (claimed_inbound_htlc_count, claimed_inbound_htlc_msat_sum) =
+		close_claimed.unwrap_or((0, 0));
+	PlannerChannelCloseInput {
+		channel_type: anchor_descriptor
+			.channel_derivation_parameters
+			.transaction_parameters
+			.channel_type_features
+			.clone(),
+		anchor_outpoint: anchor_descriptor.outpoint,
+		anchor_value_sat: anchor_descriptor.value.to_sat(),
+		commitment_weight_wu: commitment_tx.weight().to_wu(),
+		commitment_fee_sat: commitment_tx_fee_satoshis,
+		has_any_pending_htlcs,
+		claimed_inbound_htlc_count,
+		claimed_inbound_htlc_msat_sum,
+	}
+}
+
+fn build_htlc_resolution_input(
+	channel_id: ChannelId, htlc_descriptors: &[lightning::sign::HTLCDescriptor],
+	open_claims: &HashMap<OutPoint, (ChannelId, OpenBumpClaim)>,
+) -> PlannerHtlcResolutionInput {
+	let channel_type = htlc_descriptors[0]
+		.channel_derivation_parameters
+		.transaction_parameters
+		.channel_type_features
+		.clone();
+	let secp = bitcoin::secp256k1::Secp256k1::new();
+	let (success_witness_weight, timeout_witness_weight) = if channel_type
+		.supports_anchor_zero_fee_commitments()
+	{
+		(HTLC_SUCCESS_INPUT_P2A_ANCHOR_WITNESS_WEIGHT, HTLC_TIMEOUT_INPUT_P2A_ANCHOR_WITNESS_WEIGHT)
+	} else {
+		(
+			HTLC_SUCCESS_INPUT_KEYED_ANCHOR_WITNESS_WEIGHT,
+			HTLC_TIMEOUT_INPUT_KEYED_ANCHOR_WITNESS_WEIGHT,
+		)
+	};
+	let success_pair_weight = aggregated_htlc_success_input_output_pair_weight(&channel_type);
+	let timeout_pair_weight = aggregated_htlc_timeout_input_output_pair_weight(&channel_type);
+	let candidates: Vec<PlannerHtlcCandidate> = htlc_descriptors
+		.iter()
+		.enumerate()
+		.map(|(index, descriptor)| {
+			let has_preimage = descriptor.preimage.is_some();
+			let output = descriptor.tx_output(&secp);
+			PlannerHtlcCandidate {
+				index,
+				outpoint: descriptor.outpoint(),
+				amount_msat: descriptor.htlc.amount_msat,
+				cltv_expiry: descriptor.htlc.cltv_expiry,
+				has_preimage,
+				input_value_sat: descriptor.previous_utxo(&secp).value.to_sat(),
+				output_value_sat: output.value.to_sat(),
+				output_weight_wu: output.weight().to_wu(),
+				satisfaction_weight: EMPTY_SCRIPT_SIG_WEIGHT
+					+ if has_preimage { success_witness_weight } else { timeout_witness_weight },
+				pair_weight_wu: if has_preimage {
+					success_pair_weight
+				} else {
+					timeout_pair_weight
+				},
+			}
+		})
+		.collect();
+	let commitment_htlc_count = open_claims
+		.values()
+		.filter(|(ch, claim)| {
+			*ch == channel_id && matches!(claim.kind, OpenBumpClaimKind::HolderHtlc { .. })
+		})
+		.count()
+		.max(candidates.len());
+	PlannerHtlcResolutionInput { channel_id, channel_type, candidates, commitment_htlc_count }
+}
+
+struct MonitorCloseMeta {
+	tip: u32,
+	funding_txo: Option<OutPoint>,
+	channel_type: Option<ChannelTypeFeatures>,
+	counterparty: Option<bitcoin::secp256k1::PublicKey>,
+}
+
 /// Plans, atomically reserves inputs for, and executes `BumpTransactionEvent` actions.
 pub(crate) struct CloseBumpExecutor {
 	wallet: Arc<Wallet>,
@@ -931,6 +1083,7 @@ pub(crate) struct CloseBumpExecutor {
 	logger: Arc<Logger>,
 	config: CloseBumpConfig,
 	last_stepped_tip: Mutex<HashMap<OutPoint, u32>>,
+	last_inputs: Mutex<CloseBumpInputCache>,
 }
 
 impl CloseBumpExecutor {
@@ -954,6 +1107,7 @@ impl CloseBumpExecutor {
 			logger,
 			config,
 			last_stepped_tip: Mutex::new(HashMap::new()),
+			last_inputs: Mutex::new(CloseBumpInputCache::default()),
 		}
 	}
 
@@ -963,6 +1117,440 @@ impl CloseBumpExecutor {
 			fe.get_est_sat_per_1000_weight(LdkConfirmationTarget::UrgentOnChainSweep),
 			fe.get_est_sat_per_1000_weight(LdkConfirmationTarget::OutputSpendingFee),
 			fe.get_est_sat_per_1000_weight(LdkConfirmationTarget::ChannelCloseMinimum),
+		)
+	}
+
+	/// Read-only query returning confirmed on-chain funds needed before uncovered waiting close
+	/// or HTLC claim transactions can broadcast. Never mutates wallet state or prunes `last_inputs`.
+	pub(crate) fn close_bump_status(
+		&self, chain_monitor: &ChainMonitor, fallback_tip: u32,
+		trusted_peers_no_reserve: &[bitcoin::secp256k1::PublicKey],
+	) -> Option<CloseBumpFundingNeeded> {
+		let Ok(open_claims) = self.wallet.open_bump_claims_for_selection() else {
+			return None;
+		};
+		if open_claims.is_empty() {
+			return None;
+		}
+		let cache = self.last_inputs.lock().expect("lock").clone();
+
+		let mut channel_ids: BTreeSet<ChannelId> =
+			open_claims.values().map(|(channel_id, _)| *channel_id).collect();
+		channel_ids.extend(cache.channel_closes.values().map(|(channel_id, _, _)| *channel_id));
+		channel_ids.extend(cache.htlc_resolutions.values().map(|(channel_id, _, _)| *channel_id));
+
+		let mut monitor_meta: HashMap<ChannelId, MonitorCloseMeta> = HashMap::new();
+		for channel_id in &channel_ids {
+			let monitor = chain_monitor.get_monitor(*channel_id).ok();
+			monitor_meta.insert(
+				*channel_id,
+				MonitorCloseMeta {
+					tip: monitor.as_ref().map_or(fallback_tip, |m| m.current_best_block().height),
+					funding_txo: monitor
+						.as_ref()
+						.map(|m| m.get_funding_txo().into_bitcoin_outpoint()),
+					channel_type: monitor.as_ref().map(|m| m.channel_type_features()),
+					counterparty: monitor.as_ref().map(|m| m.get_counterparty_node_id()),
+				},
+			);
+		}
+
+		self.close_bump_status_with_meta(
+			&open_claims,
+			&cache,
+			&channel_ids,
+			&monitor_meta,
+			fallback_tip,
+			trusted_peers_no_reserve,
+		)
+	}
+
+	fn close_bump_status_with_meta(
+		&self, open_claims: &HashMap<OutPoint, (ChannelId, OpenBumpClaim)>,
+		cache: &CloseBumpInputCache, channel_ids: &BTreeSet<ChannelId>,
+		monitor_meta: &HashMap<ChannelId, MonitorCloseMeta>, fallback_tip: u32,
+		trusted_peers_no_reserve: &[bitcoin::secp256k1::PublicKey],
+	) -> Option<CloseBumpFundingNeeded> {
+		let mut lock_states: HashMap<Option<OutPoint>, (HashSet<OutPoint>, HashSet<Txid>)> =
+			HashMap::new();
+		let mut all_locked_excluded: HashSet<OutPoint> = HashSet::new();
+		let mut needed_funding_txos: Vec<Option<OutPoint>> = Vec::new();
+		for &channel_id in channel_ids {
+			needed_funding_txos.push(monitor_meta.get(&channel_id).and_then(|m| m.funding_txo));
+		}
+		for (_, funding_txo, _) in cache.channel_closes.values() {
+			needed_funding_txos.push(*funding_txo);
+		}
+		for (_, funding_txo, _) in cache.htlc_resolutions.values() {
+			needed_funding_txos.push(*funding_txo);
+		}
+		for funding_txo in needed_funding_txos {
+			if lock_states.contains_key(&funding_txo) {
+				continue;
+			}
+			let state = self.wallet.bump_lock_state(funding_txo)?;
+			all_locked_excluded.extend(state.0.iter().copied());
+			lock_states.insert(funding_txo, state);
+		}
+
+		let estimates = self.current_fee_estimates();
+		let locked_wallet = self.wallet.inner.lock().expect("lock");
+		let change_template = change_template_for_wallet(&locked_wallet);
+
+		let mut commitment_packages = HashMap::new();
+		for (anchor_outpoint, (_, _, input)) in &cache.channel_closes {
+			if open_claims.contains_key(anchor_outpoint) {
+				commitment_packages.insert(
+					anchor_outpoint.txid,
+					CommitmentPackage {
+						weight_wu: input.commitment_weight_wu,
+						fee_sat: input.commitment_fee_sat,
+					},
+				);
+			}
+		}
+		let classification = classify_bump_txs(&locked_wallet, open_claims, &commitment_packages);
+		let canonical_superseded: Vec<LiveBumpTx> = classification
+			.superseded_live_bump_txs
+			.iter()
+			.filter(|live| {
+				locked_wallet.get_tx(live.txid).is_some_and(|tx| !tx.chain_position.is_confirmed())
+			})
+			.cloned()
+			.collect();
+		let active_live_txids: HashSet<Txid> =
+			classification.active_live_bump_txs.iter().map(|live| live.txid).collect();
+		let superseded_live_txids: HashSet<Txid> =
+			classification.superseded_live_bump_txs.iter().map(|live| live.txid).collect();
+		let active_live_non_wallet: HashSet<OutPoint> = classification
+			.active_live_bump_txs
+			.iter()
+			.flat_map(|live| live.non_wallet_inputs.iter().copied())
+			.collect();
+
+		let unconfirmed_coins_sat: u64 = locked_wallet
+			.list_unspent()
+			.filter(|output| {
+				!output.chain_position.is_confirmed()
+					&& !locked_wallet.is_outpoint_locked(output.outpoint)
+					&& !classification.dead_bump_txids.contains(&output.outpoint.txid)
+					&& !active_live_txids.contains(&output.outpoint.txid)
+					&& !superseded_live_txids.contains(&output.outpoint.txid)
+					&& !all_locked_excluded.contains(&output.outpoint)
+			})
+			.map(|output| output.txout.value.to_sat())
+			.fold(0u64, u64::saturating_add);
+
+		let mut channel_htlc_counts: HashMap<ChannelId, usize> = HashMap::new();
+		for (channel_id, claim) in open_claims.values() {
+			if matches!(claim.kind, OpenBumpClaimKind::HolderHtlc { .. }) {
+				*channel_htlc_counts.entry(*channel_id).or_insert(0) += 1;
+			}
+		}
+
+		let mut units: Vec<FundingClaimUnit> = Vec::new();
+		let mut unit_lock_context: Vec<(ChannelId, Option<OutPoint>)> = Vec::new();
+		let empty_rounds: HashSet<Txid> = HashSet::new();
+		let empty_excluded: HashSet<OutPoint> = HashSet::new();
+
+		let mut uncovered_anchors: Vec<(OutPoint, ChannelId, u64)> = open_claims
+			.iter()
+			.filter_map(|(outpoint, (channel_id, claim))| {
+				if claim.confirmed_spend.is_some()
+					|| active_live_non_wallet.contains(outpoint)
+					|| monitor_meta
+						.get(channel_id)
+						.and_then(|m| m.counterparty.as_ref())
+						.is_some_and(|pk| trusted_peers_no_reserve.contains(pk))
+				{
+					return None;
+				}
+				match claim.kind {
+					OpenBumpClaimKind::ChannelCloseAnchor { amount_sat } => {
+						Some((*outpoint, *channel_id, amount_sat))
+					},
+					OpenBumpClaimKind::HolderHtlc { .. } => None,
+				}
+			})
+			.collect();
+		uncovered_anchors.sort_by_key(|(outpoint, _, _)| *outpoint);
+
+		for (anchor_outpoint, channel_id, amount_sat) in uncovered_anchors {
+			let mon_funding = monitor_meta.get(&channel_id).and_then(|m| m.funding_txo);
+			let (funding_txo, input) = if let Some((_, cached_funding_txo, cached_input)) =
+				cache.channel_closes.get(&anchor_outpoint)
+			{
+				(cached_funding_txo.or(mon_funding), cached_input.clone())
+			} else {
+				let open_htlc_count = channel_htlc_counts.get(&channel_id).copied().unwrap_or(0);
+				let channel_type = monitor_meta
+					.get(&channel_id)
+					.and_then(|m| m.channel_type.clone())
+					.unwrap_or_else(ChannelTypeFeatures::anchors_zero_fee_commitments);
+				let fallback_input = PlannerChannelCloseInput {
+					channel_type,
+					anchor_outpoint,
+					anchor_value_sat: amount_sat,
+					commitment_weight_wu: COMMITMENT_BASE_WEIGHT
+						+ COMMITMENT_HTLC_WEIGHT * open_htlc_count as u64,
+					commitment_fee_sat: 0,
+					has_any_pending_htlcs: open_htlc_count > 0,
+					claimed_inbound_htlc_count: 0,
+					claimed_inbound_htlc_msat_sum: 0,
+				};
+				(mon_funding, fallback_input)
+			};
+			let (locked_excluded, closing_unpromoted_rounds) = lock_states
+				.get(&funding_txo)
+				.map(|(ex, rnd)| (ex, rnd))
+				.unwrap_or((&empty_excluded, &empty_rounds));
+			let recorded_fees: HashMap<Txid, u64> = cache
+				.recorded_round_fees
+				.get(&channel_id)
+				.map(|m| m.iter().map(|(&k, &v)| (k, v)).collect())
+				.unwrap_or_default();
+			let conflicting_rounds = compute_conflicting_rounds(
+				&locked_wallet,
+				closing_unpromoted_rounds,
+				&recorded_fees,
+			);
+			let allowed_own: HashSet<OutPoint> = std::iter::once(anchor_outpoint).collect();
+			let empty_set = HashSet::new();
+			let eligible_raw = eligible_bump_utxos(
+				&locked_wallet,
+				open_claims,
+				&classification,
+				&BumpEligibilityQuery {
+					locked_excluded,
+					closing_unpromoted_round_txids: closing_unpromoted_rounds,
+					event_used_coins: &empty_set,
+					allowed_own_outpoints: &allowed_own,
+					preimage_channel_id: None,
+					rep_wallet_inputs: &empty_set,
+				},
+			);
+			let eligible = planner_coins_from_eligible(&locked_wallet, eligible_raw);
+			let current_tip = monitor_meta.get(&channel_id).map_or(fallback_tip, |m| m.tip);
+			units.push(FundingClaimUnit::ChannelClose {
+				input,
+				conflicting_rounds,
+				eligible,
+				current_tip,
+			});
+		}
+
+		let mut htlc_units: BTreeMap<
+			(ChannelId, HtlcUnitKey),
+			(Option<OutPoint>, PlannerHtlcResolutionInput),
+		> = BTreeMap::new();
+		let mut cached_htlc_outpoints: HashSet<OutPoint> = HashSet::new();
+		for (&claim_id_bytes, (channel_id, funding_txo, cached_input)) in &cache.htlc_resolutions {
+			let current_tip = monitor_meta.get(channel_id).map_or(fallback_tip, |m| m.tip);
+			let candidates: Vec<PlannerHtlcCandidate> = cached_input
+				.candidates
+				.iter()
+				.filter(|c| {
+					let matches_claim = open_claims.get(&c.outpoint).is_some_and(|(_, claim)| {
+						claim.confirmed_spend.is_none()
+							&& claim.claim_id.is_none_or(|id| id.0 == claim_id_bytes)
+					});
+					if matches_claim {
+						cached_htlc_outpoints.insert(c.outpoint);
+					}
+					matches_claim
+						&& !active_live_non_wallet.contains(&c.outpoint)
+						&& (c.has_preimage || c.cltv_expiry <= current_tip)
+				})
+				.cloned()
+				.collect();
+			if candidates.is_empty() {
+				continue;
+			}
+			let full_count = channel_htlc_counts
+				.get(channel_id)
+				.copied()
+				.unwrap_or(0)
+				.max(cached_input.commitment_htlc_count);
+			let input = PlannerHtlcResolutionInput {
+				channel_id: *channel_id,
+				channel_type: cached_input.channel_type.clone(),
+				candidates,
+				commitment_htlc_count: full_count,
+			};
+			let mon_funding = monitor_meta.get(channel_id).and_then(|m| m.funding_txo);
+			htlc_units.insert(
+				(*channel_id, HtlcUnitKey::ClaimId(claim_id_bytes)),
+				(funding_txo.or(mon_funding), input),
+			);
+		}
+
+		let mut fallback_groups: BTreeMap<(ChannelId, HtlcUnitKey), Vec<PlannerHtlcCandidate>> =
+			BTreeMap::new();
+		for (outpoint, (channel_id, claim)) in open_claims {
+			if cached_htlc_outpoints.contains(outpoint)
+				|| claim.confirmed_spend.is_some()
+				|| active_live_non_wallet.contains(outpoint)
+			{
+				continue;
+			}
+			let OpenBumpClaimKind::HolderHtlc { has_preimage, cltv_expiry, amount_sat } =
+				claim.kind
+			else {
+				continue;
+			};
+			let current_tip = monitor_meta.get(channel_id).map_or(fallback_tip, |m| m.tip);
+			if !has_preimage && cltv_expiry > current_tip {
+				continue;
+			}
+			let channel_type = monitor_meta
+				.get(channel_id)
+				.and_then(|m| m.channel_type.clone())
+				.unwrap_or_else(ChannelTypeFeatures::anchors_zero_fee_commitments);
+			let (success_witness_weight, timeout_witness_weight) =
+				if channel_type.supports_anchor_zero_fee_commitments() {
+					(
+						HTLC_SUCCESS_INPUT_P2A_ANCHOR_WITNESS_WEIGHT,
+						HTLC_TIMEOUT_INPUT_P2A_ANCHOR_WITNESS_WEIGHT,
+					)
+				} else {
+					(
+						HTLC_SUCCESS_INPUT_KEYED_ANCHOR_WITNESS_WEIGHT,
+						HTLC_TIMEOUT_INPUT_KEYED_ANCHOR_WITNESS_WEIGHT,
+					)
+				};
+			let success_pair_weight =
+				aggregated_htlc_success_input_output_pair_weight(&channel_type);
+			let timeout_pair_weight =
+				aggregated_htlc_timeout_input_output_pair_weight(&channel_type);
+			let key = claim
+				.claim_id
+				.map(|id| HtlcUnitKey::ClaimId(id.0))
+				.unwrap_or(HtlcUnitKey::OutPoint(*outpoint));
+			let group = fallback_groups.entry((*channel_id, key)).or_default();
+			let index = group.len();
+			group.push(PlannerHtlcCandidate {
+				index,
+				outpoint: *outpoint,
+				amount_msat: amount_sat.saturating_mul(1000),
+				cltv_expiry,
+				has_preimage,
+				input_value_sat: amount_sat,
+				output_value_sat: amount_sat,
+				output_weight_wu: P2WSH_TXOUT_WEIGHT,
+				satisfaction_weight: EMPTY_SCRIPT_SIG_WEIGHT
+					+ if has_preimage { success_witness_weight } else { timeout_witness_weight },
+				pair_weight_wu: if has_preimage {
+					success_pair_weight
+				} else {
+					timeout_pair_weight
+				},
+			});
+		}
+		for ((channel_id, key), mut candidates) in fallback_groups {
+			let full_count =
+				channel_htlc_counts.get(&channel_id).copied().unwrap_or(0).max(candidates.len());
+			let mon_funding = monitor_meta.get(&channel_id).and_then(|m| m.funding_txo);
+			match htlc_units.entry((channel_id, key)) {
+				std::collections::btree_map::Entry::Vacant(slot) => {
+					let channel_type = monitor_meta
+						.get(&channel_id)
+						.and_then(|m| m.channel_type.clone())
+						.unwrap_or_else(ChannelTypeFeatures::anchors_zero_fee_commitments);
+					let input = PlannerHtlcResolutionInput {
+						channel_id,
+						channel_type,
+						candidates,
+						commitment_htlc_count: full_count,
+					};
+					slot.insert((mon_funding, input));
+				},
+				std::collections::btree_map::Entry::Occupied(mut slot) => {
+					let (existing_funding, existing_input) = slot.get_mut();
+					if existing_funding.is_none() {
+						*existing_funding = mon_funding;
+					}
+					let base_idx = existing_input.candidates.len();
+					for (offset, c) in candidates.iter_mut().enumerate() {
+						c.index = base_idx + offset;
+					}
+					existing_input.candidates.extend(candidates);
+					existing_input.commitment_htlc_count = existing_input
+						.commitment_htlc_count
+						.max(full_count)
+						.max(existing_input.candidates.len());
+				},
+			}
+		}
+
+		for ((channel_id, _), (funding_txo, input)) in htlc_units {
+			let unit_id = unit_lock_context.len();
+			unit_lock_context.push((channel_id, funding_txo));
+			let current_tip = monitor_meta.get(&channel_id).map_or(fallback_tip, |m| m.tip);
+			units.push(FundingClaimUnit::HtlcResolution { input, unit_id, current_tip });
+		}
+
+		if units.is_empty() {
+			return None;
+		}
+
+		type CacheKey = (usize, Vec<Txid>, Vec<OutPoint>, Option<ChannelId>, Vec<OutPoint>);
+		let eligible_cache: RefCell<HashMap<CacheKey, planner::PlannerCoins>> =
+			RefCell::new(HashMap::new());
+		let empty_event_used: HashSet<OutPoint> = HashSet::new();
+
+		run_plan_close_bump_funding_needed(
+			&units,
+			open_claims,
+			&classification.active_live_bump_txs,
+			&canonical_superseded,
+			estimates,
+			self.config,
+			change_template,
+			unconfirmed_coins_sat,
+			|unit_id, working_active, allowed_own, preimage_channel_id, rep_wallet| {
+				let mut active_ids: Vec<Txid> = working_active.iter().map(|t| t.txid).collect();
+				active_ids.sort();
+				let mut own_sorted: Vec<OutPoint> = allowed_own.iter().copied().collect();
+				own_sorted.sort();
+				let mut rep_sorted: Vec<OutPoint> = rep_wallet.iter().copied().collect();
+				rep_sorted.sort();
+				let key = (unit_id, active_ids, own_sorted, preimage_channel_id, rep_sorted);
+				if let Some(cached) = eligible_cache.borrow().get(&key) {
+					return cached.clone();
+				}
+				let (_, funding_txo) = unit_lock_context[unit_id];
+				let (locked_excluded, closing_unpromoted_rounds) = lock_states
+					.get(&funding_txo)
+					.map(|(ex, rnd)| (ex, rnd))
+					.unwrap_or((&empty_excluded, &empty_rounds));
+				let working_classification = BumpTxClassification {
+					confirmed_ahead_of_bdk_inputs: classification
+						.confirmed_ahead_of_bdk_inputs
+						.clone(),
+					confirmed_anchor_child_inputs: classification
+						.confirmed_anchor_child_inputs
+						.clone(),
+					dead_bump_txids: classification.dead_bump_txids.clone(),
+					active_live_bump_txs: working_active.to_vec(),
+					superseded_live_bump_txs: classification.superseded_live_bump_txs.clone(),
+				};
+				let eligible_raw = eligible_bump_utxos(
+					&locked_wallet,
+					open_claims,
+					&working_classification,
+					&BumpEligibilityQuery {
+						locked_excluded,
+						closing_unpromoted_round_txids: closing_unpromoted_rounds,
+						event_used_coins: &empty_event_used,
+						allowed_own_outpoints: allowed_own,
+						preimage_channel_id,
+						rep_wallet_inputs: rep_wallet,
+					},
+				);
+				let coins = planner_coins_from_eligible(&locked_wallet, eligible_raw);
+				eligible_cache.borrow_mut().insert(key, coins.clone());
+				coins
+			},
 		)
 	}
 
@@ -1044,6 +1632,45 @@ impl CloseBumpExecutor {
 					recorded_round_fees.insert(round_txid, fee_sat);
 				}
 			}
+		}
+
+		{
+			let mut cache = self.last_inputs.lock().expect("lock");
+			match event {
+				BumpTransactionEvent::ChannelClose {
+					commitment_tx,
+					commitment_tx_fee_satoshis,
+					anchor_descriptor,
+					pending_htlcs,
+					..
+				} => {
+					let input = build_channel_close_input(
+						commitment_tx,
+						*commitment_tx_fee_satoshis,
+						anchor_descriptor,
+						!pending_htlcs.is_empty(),
+						close_claimed,
+					);
+					cache.channel_closes.insert(
+						anchor_descriptor.outpoint,
+						(channel_id, closing_funding_txo, input),
+					);
+					let fees_map: BTreeMap<Txid, u64> =
+						recorded_round_fees.iter().map(|(&k, &v)| (k, v)).collect();
+					cache.recorded_round_fees.insert(channel_id, fees_map);
+				},
+				BumpTransactionEvent::HTLCResolution { claim_id, htlc_descriptors, .. }
+					if !htlc_descriptors.is_empty() =>
+				{
+					let input =
+						build_htlc_resolution_input(channel_id, htlc_descriptors, &open_claims);
+					cache
+						.htlc_resolutions
+						.insert(claim_id.0, (channel_id, closing_funding_txo, input));
+				},
+				BumpTransactionEvent::HTLCResolution { .. } => {},
+			}
+			cache.prune_for_open_claims(&open_claims);
 		}
 
 		let actions = self.plan_and_reserve_actions(
@@ -1169,17 +1796,7 @@ impl CloseBumpExecutor {
 		close_claimed: Option<(usize, u64)>,
 	) -> Vec<ExecutableAction> {
 		let mut locked_wallet = self.wallet.inner.lock().expect("lock");
-		let change_spk_template =
-			locked_wallet.peek_address(KeychainKind::Internal, 0).address.script_pubkey();
-		let change_template = PlannerChangeTemplate {
-			output_weight_wu: TxOut {
-				value: Amount::ZERO,
-				script_pubkey: change_spk_template.clone(),
-			}
-			.weight()
-			.to_wu(),
-			dust_sat: change_spk_template.minimal_non_dust().to_sat(),
-		};
+		let change_template = change_template_for_wallet(&locked_wallet);
 
 		let mut commitment_packages = HashMap::new();
 		if let BumpTransactionEvent::ChannelClose {
@@ -1214,40 +1831,18 @@ impl CloseBumpExecutor {
 				pending_htlcs,
 				..
 			} => {
-				let channel_type = anchor_descriptor
-					.channel_derivation_parameters
-					.transaction_parameters
-					.channel_type_features
-					.clone();
-				let (claimed_inbound_htlc_count, claimed_inbound_htlc_msat_sum) =
-					close_claimed.unwrap_or((0, 0));
-				let input = PlannerChannelCloseInput {
-					channel_type,
-					anchor_outpoint: anchor_descriptor.outpoint,
-					anchor_value_sat: anchor_descriptor.value.to_sat(),
-					commitment_weight_wu: commitment_tx.weight().to_wu(),
-					commitment_fee_sat: *commitment_tx_fee_satoshis,
-					has_any_pending_htlcs: !pending_htlcs.is_empty(),
-					claimed_inbound_htlc_count,
-					claimed_inbound_htlc_msat_sum,
-				};
-				let conflicting_rounds: Vec<ConflictingRound> = closing_unpromoted_rounds
-					.iter()
-					.filter_map(|round_txid| {
-						let tx = locked_wallet.get_tx(*round_txid)?;
-						if tx.chain_position.is_confirmed() {
-							return None;
-						}
-						let fee_sat = locked_wallet
-							.calculate_fee(&tx.tx_node.tx)
-							.ok()
-							.map(Amount::to_sat)
-							.or_else(|| recorded_round_fees.get(round_txid).copied())
-							.unwrap_or(0);
-						let rate_kwu = rate_from_budget(fee_sat, tx.tx_node.tx.weight().to_wu());
-						Some(ConflictingRound { fee_sat, rate_kwu })
-					})
-					.collect();
+				let input = build_channel_close_input(
+					commitment_tx,
+					*commitment_tx_fee_satoshis,
+					anchor_descriptor,
+					!pending_htlcs.is_empty(),
+					close_claimed,
+				);
+				let conflicting_rounds = compute_conflicting_rounds(
+					&locked_wallet,
+					closing_unpromoted_rounds,
+					recorded_round_fees,
+				);
 				let rep_wallet_inputs: HashSet<OutPoint> = classification
 					.active_live_bump_txs
 					.iter()
@@ -1288,71 +1883,7 @@ impl CloseBumpExecutor {
 				if htlc_descriptors.is_empty() {
 					return Vec::new();
 				}
-				let channel_type = htlc_descriptors[0]
-					.channel_derivation_parameters
-					.transaction_parameters
-					.channel_type_features
-					.clone();
-				let secp = bitcoin::secp256k1::Secp256k1::new();
-				let (success_witness_weight, timeout_witness_weight) =
-					if channel_type.supports_anchor_zero_fee_commitments() {
-						(
-							HTLC_SUCCESS_INPUT_P2A_ANCHOR_WITNESS_WEIGHT,
-							HTLC_TIMEOUT_INPUT_P2A_ANCHOR_WITNESS_WEIGHT,
-						)
-					} else {
-						(
-							HTLC_SUCCESS_INPUT_KEYED_ANCHOR_WITNESS_WEIGHT,
-							HTLC_TIMEOUT_INPUT_KEYED_ANCHOR_WITNESS_WEIGHT,
-						)
-					};
-				let success_pair_weight =
-					aggregated_htlc_success_input_output_pair_weight(&channel_type);
-				let timeout_pair_weight =
-					aggregated_htlc_timeout_input_output_pair_weight(&channel_type);
-				let candidates: Vec<PlannerHtlcCandidate> = htlc_descriptors
-					.iter()
-					.enumerate()
-					.map(|(index, descriptor)| {
-						let has_preimage = descriptor.preimage.is_some();
-						let output = descriptor.tx_output(&secp);
-						PlannerHtlcCandidate {
-							index,
-							outpoint: descriptor.outpoint(),
-							amount_msat: descriptor.htlc.amount_msat,
-							cltv_expiry: descriptor.htlc.cltv_expiry,
-							has_preimage,
-							input_value_sat: descriptor.previous_utxo(&secp).value.to_sat(),
-							output_value_sat: output.value.to_sat(),
-							output_weight_wu: output.weight().to_wu(),
-							satisfaction_weight: EMPTY_SCRIPT_SIG_WEIGHT
-								+ if has_preimage {
-									success_witness_weight
-								} else {
-									timeout_witness_weight
-								},
-							pair_weight_wu: if has_preimage {
-								success_pair_weight
-							} else {
-								timeout_pair_weight
-							},
-						}
-					})
-					.collect();
-				let commitment_htlc_count = open_claims
-					.values()
-					.filter(|(ch, claim)| {
-						*ch == *channel_id
-							&& matches!(claim.kind, OpenBumpClaimKind::HolderHtlc { .. })
-					})
-					.count()
-					.max(candidates.len());
-				let input = PlannerHtlcResolutionInput {
-					channel_id: *channel_id,
-					channel_type,
-					candidates,
-					commitment_htlc_count,
-				};
+				let input = build_htlc_resolution_input(*channel_id, htlc_descriptors, open_claims);
 				run_plan_htlc_resolution(
 					&input,
 					open_claims,
@@ -2523,7 +3054,8 @@ mod tests {
 			assert!(class_101.confirmed_ahead_of_bdk_inputs.is_empty());
 			assert_eq!(class_101.confirmed_anchor_child_inputs, HashSet::from([u1]));
 			assert!(wallet.reserved_bump_inputs(&claims_ahead, &locked_101).contains(&u1));
-			let elig_101 = eligible_bump_utxos(&locked_101, &claims_ahead, &class_101, &plain_query);
+			let elig_101 =
+				eligible_bump_utxos(&locked_101, &claims_ahead, &class_101, &plain_query);
 			assert_eq!(
 				elig_101.tier1.iter().map(|u| u.outpoint).collect::<HashSet<_>>(),
 				HashSet::from([u1, u2])
@@ -4152,7 +4684,7 @@ mod tests {
 					pubkeys: ChannelPublicKeys {
 						funding_pubkey: test_pubkey(10),
 						revocation_basepoint: test_pubkey(11).into(),
-						payment_point: test_pubkey(12).into(),
+						payment_point: test_pubkey(12),
 						delayed_payment_basepoint: test_pubkey(13).into(),
 						htlc_basepoint: test_pubkey(14).into(),
 					},
@@ -4408,7 +4940,7 @@ mod tests {
 					pubkeys: ChannelPublicKeys {
 						funding_pubkey: test_pubkey(10),
 						revocation_basepoint: test_pubkey(11).into(),
-						payment_point: test_pubkey(12).into(),
+						payment_point: test_pubkey(12),
 						delayed_payment_basepoint: test_pubkey(13).into(),
 						htlc_basepoint: test_pubkey(14).into(),
 					},
@@ -4564,7 +5096,7 @@ mod tests {
 					pubkeys: ChannelPublicKeys {
 						funding_pubkey: test_pubkey(10),
 						revocation_basepoint: test_pubkey(11).into(),
-						payment_point: test_pubkey(12).into(),
+						payment_point: test_pubkey(12),
 						delayed_payment_basepoint: test_pubkey(13).into(),
 						htlc_basepoint: test_pubkey(14).into(),
 					},
@@ -4822,7 +5354,7 @@ mod tests {
 					pubkeys: ChannelPublicKeys {
 						funding_pubkey: test_pubkey(10),
 						revocation_basepoint: test_pubkey(11).into(),
-						payment_point: test_pubkey(12).into(),
+						payment_point: test_pubkey(12),
 						delayed_payment_basepoint: test_pubkey(13).into(),
 						htlc_basepoint: test_pubkey(14).into(),
 					},
@@ -5299,6 +5831,625 @@ mod tests {
 			drop(node);
 			drop(runtime);
 			assert_eq!(weak_wallet.strong_count(), 0);
+		}
+
+		#[test]
+		fn real_p2wpkh_utxo_satisfaction_weight_matches_planner() {
+			let spk = ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([3; 20]));
+			let prevtx = Transaction {
+				version: Version::TWO,
+				lock_time: LockTime::ZERO,
+				input: vec![TxIn {
+					previous_output: OutPoint::new(Txid::from_byte_array([4; 32]), 0),
+					script_sig: ScriptBuf::new(),
+					sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+					witness: Witness::new(),
+				}],
+				output: vec![TxOut { value: Amount::from_sat(10_000), script_pubkey: spk }],
+			};
+			let confirmed = ConfirmedUtxo::new_p2wpkh(prevtx, 0).unwrap();
+			assert_eq!(
+				confirmed.into_utxo().satisfaction_weight,
+				planner::P2WPKH_SATISFACTION_WEIGHT
+			);
+		}
+
+		#[test]
+		fn close_bump_status_excludes_bump_outputs_respects_fail_stop_and_keeps_cache() {
+			let node = test_node();
+			let wallet = test_node_without_liveness();
+			let ch = ChannelId([0x44; 32]);
+			let anchor_op = OutPoint::new(Txid::from_byte_array([0x41; 32]), 0);
+			let dead_htlc_op = OutPoint::new(Txid::from_byte_array([0x42; 32]), 0);
+			let live_htlc_op = OutPoint::new(Txid::from_byte_array([0x43; 32]), 0);
+
+			let mut claims = HashMap::new();
+			claims.insert(anchor_op, open_anchor_claim(anchor_op, 0x44, 0, None).1);
+			claims.insert(
+				dead_htlc_op,
+				open_htlc_claim(
+					dead_htlc_op,
+					0x44,
+					true,
+					50_000,
+					Some(ConfirmedSpend { txid: Txid::from_byte_array([0x99; 32]), height: 100 }),
+				)
+				.1,
+			);
+			claims.insert(live_htlc_op, open_htlc_claim(live_htlc_op, 0x44, true, 50_000, None).1);
+			wallet.set_channel_liveness(MapLiveness::new(claims));
+
+			let deposit_tx = Transaction {
+				version: Version::TWO,
+				lock_time: LockTime::ZERO,
+				input: vec![TxIn {
+					previous_output: OutPoint::new(Txid::from_byte_array([0x51; 32]), 0),
+					script_sig: ScriptBuf::new(),
+					sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+					witness: Witness::new(),
+				}],
+				output: vec![TxOut {
+					value: Amount::from_sat(1_000),
+					script_pubkey: external_addr(&wallet, 0).script_pubkey(),
+				}],
+			};
+			let dead_bump_tx =
+				bump_tx(&[], &[dead_htlc_op], 2_000, external_addr(&wallet, 1).script_pubkey(), 0);
+			let live_bump_tx =
+				bump_tx(&[], &[live_htlc_op], 3_000, external_addr(&wallet, 2).script_pubkey(), 0);
+			let locked_deposit_tx = Transaction {
+				version: Version::TWO,
+				lock_time: LockTime::ZERO,
+				input: vec![TxIn {
+					previous_output: OutPoint::new(Txid::from_byte_array([0x52; 32]), 0),
+					script_sig: ScriptBuf::new(),
+					sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+					witness: Witness::new(),
+				}],
+				output: vec![TxOut {
+					value: Amount::from_sat(4_000),
+					script_pubkey: external_addr(&wallet, 3).script_pubkey(),
+				}],
+			};
+			let locked_op = OutPoint::new(locked_deposit_tx.compute_txid(), 0);
+			{
+				let mut locked = wallet.inner.lock().unwrap();
+				locked.apply_unconfirmed_txs([
+					(deposit_tx, 100),
+					(dead_bump_tx, 101),
+					(live_bump_tx, 102),
+					(locked_deposit_tx, 103),
+				]);
+				let _ = locked.take_staged();
+			}
+			node.runtime.block_on(wallet.lock_outpoints(vec![locked_op])).unwrap();
+
+			let executor = CloseBumpExecutor::new(
+				Arc::clone(&wallet),
+				Arc::clone(&node.tx_broadcaster),
+				Arc::clone(&node.keys_manager),
+				Arc::clone(&node.logger),
+				CloseBumpConfig::default(),
+			);
+
+			let stale_anchor = OutPoint::new(Txid::from_byte_array([0xde; 32]), 0);
+			{
+				let mut cache = executor.last_inputs.lock().unwrap();
+				cache.channel_closes.insert(
+					stale_anchor,
+					(
+						ch,
+						None,
+						PlannerChannelCloseInput {
+							channel_type: ChannelTypeFeatures::anchors_zero_fee_commitments(),
+							anchor_outpoint: stale_anchor,
+							anchor_value_sat: 0,
+							commitment_weight_wu: 724,
+							commitment_fee_sat: 0,
+							has_any_pending_htlcs: false,
+							claimed_inbound_htlc_count: 0,
+							claimed_inbound_htlc_msat_sum: 0,
+						},
+					),
+				);
+				let dummy_htlc = PlannerHtlcResolutionInput {
+					channel_id: ch,
+					channel_type: ChannelTypeFeatures::anchors_zero_fee_commitments(),
+					candidates: Vec::new(),
+					commitment_htlc_count: 1,
+				};
+				cache.htlc_resolutions.insert([1u8; 32], (ch, None, dummy_htlc.clone()));
+				cache.htlc_resolutions.insert([2u8; 32], (ch, None, dummy_htlc));
+			}
+
+			let need = executor
+				.close_bump_status(&node.chain_monitor, 100, &[])
+				.expect("uncovered zero-fee anchor needs coins");
+			assert!(need.min_sat >= 546);
+			assert!(need.recommended_sat >= need.min_sat);
+			assert_eq!(need.unconfirmed_coins_sat, 1_000);
+
+			{
+				let cache = executor.last_inputs.lock().unwrap();
+				assert!(cache.channel_closes.contains_key(&stale_anchor));
+				assert_eq!(cache.htlc_resolutions.len(), 2);
+				assert!(cache.htlc_resolutions.contains_key(&[1u8; 32]));
+				assert!(cache.htlc_resolutions.contains_key(&[2u8; 32]));
+			}
+
+			let err = lightning::io::Error::new(lightning::io::ErrorKind::Other, "injected");
+			let _ = wallet
+				.input_owners
+				.fail_stop()
+				.arm(FailStopOperation::PaymentSentWrite, PaymentId([7; 32]))
+				.observe::<()>(Err(err));
+			assert_eq!(executor.close_bump_status(&node.chain_monitor, 100, &[]), None);
+
+			let err = lightning::io::Error::new(lightning::io::ErrorKind::Other, "injected");
+			let _ = node
+				.fail_stop
+				.arm(FailStopOperation::PaymentSentWrite, PaymentId([8; 32]))
+				.observe::<()>(Err(err));
+			assert_eq!(node.close_bump_status(), None);
+		}
+
+		#[test]
+		fn handle_event_populates_and_prunes_close_bump_input_cache() {
+			use bitcoin::secp256k1::Secp256k1;
+			use lightning::events::bump_transaction::AnchorDescriptor;
+			use lightning::ln::chan_utils::{
+				shared_anchor_script_pubkey, ChannelPublicKeys, ChannelTransactionParameters,
+				CounterpartyChannelTransactionParameters,
+			};
+			use lightning::sign::{ChannelDerivationParameters, ChannelSigner, SignerProvider};
+
+			let node = test_node();
+			let wallet = test_node_without_liveness();
+			let secp = Secp256k1::new();
+			let keys_id = node.keys_manager.generate_channel_keys_id(false, 0);
+			let signer = node.keys_manager.derive_channel_signer(keys_id);
+			let make_params = |funding_byte: u8| ChannelTransactionParameters {
+				holder_pubkeys: signer.pubkeys(&secp).clone(),
+				holder_selected_contest_delay: 144,
+				is_outbound_from_holder: true,
+				counterparty_parameters: Some(CounterpartyChannelTransactionParameters {
+					pubkeys: ChannelPublicKeys {
+						funding_pubkey: test_pubkey(10),
+						revocation_basepoint: test_pubkey(11).into(),
+						payment_point: test_pubkey(12),
+						delayed_payment_basepoint: test_pubkey(13).into(),
+						htlc_basepoint: test_pubkey(14).into(),
+					},
+					selected_contest_delay: 144,
+				}),
+				funding_outpoint: Some(lightning::chain::transaction::OutPoint {
+					txid: Txid::from_byte_array([funding_byte; 32]),
+					index: 0,
+				}),
+				splice_parent_funding_txid: None,
+				channel_type_features: ChannelTypeFeatures::anchors_zero_fee_commitments(),
+				channel_value_satoshis: 500_000,
+			};
+			let commit_tx_1 = Transaction {
+				version: bitcoin::transaction::Version::non_standard(3),
+				lock_time: LockTime::ZERO,
+				input: vec![TxIn {
+					previous_output: OutPoint::new(Txid::from_byte_array([0x63; 32]), 0),
+					script_sig: ScriptBuf::new(),
+					sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+					witness: Witness::new(),
+				}],
+				output: vec![
+					TxOut { value: Amount::from_sat(300_000), script_pubkey: foreign_script(1) },
+					TxOut { value: Amount::ZERO, script_pubkey: shared_anchor_script_pubkey() },
+				],
+			};
+			let anchor_1 = OutPoint::new(commit_tx_1.compute_txid(), 1);
+			let commit_tx_2 = Transaction {
+				version: bitcoin::transaction::Version::non_standard(3),
+				lock_time: LockTime::ZERO,
+				input: vec![TxIn {
+					previous_output: OutPoint::new(Txid::from_byte_array([0x64; 32]), 0),
+					script_sig: ScriptBuf::new(),
+					sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+					witness: Witness::new(),
+				}],
+				output: vec![
+					TxOut { value: Amount::from_sat(250_000), script_pubkey: foreign_script(2) },
+					TxOut { value: Amount::ZERO, script_pubkey: shared_anchor_script_pubkey() },
+				],
+			};
+			let anchor_2 = OutPoint::new(commit_tx_2.compute_txid(), 1);
+
+			let liveness =
+				MapLiveness::new(HashMap::from([open_anchor_claim(anchor_1, 0x5a, 0, None)]));
+			wallet.set_channel_liveness(liveness.clone());
+			let executor = CloseBumpExecutor::new(
+				Arc::clone(&wallet),
+				Arc::clone(&node.tx_broadcaster),
+				Arc::clone(&node.keys_manager),
+				Arc::clone(&node.logger),
+				CloseBumpConfig::default(),
+			);
+
+			let event_1 = BumpTransactionEvent::ChannelClose {
+				channel_id: ChannelId([0x5a; 32]),
+				counterparty_node_id: test_pubkey(1),
+				claim_id: ClaimId([0x71; 32]),
+				package_target_feerate_sat_per_1000_weight: 500,
+				commitment_tx: commit_tx_1,
+				commitment_tx_fee_satoshis: 0,
+				anchor_descriptor: AnchorDescriptor {
+					channel_derivation_parameters: ChannelDerivationParameters {
+						value_satoshis: 500_000,
+						keys_id,
+						transaction_parameters: make_params(0x63),
+					},
+					outpoint: anchor_1,
+					value: Amount::ZERO,
+				},
+				pending_htlcs: Vec::new(),
+			};
+			node.runtime.block_on(executor.handle_event(&event_1, &node.chain_monitor, 100));
+			{
+				let cache = executor.last_inputs.lock().unwrap();
+				assert!(cache.channel_closes.contains_key(&anchor_1));
+				assert_eq!(cache.channel_closes.len(), 1);
+			}
+
+			*liveness.claims.lock().unwrap() =
+				Some(HashMap::from([open_anchor_claim(anchor_2, 0x5b, 0, None)]));
+			let event_2 = BumpTransactionEvent::ChannelClose {
+				channel_id: ChannelId([0x5b; 32]),
+				counterparty_node_id: test_pubkey(2),
+				claim_id: ClaimId([0x72; 32]),
+				package_target_feerate_sat_per_1000_weight: 500,
+				commitment_tx: commit_tx_2,
+				commitment_tx_fee_satoshis: 0,
+				anchor_descriptor: AnchorDescriptor {
+					channel_derivation_parameters: ChannelDerivationParameters {
+						value_satoshis: 500_000,
+						keys_id,
+						transaction_parameters: make_params(0x64),
+					},
+					outpoint: anchor_2,
+					value: Amount::ZERO,
+				},
+				pending_htlcs: Vec::new(),
+			};
+			node.runtime.block_on(executor.handle_event(&event_2, &node.chain_monitor, 101));
+			{
+				let cache = executor.last_inputs.lock().unwrap();
+				assert!(!cache.channel_closes.contains_key(&anchor_1));
+				assert!(cache.channel_closes.contains_key(&anchor_2));
+				assert_eq!(cache.channel_closes.len(), 1);
+			}
+
+			use bitcoin::secp256k1::ecdsa::Signature;
+			use lightning::ln::chan_utils::HTLCOutputInCommitment;
+			use lightning::sign::HTLCDescriptor;
+			use lightning_types::payment::{PaymentHash, PaymentPreimage};
+
+			let htlc_txid = Txid::from_byte_array([0x65; 32]);
+			let htlc_op_1 = OutPoint::new(htlc_txid, 0);
+			let htlc_op_2 = OutPoint::new(htlc_txid, 1);
+			let claim_a = ClaimId([0x81; 32]);
+			let claim_b = ClaimId([0x82; 32]);
+			let make_htlc_claim = |op: OutPoint, cid: ClaimId| {
+				(
+					op,
+					(
+						ChannelId([0x5a; 32]),
+						OpenBumpClaim {
+							claim_id: Some(cid),
+							outpoint: op,
+							kind: OpenBumpClaimKind::HolderHtlc {
+								has_preimage: true,
+								cltv_expiry: 200,
+								amount_sat: 50_000,
+							},
+							confirmed_spend: None,
+						},
+					),
+				)
+			};
+			let make_htlc_desc = |vout: u32, hash_byte: u8| HTLCDescriptor {
+				channel_derivation_parameters: ChannelDerivationParameters {
+					value_satoshis: 500_000,
+					keys_id,
+					transaction_parameters: make_params(0x63),
+				},
+				commitment_txid: htlc_txid,
+				per_commitment_number: 1,
+				per_commitment_point: test_pubkey(15),
+				feerate_per_kw: 0,
+				htlc: HTLCOutputInCommitment {
+					offered: false,
+					amount_msat: 50_000_000,
+					cltv_expiry: 200,
+					payment_hash: PaymentHash([hash_byte; 32]),
+					transaction_output_index: Some(vout),
+				},
+				preimage: Some(PaymentPreimage([hash_byte; 32])),
+				counterparty_sig: Signature::from_compact(&[1u8; 64]).unwrap(),
+			};
+
+			*liveness.claims.lock().unwrap() = Some(HashMap::from([
+				make_htlc_claim(htlc_op_1, claim_a),
+				make_htlc_claim(htlc_op_2, claim_b),
+			]));
+			let htlc_event_a = BumpTransactionEvent::HTLCResolution {
+				channel_id: ChannelId([0x5a; 32]),
+				counterparty_node_id: test_pubkey(1),
+				claim_id: claim_a,
+				target_feerate_sat_per_1000_weight: 500,
+				htlc_descriptors: vec![make_htlc_desc(0, 1)],
+				tx_lock_time: LockTime::ZERO,
+			};
+			let htlc_event_b = BumpTransactionEvent::HTLCResolution {
+				channel_id: ChannelId([0x5a; 32]),
+				counterparty_node_id: test_pubkey(1),
+				claim_id: claim_b,
+				target_feerate_sat_per_1000_weight: 500,
+				htlc_descriptors: vec![make_htlc_desc(1, 2)],
+				tx_lock_time: LockTime::ZERO,
+			};
+			node.runtime.block_on(executor.handle_event(&htlc_event_a, &node.chain_monitor, 102));
+			node.runtime.block_on(executor.handle_event(&htlc_event_b, &node.chain_monitor, 102));
+			{
+				let cache = executor.last_inputs.lock().unwrap();
+				assert!(cache.channel_closes.is_empty());
+				assert_eq!(cache.htlc_resolutions.len(), 2);
+				assert!(cache.htlc_resolutions.contains_key(&claim_a.0));
+				assert!(cache.htlc_resolutions.contains_key(&claim_b.0));
+			}
+
+			*liveness.claims.lock().unwrap() = Some(HashMap::from([make_htlc_claim(
+				htlc_op_2, claim_b,
+			)]));
+			node.runtime.block_on(executor.handle_event(&htlc_event_b, &node.chain_monitor, 103));
+			{
+				let cache = executor.last_inputs.lock().unwrap();
+				assert!(!cache.htlc_resolutions.contains_key(&claim_a.0));
+				assert!(cache.htlc_resolutions.contains_key(&claim_b.0));
+				assert_eq!(cache.htlc_resolutions.len(), 1);
+			}
+		}
+
+		#[test]
+		fn close_bump_status_skips_trusted_peer_anchors_respects_keyed_channels_and_merges_repackaged_htlcs() {
+			let node = test_node();
+			let wallet = test_node_without_liveness();
+			let executor = CloseBumpExecutor::new(
+				Arc::clone(&wallet),
+				Arc::clone(&node.tx_broadcaster),
+				Arc::clone(&node.keys_manager),
+				Arc::clone(&node.logger),
+				CloseBumpConfig::default(),
+			);
+
+			let ch = ChannelId([0x6a; 32]);
+			let peer = test_pubkey(7);
+			let anchor_op = OutPoint::new(Txid::from_byte_array([0x6b; 32]), 0);
+			let channel_ids = BTreeSet::from([ch]);
+			let zero_fee_meta = HashMap::from([(
+				ch,
+				MonitorCloseMeta {
+					tip: 100,
+					funding_txo: None,
+					channel_type: Some(ChannelTypeFeatures::anchors_zero_fee_commitments()),
+					counterparty: Some(peer),
+				},
+			)]);
+			let anchor_claims = HashMap::from([open_anchor_claim(anchor_op, 0x6a, 0, None)]);
+
+			assert!(executor
+				.close_bump_status_with_meta(
+					&anchor_claims,
+					&CloseBumpInputCache::default(),
+					&channel_ids,
+					&zero_fee_meta,
+					100,
+					&[],
+				)
+				.is_some());
+			assert_eq!(
+				executor.close_bump_status_with_meta(
+					&anchor_claims,
+					&CloseBumpInputCache::default(),
+					&channel_ids,
+					&zero_fee_meta,
+					100,
+					&[peer],
+				),
+				None
+			);
+
+			let htlc_op_1 = OutPoint::new(Txid::from_byte_array([0x6c; 32]), 0);
+			let htlc_op_2 = OutPoint::new(Txid::from_byte_array([0x6c; 32]), 1);
+			let claim_y = ClaimId([0x8a; 32]);
+			let mut anchor_and_htlc = anchor_claims.clone();
+			anchor_and_htlc.insert(
+				htlc_op_1,
+				(
+					ch,
+					OpenBumpClaim {
+						claim_id: Some(claim_y),
+						outpoint: htlc_op_1,
+						kind: OpenBumpClaimKind::HolderHtlc {
+							has_preimage: true,
+							cltv_expiry: 200,
+							amount_sat: 50_000,
+						},
+						confirmed_spend: None,
+					},
+				),
+			);
+			assert!(executor
+				.close_bump_status_with_meta(
+					&anchor_and_htlc,
+					&CloseBumpInputCache::default(),
+					&channel_ids,
+					&zero_fee_meta,
+					100,
+					&[peer],
+				)
+				.is_some());
+
+			let keyed_meta = HashMap::from([(
+				ch,
+				MonitorCloseMeta {
+					tip: 100,
+					funding_txo: None,
+					channel_type: Some(
+						ChannelTypeFeatures::anchors_zero_htlc_fee_and_dependencies(),
+					),
+					counterparty: Some(peer),
+				},
+			)]);
+			assert_eq!(
+				executor.close_bump_status_with_meta(
+					&anchor_claims,
+					&CloseBumpInputCache::default(),
+					&channel_ids,
+					&keyed_meta,
+					100,
+					&[],
+				),
+				None
+			);
+
+			let one_htlc_claims = HashMap::from([(
+				htlc_op_1,
+				(
+					ch,
+					OpenBumpClaim {
+						claim_id: Some(claim_y),
+						outpoint: htlc_op_1,
+						kind: OpenBumpClaimKind::HolderHtlc {
+							has_preimage: true,
+							cltv_expiry: 200,
+							amount_sat: 50_000,
+						},
+						confirmed_spend: None,
+					},
+				),
+			)]);
+			let mut two_htlc_claims = one_htlc_claims.clone();
+			two_htlc_claims.insert(
+				htlc_op_2,
+				(
+					ch,
+					OpenBumpClaim {
+						claim_id: Some(claim_y),
+						outpoint: htlc_op_2,
+						kind: OpenBumpClaimKind::HolderHtlc {
+							has_preimage: true,
+							cltv_expiry: 200,
+							amount_sat: 50_000,
+						},
+						confirmed_spend: None,
+					},
+				),
+			);
+			let zf = ChannelTypeFeatures::anchors_zero_fee_commitments();
+			let pair_w = aggregated_htlc_success_input_output_pair_weight(&zf);
+			let mut partial_cache = CloseBumpInputCache::default();
+			partial_cache.htlc_resolutions.insert(
+				claim_y.0,
+				(
+					ch,
+					None,
+					PlannerHtlcResolutionInput {
+						channel_id: ch,
+						channel_type: zf.clone(),
+						candidates: vec![PlannerHtlcCandidate {
+							index: 0,
+							outpoint: htlc_op_2,
+							amount_msat: 50_000_000,
+							cltv_expiry: 200,
+							has_preimage: true,
+							input_value_sat: 50_000,
+							output_value_sat: 50_000,
+							output_weight_wu: P2WSH_TXOUT_WEIGHT,
+							satisfaction_weight: EMPTY_SCRIPT_SIG_WEIGHT
+								+ HTLC_SUCCESS_INPUT_P2A_ANCHOR_WITNESS_WEIGHT,
+							pair_weight_wu: pair_w,
+						}],
+						commitment_htlc_count: 1,
+					},
+				),
+			);
+			let merged_need = executor
+				.close_bump_status_with_meta(
+					&two_htlc_claims,
+					&partial_cache,
+					&channel_ids,
+					&zero_fee_meta,
+					100,
+					&[],
+				)
+				.unwrap();
+			let full_fallback_need = executor
+				.close_bump_status_with_meta(
+					&two_htlc_claims,
+					&CloseBumpInputCache::default(),
+					&channel_ids,
+					&zero_fee_meta,
+					100,
+					&[],
+				)
+				.unwrap();
+			let one_only_need = executor
+				.close_bump_status_with_meta(
+					&one_htlc_claims,
+					&CloseBumpInputCache::default(),
+					&channel_ids,
+					&zero_fee_meta,
+					100,
+					&[],
+				)
+				.unwrap();
+			assert_eq!(merged_need.recommended_sat, full_fallback_need.recommended_sat);
+			assert!(merged_need.recommended_sat > one_only_need.recommended_sat);
+
+			let mut stale_claim_cache = CloseBumpInputCache::default();
+			stale_claim_cache.htlc_resolutions.insert(
+				[0x8b; 32],
+				(
+					ch,
+					None,
+					PlannerHtlcResolutionInput {
+						channel_id: ch,
+						channel_type: zf,
+						candidates: vec![PlannerHtlcCandidate {
+							index: 0,
+							outpoint: htlc_op_1,
+							amount_msat: 50_000_000,
+							cltv_expiry: 200,
+							has_preimage: true,
+							input_value_sat: 50_000,
+							output_value_sat: 50_000,
+							output_weight_wu: P2WSH_TXOUT_WEIGHT,
+							satisfaction_weight: EMPTY_SCRIPT_SIG_WEIGHT
+								+ HTLC_SUCCESS_INPUT_P2A_ANCHOR_WITNESS_WEIGHT,
+							pair_weight_wu: pair_w,
+						}],
+						commitment_htlc_count: 1,
+					},
+				),
+			);
+			let changed_claim_need = executor
+				.close_bump_status_with_meta(
+					&one_htlc_claims,
+					&stale_claim_cache,
+					&channel_ids,
+					&zero_fee_meta,
+					100,
+					&[],
+				)
+				.unwrap();
+			assert_eq!(changed_claim_need.recommended_sat, one_only_need.recommended_sat);
 		}
 	}
 }
