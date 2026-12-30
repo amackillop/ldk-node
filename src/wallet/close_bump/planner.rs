@@ -120,7 +120,7 @@ pub(crate) struct ChannelCloseInput {
 	pub(crate) commitment_fee_sat: u64,
 	pub(crate) has_any_pending_htlcs: bool,
 	pub(crate) claimed_inbound_htlc_count: usize,
-	pub(crate) claimed_inbound_htlc_msat_sum: u64,
+	pub(crate) claimed_inbound_htlc_sat_sum: u64,
 }
 
 /// One HTLC descriptor candidate in an `HTLCResolution` event.
@@ -274,7 +274,7 @@ fn close_ceiling(
 	let four_e = 4u32.saturating_mul(target_e);
 	let base = effective_limit(config).min(four_e);
 	if input.claimed_inbound_htlc_count > 0 && config.allow_above_limit_for_claimed_htlcs {
-		let b_sat = input.claimed_inbound_htlc_msat_sum / 1000;
+		let b_sat = input.claimed_inbound_htlc_sat_sum;
 		let anchor_input_weight =
 			BASE_INPUT_WEIGHT + anchor_satisfaction_weight(&input.channel_type);
 		let close_weight = input.commitment_weight_wu
@@ -300,7 +300,7 @@ fn htlc_batch_ceiling(
 	let is_preimage = batch.iter().any(|h| h.has_preimage);
 	let target_e = if is_preimage { estimates.urgent_kwu } else { estimates.output_kwu };
 	let four_e = 4u32.saturating_mul(target_e);
-	let v_sat = batch.iter().fold(0u64, |acc, h| acc.saturating_add(h.amount_msat)) / 1000;
+	let v_sat = batch.iter().fold(0u64, |acc, h| acc.saturating_add(h.amount_msat / 1000));
 	let value_rate = htlc_value_ceiling_kwu_for_channel(
 		channel_type,
 		is_preimage,
@@ -847,7 +847,7 @@ fn try_htlc_selection_at_rate(
 		return None;
 	}
 	let max_w = max_htlc_tx_weight(channel_type);
-	let v_sat = htlcs.iter().fold(0u64, |acc, h| acc.saturating_add(h.amount_msat)) / 1000;
+	let v_sat = htlcs.iter().fold(0u64, |acc, h| acc.saturating_add(h.amount_msat / 1000));
 	let htlc_contrib = htlcs.iter().fold(0u64, |acc, h| {
 		acc.saturating_add(h.input_value_sat.saturating_sub(h.output_value_sat))
 	});
@@ -1970,7 +1970,7 @@ mod tests {
 			commitment_fee_sat: 0,
 			has_any_pending_htlcs: claimed_count > 0,
 			claimed_inbound_htlc_count: claimed_count,
-			claimed_inbound_htlc_msat_sum: claimed_msat,
+			claimed_inbound_htlc_sat_sum: claimed_msat / 1000,
 		}
 	}
 
@@ -3628,7 +3628,7 @@ mod tests {
 			commitment_fee_sat: 0,
 			has_any_pending_htlcs: false,
 			claimed_inbound_htlc_count: 0,
-			claimed_inbound_htlc_msat_sum: 0,
+			claimed_inbound_htlc_sat_sum: 0,
 		};
 		let estimates = FeeEstimates::floored(253, 253, 253);
 		let unit = FundingClaimUnit::ChannelClose {
@@ -3710,7 +3710,7 @@ mod tests {
 			commitment_fee_sat: 0,
 			has_any_pending_htlcs: true,
 			claimed_inbound_htlc_count: 1,
-			claimed_inbound_htlc_msat_sum: 100_000_000,
+			claimed_inbound_htlc_sat_sum: 100_000,
 		};
 		let estimates = FeeEstimates::floored(1_000, 1_000, 253);
 		let unit = FundingClaimUnit::ChannelClose {
@@ -3764,7 +3764,7 @@ mod tests {
 				commitment_fee_sat: 285,
 				has_any_pending_htlcs: false,
 				claimed_inbound_htlc_count: 0,
-				claimed_inbound_htlc_msat_sum: 0,
+				claimed_inbound_htlc_sat_sum: 0,
 			},
 			conflicting_rounds: Vec::new(),
 			eligible: PlannerCoins::default(),
@@ -3913,7 +3913,7 @@ mod tests {
 				commitment_fee_sat: 0,
 				has_any_pending_htlcs: false,
 				claimed_inbound_htlc_count: 0,
-				claimed_inbound_htlc_msat_sum: 0,
+				claimed_inbound_htlc_sat_sum: 0,
 			},
 			conflicting_rounds: Vec::new(),
 			eligible: eligible.clone(),
@@ -3928,7 +3928,7 @@ mod tests {
 				commitment_fee_sat: 0,
 				has_any_pending_htlcs: false,
 				claimed_inbound_htlc_count: 0,
-				claimed_inbound_htlc_msat_sum: 0,
+				claimed_inbound_htlc_sat_sum: 0,
 			},
 			conflicting_rounds: Vec::new(),
 			eligible,
@@ -4032,7 +4032,7 @@ mod tests {
 				commitment_fee_sat: 0,
 				has_any_pending_htlcs: true,
 				claimed_inbound_htlc_count: 0,
-				claimed_inbound_htlc_msat_sum: 0,
+				claimed_inbound_htlc_sat_sum: 0,
 			},
 			conflicting_rounds: Vec::new(),
 			eligible: close_eligible.clone(),
@@ -4194,7 +4194,7 @@ mod tests {
 					commitment_fee_sat,
 					has_any_pending_htlcs: h > 0 || claimed > 0,
 					claimed_inbound_htlc_count: claimed,
-					claimed_inbound_htlc_msat_sum: (claimed as u64) * 50_000_000,
+					claimed_inbound_htlc_sat_sum: (claimed as u64) * 50_000,
 				};
 				let eligible = PlannerCoins {
 					tier1: existing_vals
@@ -4372,6 +4372,73 @@ mod tests {
 					}
 				}
 			}
+		}
+
+		#[test]
+		fn htlc_value_bound_truncates_each_htlc_before_summing() {
+			let ch_type = ChannelTypeFeatures::anchors_zero_fee_commitments();
+			let change = p2wpkh_change();
+			// Two 839,500-msat timeout HTLCs yield 839 + 839 = 1,678 sat on chain, not 1,679 sat.
+			let h1 = htlc_candidate(0, 0xaa, 1, false, 839_500, 200);
+			let h2 = htlc_candidate(1, 0xaa, 2, false, 839_500, 200);
+			let c_large = coin(0x01, 0, 100_000);
+			let w_change =
+				htlc_tx_weight(&[&h1, &h2], &[&c_large], Some(change.output_weight_wu));
+			let rate_1679 = (253u32..20_000)
+				.find(|&r| fee_for_weight(r, w_change) == 1_679)
+				.expect("rate producing 1,679 sat fee");
+			let res = try_htlc_selection_at_rate(
+				&ch_type,
+				&[&h1, &h2],
+				&[&c_large],
+				rate_1679,
+				rate_1679,
+				ReplacementFloors {
+					child_replaced_fee: None,
+					package_replaced_fee: None,
+					min_replace_rate: 0,
+					min_child_rate: 0,
+				},
+				change,
+			);
+			assert!(
+				res.is_none(),
+				"must reject 1,679-sat fee for two 839,500-msat HTLCs (recoverable 1,678 sat), got {res:?}"
+			);
+
+			let rate_1678 = (253u32..rate_1679)
+				.rev()
+				.find(|&r| fee_for_weight(r, w_change) <= 1_678)
+				.expect("rate producing <= 1,678 sat fee");
+			let ok = try_htlc_selection_at_rate(
+				&ch_type,
+				&[&h1, &h2],
+				&[&c_large],
+				rate_1678,
+				rate_1678,
+				ReplacementFloors {
+					child_replaced_fee: None,
+					package_replaced_fee: None,
+					min_replace_rate: 0,
+					min_child_rate: 0,
+				},
+				change,
+			);
+			assert!(ok.is_some(), "fee <= 1,678 sat must still qualify");
+
+			// Pin htlc_batch_ceiling directly: two 500,500-msat HTLCs truncate to 1,000 sat, not 1,001.
+			let a = htlc_candidate(0, 0xab, 1, true, 500_500, 200);
+			let b = htlc_candidate(1, 0xab, 2, true, 500_500, 200);
+			let trunc_a = htlc_candidate(0, 0xab, 1, true, 500_000, 200);
+			let trunc_b = htlc_candidate(1, 0xab, 2, true, 500_000, 200);
+			let est = FeeEstimates::floored(50_000, 50_000, 253);
+			let cfg = CloseBumpConfig {
+				max_fee_rate_sat_per_kwu: None,
+				allow_above_limit_for_claimed_htlcs: true,
+			};
+			let (_, ceil_frac) = htlc_batch_ceiling(&ch_type, &[&a, &b], 2, est, cfg);
+			let (_, ceil_whole) = htlc_batch_ceiling(&ch_type, &[&trunc_a, &trunc_b], 2, est, cfg);
+			assert_eq!(ceil_frac, ceil_whole);
 		}
 	}
 }

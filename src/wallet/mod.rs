@@ -239,6 +239,25 @@ impl AddressPool {
 	}
 }
 
+enum PreparedTxApplyPlan<'a> {
+	AlreadyResolved,
+	ApplyUnconfirmed {
+		guard: crate::fail_stop::FailStopGuard<'a>,
+		events: Vec<WalletEvent>,
+		tip_height: u32,
+		change_set: bdk_wallet::ChangeSet,
+	},
+	ConflictOrMissingParentInGraph,
+	EnsurePaymentRecordsOnly {
+		guard: crate::fail_stop::FailStopGuard<'a>,
+		broadcast: bool,
+	},
+	InsertRawTxOnly {
+		guard: crate::fail_stop::FailStopGuard<'a>,
+		change_set: Result<bdk_wallet::ChangeSet, lightning::io::Error>,
+	},
+}
+
 pub(crate) struct Wallet {
 	// A BDK on-chain wallet.
 	inner: Mutex<PersistedWallet<KVStoreWalletPersister>>,
@@ -799,15 +818,12 @@ impl Wallet {
 		self.inner.lock().expect("lock").latest_checkpoint().height()
 	}
 
-	/// Everything this node recorded about `tx` and about the transactions its inputs spend, as
-	/// classifying `tx` needs it.
+	/// Everything this node recorded about `tx` and about the transactions its inputs spend.
 	///
 	/// Facts that cannot be read are logged and left out, leaving the transaction less
-	/// classifiable rather than failing the caller. That suits classification, which writes a
-	/// record's type only and runs again on the next tip change while the record is pending.
-	/// Wallet sync writes a record's amount and fee from a complete answer only, so it reads
-	/// through [`Self::read_tx_provenance`] instead, as does any caller whose decision must not
-	/// rest on a partial answer.
+	/// classifiable rather than failing the caller. Callers whose decision must not rest on a
+	/// partial answer, such as wallet sync and chain-tip classification, read through
+	/// [`Self::read_tx_provenance`] instead.
 	async fn tx_provenance(&self, txid: Txid, tx: &Transaction) -> TxProvenance {
 		let self_facts = self.channel_tx_facts(&txid).await;
 		let parents: HashSet<Txid> =
@@ -1295,6 +1311,7 @@ impl Wallet {
 						self.payment_stores.tracked_payments(|p| p.txid.is_some()).await;
 
 					let mut unclassified_transactions: Vec<(PaymentId, Txid)> = Vec::new();
+					let mut inconclusive_classifications: HashSet<PaymentId> = HashSet::new();
 					for payment in &tracked_payments {
 						let details = match self.payment_stores.payment(&payment.id()).await {
 							Ok(Some(details)) => details,
@@ -1307,6 +1324,7 @@ impl Wallet {
 									new_tip.height,
 									e
 								);
+								inconclusive_classifications.insert(payment.id());
 								continue;
 							},
 						};
@@ -1322,8 +1340,9 @@ impl Wallet {
 						}
 					}
 
-					let _classified_txids =
+					let (_, pass_inconclusive) =
 						self.classify_recorded_transactions(unclassified_transactions).await?;
+					inconclusive_classifications.extend(pass_inconclusive);
 
 					let mut unconfirmed_outbound_txids: Vec<(Txid, bool)> = Vec::new();
 
@@ -1412,6 +1431,8 @@ impl Wallet {
 									continue;
 								}
 								if details.direction == PaymentDirection::Outbound
+									&& !(tx_type.is_none()
+										&& inconclusive_classifications.contains(&payment.id()))
 									&& !matches!(
 										tx_type,
 										Some(
@@ -1663,22 +1684,58 @@ impl Wallet {
 	/// A transaction the facts still cannot account for leaves its record as it is, and so does a
 	/// record that already classifies its transaction: whoever classified it knew more than the
 	/// facts alone say.
-	/// Returns the txids whose records are classified after this pass, including those another
-	/// writer had already classified.
+	/// Returns the txids whose records are classified after this pass (including those another
+	/// writer had already classified) and the payment IDs whose classification was inconclusive
+	/// because the transaction or its channel facts could not be read.
 	async fn classify_recorded_transactions(
 		&self, payments: Vec<(PaymentId, Txid)>,
-	) -> Result<HashSet<Txid>, Error> {
+	) -> Result<(HashSet<Txid>, HashSet<PaymentId>), Error> {
 		let mut classified_txids = HashSet::new();
+		let mut inconclusive_payments = HashSet::new();
 		for (payment_id, txid) in payments {
 			let tx = {
 				let locked_wallet = self.inner.lock().expect("lock");
 				locked_wallet.get_tx(txid).map(|tx| tx.tx_node.tx.as_ref().clone())
 			};
 			let Some(tx) = tx else {
+				inconclusive_payments.insert(payment_id);
 				continue;
 			};
-			let Some(tx_type) = self.tx_provenance(txid, &tx).await.classify(&tx) else {
-				continue;
+			let self_facts = match self.channel_tx_facts_store.get(&txid).await {
+				Ok(facts) => facts,
+				Err(e) => {
+					log_error!(
+						self.logger,
+						"Failed to read what this node recorded about transaction {}: {}",
+						txid,
+						e,
+					);
+					inconclusive_payments.insert(payment_id);
+					continue;
+				},
+			};
+			let tx_type = if let Some(self_role) =
+				self_facts.as_ref().and_then(|facts| facts.self_role.as_ref())
+			{
+				self_role.clone()
+			} else {
+				let provenance = match self.read_tx_provenance(self_facts, &tx).await {
+					Ok(provenance) => provenance,
+					Err(e) => {
+						log_error!(
+							self.logger,
+							"Failed to read parent provenance for transaction {}: {}",
+							txid,
+							e,
+						);
+						inconclusive_payments.insert(payment_id);
+						continue;
+					},
+				};
+				let Some(tx_type) = provenance.classify(&tx) else {
+					continue;
+				};
+				tx_type
 			};
 
 			// Taken per payment, like the graduation above.
@@ -1729,7 +1786,7 @@ impl Wallet {
 				classified_txids.insert(txid);
 			}
 		}
-		Ok(classified_txids)
+		Ok((classified_txids, inconclusive_payments))
 	}
 
 	/// Drops the facts this node has no use for anymore, a bounded batch of the store at a time.
@@ -3729,91 +3786,120 @@ impl Wallet {
 		Ok((tx, amount_sats, fee_sats))
 	}
 
+	fn plan_and_apply_prepared_tx_locked<'a>(
+		&'a self, locked_wallet: &mut bdk_wallet::Wallet,
+		open_claims: &HashMap<OutPoint, (ChannelId, lightning::chain::channelmonitor::OpenBumpClaim)>,
+		op_id: OnchainOperationId, tx: &Transaction, txid: Txid, replaces_txids: &[Txid],
+	) -> PreparedTxApplyPlan<'a> {
+		let reserved = self.reserved_bump_inputs(open_claims, locked_wallet);
+		let any_replaced_confirmed = replaces_txids.iter().any(|r| {
+			matches!(
+				Self::tx_status_inner(locked_wallet, r),
+				Some(OnchainTxStatus::Confirmed { .. })
+			)
+		});
+		let insert_raw_only = |locked_wallet: &mut bdk_wallet::Wallet| {
+			let guard = self
+				.input_owners
+				.fail_stop()
+				.arm(FailStopOperation::PreparedOnchainTxPersist, op_id.payment_id);
+			let mut tx_update = TxUpdate::default();
+			tx_update.txs.push(Arc::new(tx.clone()));
+			let change_set = locked_wallet
+				.apply_update(Update { tx_update, ..Default::default() })
+				.map(|()| locked_wallet.take_staged().unwrap_or_default())
+				.map_err(|e| lightning::io::Error::new(lightning::io::ErrorKind::Other, e.to_string()));
+			PreparedTxApplyPlan::InsertRawTxOnly { guard, change_set }
+		};
+		if matches!(
+			Self::tx_status_inner(locked_wallet, &txid),
+			Some(OnchainTxStatus::Confirmed { .. } | OnchainTxStatus::Conflicted { .. })
+		) {
+			return PreparedTxApplyPlan::AlreadyResolved;
+		}
+		if any_replaced_confirmed {
+			return if locked_wallet.tx_graph().get_tx(txid).is_some() {
+				PreparedTxApplyPlan::AlreadyResolved
+			} else {
+				insert_raw_only(locked_wallet)
+			};
+		}
+		let in_view: HashSet<Txid> =
+			locked_wallet.transactions().map(|tx| tx.tx_node.txid).collect();
+		let spends_locked_or_reserved = tx.input.iter().any(|txin| {
+			locked_wallet.is_outpoint_locked(txin.previous_output)
+				|| reserved.contains(&txin.previous_output)
+		});
+		if in_view.contains(&txid) {
+			let guard = self
+				.input_owners
+				.fail_stop()
+				.arm(FailStopOperation::PreparedOnchainTxPersist, op_id.payment_id);
+			return PreparedTxApplyPlan::EnsurePaymentRecordsOnly {
+				guard,
+				broadcast: !spends_locked_or_reserved,
+			};
+		}
+		let graph = locked_wallet.tx_graph();
+		let in_graph = graph.get_tx(txid).is_some();
+		// Same conflict/parent rules as `restore_evicted_sends`, without replacing confirmed or
+		// unrelated canonical txs or resurrecting evicted parents.
+		let displaces_a_conflict = tx.input.iter().any(|txin| {
+			graph.outspends(txin.previous_output).iter().any(|other| {
+				*other != txid
+					&& in_view.contains(other)
+					&& !(replaces_txids.contains(other)
+						&& Self::tx_status_inner(locked_wallet, other)
+							== Some(OnchainTxStatus::Unconfirmed)
+						&& !Self::has_descendant_or_locked_output(locked_wallet, *other, &in_view))
+			})
+		});
+		let returns_a_parent = tx.input.iter().any(|txin| {
+			let parent_txid = txin.previous_output.txid;
+			graph.get_tx(parent_txid).is_some() && !in_view.contains(&parent_txid)
+		});
+		if spends_locked_or_reserved || displaces_a_conflict || returns_a_parent {
+			if in_graph {
+				PreparedTxApplyPlan::ConflictOrMissingParentInGraph
+			} else {
+				insert_raw_only(locked_wallet)
+			}
+		} else {
+			// Apply under the same `inner` lock that verified reservations so a concurrent bump
+			// executor cannot select and reserve these inputs in between.
+			let guard = self
+				.input_owners
+				.fail_stop()
+				.arm(FailStopOperation::PreparedOnchainTxPersist, op_id.payment_id);
+			let seen_at = Self::next_seen_at(locked_wallet, tx);
+			let events = locked_wallet.apply_unconfirmed_txs_events([(tx.clone(), seen_at)]);
+			let tip_height = locked_wallet.latest_checkpoint().height();
+			let change_set = locked_wallet.take_staged().unwrap_or_default();
+			PreparedTxApplyPlan::ApplyUnconfirmed { guard, events, tip_height, change_set }
+		}
+	}
+
 	async fn ensure_prepared_tx_applied(
 		&self, locked_persister: &mut KVStoreWalletPersister, op_id: OnchainOperationId,
 		tx: &Transaction, replaces_txids: &[Txid],
 	) -> Result<bool, Error> {
-		enum PreparedTxApplyPlan {
-			AlreadyResolved,
-			ApplyUnconfirmed,
-			ConflictOrMissingParentInGraph,
-			EnsurePaymentRecordsOnly { broadcast: bool },
-			InsertRawTxOnly,
-		}
-
 		let txid = tx.compute_txid();
 		let plan = loop {
 			let open_claims = self.open_bump_claims_for_selection()?;
 			let maybe_plan = {
-				let locked_wallet = self.inner.lock().expect("lock");
+				let mut locked_wallet = self.inner.lock().expect("lock");
 				self.flush_pending_bump_syncs_locked(locked_persister);
 				if locked_persister.has_unfinished_sync() {
 					None
 				} else {
-					let reserved = self.reserved_bump_inputs(&open_claims, &locked_wallet);
-					let any_replaced_confirmed = replaces_txids.iter().any(|r| {
-						matches!(
-							Self::tx_status_inner(&locked_wallet, r),
-							Some(OnchainTxStatus::Confirmed { .. })
-						)
-					});
-					let plan = if matches!(
-						Self::tx_status_inner(&locked_wallet, &txid),
-						Some(OnchainTxStatus::Confirmed { .. } | OnchainTxStatus::Conflicted { .. })
-					) {
-						PreparedTxApplyPlan::AlreadyResolved
-					} else if any_replaced_confirmed {
-						if locked_wallet.tx_graph().get_tx(txid).is_some() {
-							PreparedTxApplyPlan::AlreadyResolved
-						} else {
-							PreparedTxApplyPlan::InsertRawTxOnly
-						}
-					} else {
-						let in_view: HashSet<Txid> =
-							locked_wallet.transactions().map(|tx| tx.tx_node.txid).collect();
-						let spends_locked_or_reserved = tx.input.iter().any(|txin| {
-							locked_wallet.is_outpoint_locked(txin.previous_output)
-								|| reserved.contains(&txin.previous_output)
-						});
-						if in_view.contains(&txid) {
-							PreparedTxApplyPlan::EnsurePaymentRecordsOnly {
-								broadcast: !spends_locked_or_reserved,
-							}
-						} else {
-							let graph = locked_wallet.tx_graph();
-							let in_graph = graph.get_tx(txid).is_some();
-							// Same conflict/parent rules as `restore_evicted_sends`, without replacing
-							// confirmed or unrelated canonical txs or resurrecting evicted parents.
-							let displaces_a_conflict = tx.input.iter().any(|txin| {
-								graph.outspends(txin.previous_output).iter().any(|other| {
-									*other != txid
-										&& in_view.contains(other)
-										&& !(replaces_txids.contains(other)
-											&& Self::tx_status_inner(&locked_wallet, other)
-												== Some(OnchainTxStatus::Unconfirmed)
-											&& !Self::has_descendant_or_locked_output(
-												&locked_wallet,
-												*other,
-												&in_view,
-											))
-								})
-							});
-							let returns_a_parent = tx.input.iter().any(|txin| {
-								let parent_txid = txin.previous_output.txid;
-								graph.get_tx(parent_txid).is_some() && !in_view.contains(&parent_txid)
-							});
-							if spends_locked_or_reserved || displaces_a_conflict || returns_a_parent {
-								if in_graph {
-									PreparedTxApplyPlan::ConflictOrMissingParentInGraph
-								} else {
-									PreparedTxApplyPlan::InsertRawTxOnly
-								}
-							} else {
-								PreparedTxApplyPlan::ApplyUnconfirmed
-							}
-						}
-					};
-					Some(plan)
+					Some(self.plan_and_apply_prepared_tx_locked(
+						&mut locked_wallet,
+						&open_claims,
+						op_id,
+						tx,
+						txid,
+						replaces_txids,
+					))
 				}
 			};
 			match maybe_plan {
@@ -3830,26 +3916,9 @@ impl Wallet {
 		match plan {
 			PreparedTxApplyPlan::AlreadyResolved
 			| PreparedTxApplyPlan::ConflictOrMissingParentInGraph => Ok(false),
-			PreparedTxApplyPlan::InsertRawTxOnly => {
-				let guard = self
-					.input_owners
-					.fail_stop()
-					.arm(FailStopOperation::PreparedOnchainTxPersist, op_id.payment_id);
+			PreparedTxApplyPlan::InsertRawTxOnly { guard, change_set } => {
 				let persist_res: Result<(), lightning::io::Error> = async {
-					let change_set = {
-						let mut locked_wallet = self.inner.lock().expect("lock");
-						let mut tx_update = TxUpdate::default();
-						tx_update.txs.push(Arc::new(tx.clone()));
-						locked_wallet
-							.apply_update(Update { tx_update, ..Default::default() })
-							.map_err(|e| {
-								lightning::io::Error::new(
-									lightning::io::ErrorKind::Other,
-									e.to_string(),
-								)
-							})?;
-						locked_wallet.take_staged().unwrap_or_default()
-					};
+					let change_set = change_set?;
 					locked_persister
 						.persist_changeset(change_set)
 						.await
@@ -3867,130 +3936,20 @@ impl Wallet {
 				})?;
 				Ok(false)
 			},
-			PreparedTxApplyPlan::ApplyUnconfirmed
-			| PreparedTxApplyPlan::EnsurePaymentRecordsOnly { .. } => {
-				let need_bdk_apply = matches!(plan, PreparedTxApplyPlan::ApplyUnconfirmed);
-				let guard = self
-					.input_owners
-					.fail_stop()
-					.arm(FailStopOperation::PreparedOnchainTxPersist, op_id.payment_id);
+			PreparedTxApplyPlan::ApplyUnconfirmed { guard, events, tip_height, change_set } => {
 				let persist_res: Result<(), lightning::io::Error> = async {
-					if need_bdk_apply {
-						let (events, tip_height, change_set) = {
-							let mut locked_wallet = self.inner.lock().expect("lock");
-							let seen_at = Self::next_seen_at(&locked_wallet, tx);
-							let events =
-								locked_wallet.apply_unconfirmed_txs_events([(tx.clone(), seen_at)]);
-							let tip_height = locked_wallet.latest_checkpoint().height();
-							(events, tip_height, locked_wallet.take_staged().unwrap_or_default())
-						};
-						locked_persister
-							.persist_changeset(change_set)
-							.await
-							.map_err(lightning::io::Error::from)?;
-						let (_, settled_ids) =
-							self.update_payment_store(events, tip_height).await.map_err(to_io)?;
-						for id in settled_ids {
-							self.remove_entry_of_settled_payment(id).await;
-						}
+					locked_persister
+						.persist_changeset(change_set)
+						.await
+						.map_err(lightning::io::Error::from)?;
+					let (_, settled_ids) =
+						self.update_payment_store(events, tip_height).await.map_err(to_io)?;
+					for id in settled_ids {
+						self.remove_entry_of_settled_payment(id).await;
 					}
-					if replaces_txids.is_empty() {
-						let pid = PaymentId(txid.to_byte_array());
-						let has_payment =
-							self.payment_stores.payment(&pid).await.map_err(to_io)?.is_some();
-						let has_tracked = self
-							.payment_stores
-							.tracked_payment(&pid)
-							.await
-							.map_err(to_io)?
-							.is_some();
-						if !has_payment || !has_tracked {
-							self.record_wallet_tx(
-								txid,
-								tx,
-								PaymentStatus::Pending,
-								ConfirmationStatus::Unconfirmed,
-							)
-							.await
-							.map_err(to_io)?;
-						}
-					} else {
-						let provenance = self.tx_provenance(txid, tx).await;
-						let stores = self.payment_stores.lock().await;
-						let stray_id = PaymentId(txid.to_byte_array());
-						let original_id = PaymentId(replaces_txids[0].to_byte_array());
-						let matches = stores
-							.tracked_payments(|p| {
-								std::iter::once(&txid).chain(replaces_txids.iter()).any(|t| {
-									p.txid == Some(*t)
-										|| p.conflicting_txids.contains(t)
-										|| p.id == PaymentId(t.to_byte_array())
-								})
-							})
-							.await;
-						let chosen = matches
-							.iter()
-							.find(|p| p.id == original_id)
-							.or_else(|| {
-								replaces_txids.iter().find_map(|r| {
-									let rid = PaymentId(r.to_byte_array());
-									matches.iter().find(|p| {
-										p.id != stray_id
-											&& (p.id == rid
-												|| p.txid == Some(*r) || p
-												.conflicting_txids
-												.contains(r))
-									})
-								})
-							})
-							.or_else(|| matches.iter().find(|p| p.id != stray_id));
-						let (payment_id, existing_conflicts) = match chosen {
-							Some(entry) => (entry.id, entry.conflicting_txids.clone()),
-							None => {
-								let mut found = None;
-								for r in replaces_txids {
-									let rid = PaymentId(r.to_byte_array());
-									if stores.payment(&rid).await.map_err(to_io)?.is_some() {
-										found = Some(rid);
-										break;
-									}
-								}
-								(found.unwrap_or(original_id), Vec::new())
-							},
-						};
-						let mut conflicting_txids = Vec::new();
-						for c in
-							existing_conflicts.into_iter().chain(replaces_txids.iter().copied())
-						{
-							if c != txid && !conflicting_txids.contains(&c) {
-								conflicting_txids.push(c);
-							}
-						}
-						let new_payment = {
-							let locked_wallet = self.inner.lock().expect("lock");
-							self.create_payment_from_tx(
-								&locked_wallet,
-								txid,
-								payment_id,
-								tx,
-								&provenance,
-								PaymentStatus::Pending,
-								ConfirmationStatus::Unconfirmed,
-							)
-						};
-						stores
-							.insert_or_update_payment(new_payment.clone())
-							.await
-							.map_err(to_io)?;
-						self.upsert_tracked_payment(&stores, new_payment, conflicting_txids)
-							.await
-							.map_err(to_io)?;
-						if stray_id != payment_id {
-							stores.remove_tracked_payment(&stray_id).await.map_err(to_io)?;
-							stores.remove_payment(&stray_id).await.map_err(to_io)?;
-						}
-					}
-					Ok(())
+					self.ensure_prepared_tx_payment_records(txid, tx, replaces_txids)
+						.await
+						.map_err(to_io)
 				}
 				.await;
 				guard.observe(persist_res).map_err(|e| {
@@ -4002,12 +3961,111 @@ impl Wallet {
 					);
 					Error::FailStopped
 				})?;
-				Ok(!matches!(
-					plan,
-					PreparedTxApplyPlan::EnsurePaymentRecordsOnly { broadcast: false }
-				))
+				Ok(true)
+			},
+			PreparedTxApplyPlan::EnsurePaymentRecordsOnly { guard, broadcast } => {
+				let persist_res: Result<(), lightning::io::Error> = self
+					.ensure_prepared_tx_payment_records(txid, tx, replaces_txids)
+					.await
+					.map_err(to_io);
+				guard.observe(persist_res).map_err(|e| {
+					log_error!(
+						self.logger,
+						"Failed to persist prepared transaction {}: {}",
+						txid,
+						e
+					);
+					Error::FailStopped
+				})?;
+				Ok(broadcast)
 			},
 		}
+	}
+
+	async fn ensure_prepared_tx_payment_records(
+		&self, txid: Txid, tx: &Transaction, replaces_txids: &[Txid],
+	) -> Result<(), Error> {
+		if replaces_txids.is_empty() {
+			let pid = PaymentId(txid.to_byte_array());
+			let has_payment = self.payment_stores.payment(&pid).await?.is_some();
+			let has_tracked = self.payment_stores.tracked_payment(&pid).await?.is_some();
+			if !has_payment || !has_tracked {
+				self.record_wallet_tx(
+					txid,
+					tx,
+					PaymentStatus::Pending,
+					ConfirmationStatus::Unconfirmed,
+				)
+				.await?;
+			}
+		} else {
+			let provenance = self.tx_provenance(txid, tx).await;
+			let stores = self.payment_stores.lock().await;
+			let stray_id = PaymentId(txid.to_byte_array());
+			let original_id = PaymentId(replaces_txids[0].to_byte_array());
+			let matches = stores
+				.tracked_payments(|p| {
+					std::iter::once(&txid).chain(replaces_txids.iter()).any(|t| {
+						p.txid == Some(*t)
+							|| p.conflicting_txids.contains(t)
+							|| p.id == PaymentId(t.to_byte_array())
+					})
+				})
+				.await;
+			let chosen = matches
+				.iter()
+				.find(|p| p.id == original_id)
+				.or_else(|| {
+					replaces_txids.iter().find_map(|r| {
+						let rid = PaymentId(r.to_byte_array());
+						matches.iter().find(|p| {
+							p.id != stray_id
+								&& (p.id == rid
+									|| p.txid == Some(*r) || p.conflicting_txids.contains(r))
+						})
+					})
+				})
+				.or_else(|| matches.iter().find(|p| p.id != stray_id));
+			let (payment_id, existing_conflicts) = match chosen {
+				Some(entry) => (entry.id, entry.conflicting_txids.clone()),
+				None => {
+					let mut found = None;
+					for r in replaces_txids {
+						let rid = PaymentId(r.to_byte_array());
+						if stores.payment(&rid).await?.is_some() {
+							found = Some(rid);
+							break;
+						}
+					}
+					(found.unwrap_or(original_id), Vec::new())
+				},
+			};
+			let mut conflicting_txids = Vec::new();
+			for c in existing_conflicts.into_iter().chain(replaces_txids.iter().copied()) {
+				if c != txid && !conflicting_txids.contains(&c) {
+					conflicting_txids.push(c);
+				}
+			}
+			let new_payment = {
+				let locked_wallet = self.inner.lock().expect("lock");
+				self.create_payment_from_tx(
+					&locked_wallet,
+					txid,
+					payment_id,
+					tx,
+					&provenance,
+					PaymentStatus::Pending,
+					ConfirmationStatus::Unconfirmed,
+				)
+			};
+			stores.insert_or_update_payment(new_payment.clone()).await?;
+			self.upsert_tracked_payment(&stores, new_payment, conflicting_txids).await?;
+			if stray_id != payment_id {
+				stores.remove_tracked_payment(&stray_id).await?;
+				stores.remove_payment(&stray_id).await?;
+			}
+		}
+		Ok(())
 	}
 
 	/// Must be called without `inner` held: the channel state locks are taken first.
@@ -11330,7 +11388,7 @@ mod tests {
 			!wallet.pending_send_txids().await.unwrap().iter().any(|(t, _)| *t == txid),
 			"a funding transaction is LDK's to rebroadcast",
 		);
-		let already = wallet.classify_recorded_transactions(vec![(id, txid)]).await.unwrap();
+		let (already, _) = wallet.classify_recorded_transactions(vec![(id, txid)]).await.unwrap();
 		assert!(already.contains(&txid));
 	}
 

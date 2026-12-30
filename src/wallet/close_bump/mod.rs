@@ -992,7 +992,7 @@ fn build_channel_close_input(
 	anchor_descriptor: &lightning::events::bump_transaction::AnchorDescriptor,
 	has_any_pending_htlcs: bool, close_claimed: Option<(usize, u64)>,
 ) -> PlannerChannelCloseInput {
-	let (claimed_inbound_htlc_count, claimed_inbound_htlc_msat_sum) =
+	let (claimed_inbound_htlc_count, claimed_inbound_htlc_sat_sum) =
 		close_claimed.unwrap_or((0, 0));
 	PlannerChannelCloseInput {
 		channel_type: anchor_descriptor
@@ -1006,7 +1006,7 @@ fn build_channel_close_input(
 		commitment_fee_sat: commitment_tx_fee_satoshis,
 		has_any_pending_htlcs,
 		claimed_inbound_htlc_count,
-		claimed_inbound_htlc_msat_sum,
+		claimed_inbound_htlc_sat_sum,
 	}
 }
 
@@ -1296,7 +1296,7 @@ impl CloseBumpExecutor {
 					commitment_fee_sat: 0,
 					has_any_pending_htlcs: open_htlc_count > 0,
 					claimed_inbound_htlc_count: 0,
-					claimed_inbound_htlc_msat_sum: 0,
+					claimed_inbound_htlc_sat_sum: 0,
 				};
 				(mon_funding, fallback_input)
 			};
@@ -1575,7 +1575,7 @@ impl CloseBumpExecutor {
 					let monitor = chain_monitor.get_monitor(*channel_id).ok();
 					let tip =
 						monitor.as_ref().map_or(fallback_tip, |m| m.current_best_block().height);
-					let (claimed_count, claimed_msat) = pending_htlcs
+					let (claimed_count, claimed_sat) = pending_htlcs
 						.iter()
 						.filter(|h| !h.offered && h.transaction_output_index.is_some())
 						.filter(|h| {
@@ -1585,7 +1585,7 @@ impl CloseBumpExecutor {
 								.map_or(true, |m| m.has_payment_preimage(&h.payment_hash))
 						})
 						.fold((0usize, 0u64), |(cnt, sum), h| {
-							(cnt + 1, sum.saturating_add(h.amount_msat))
+							(cnt + 1, sum.saturating_add(h.amount_msat / 1000))
 						});
 					let funding_txo = commitment_tx.input.first().map(|txin| txin.previous_output);
 					(
@@ -1593,7 +1593,7 @@ impl CloseBumpExecutor {
 						*counterparty_node_id,
 						funding_txo,
 						tip,
-						Some((claimed_count, claimed_msat)),
+						Some((claimed_count, claimed_sat)),
 					)
 				},
 				BumpTransactionEvent::HTLCResolution {
@@ -5948,7 +5948,7 @@ mod tests {
 							commitment_fee_sat: 0,
 							has_any_pending_htlcs: false,
 							claimed_inbound_htlc_count: 0,
-							claimed_inbound_htlc_msat_sum: 0,
+							claimed_inbound_htlc_sat_sum: 0,
 						},
 					),
 				);
@@ -6450,6 +6450,518 @@ mod tests {
 				)
 				.unwrap();
 			assert_eq!(changed_claim_need.recommended_sat, one_only_need.recommended_sat);
+		}
+
+		#[test]
+		fn chain_tip_changed_skips_rebroadcast_when_classification_read_fails_transiently() {
+			use std::future::Future;
+			use std::sync::atomic::{AtomicBool, Ordering};
+
+			#[derive(Clone)]
+			struct FailOnceNamespaceReadStore {
+				inner: Arc<InMemoryStore>,
+				fail_primary: &'static str,
+				armed: Arc<AtomicBool>,
+			}
+
+			impl lightning::util::persist::KVStore for FailOnceNamespaceReadStore {
+				fn read(
+					&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+				) -> impl Future<Output = Result<Vec<u8>, lightning::io::Error>> + 'static + Send {
+					let fail = primary_namespace == self.fail_primary
+						&& self.armed.swap(false, Ordering::AcqRel);
+					let fut = self.inner.read(primary_namespace, secondary_namespace, key);
+					async move {
+						if fail {
+							return Err(lightning::io::Error::new(
+								lightning::io::ErrorKind::Other,
+								"injected transient read error",
+							));
+						}
+						fut.await
+					}
+				}
+
+				fn write(
+					&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+					buf: Vec<u8>,
+				) -> impl Future<Output = Result<(), lightning::io::Error>> + 'static + Send {
+					self.inner.write(primary_namespace, secondary_namespace, key, buf)
+				}
+
+				fn remove(
+					&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+					lazy: bool,
+				) -> impl Future<Output = Result<(), lightning::io::Error>> + 'static + Send {
+					self.inner.remove(primary_namespace, secondary_namespace, key, lazy)
+				}
+
+				fn list(
+					&self, primary_namespace: &str, secondary_namespace: &str,
+				) -> impl Future<Output = Result<Vec<String>, lightning::io::Error>> + 'static + Send {
+					self.inner.list(primary_namespace, secondary_namespace)
+				}
+			}
+
+			impl lightning::util::persist::PaginatedKVStore for FailOnceNamespaceReadStore {
+				fn list_paginated(
+					&self, primary_namespace: &str, secondary_namespace: &str,
+					page_token: Option<lightning::util::persist::PageToken>,
+				) -> impl Future<
+					Output = Result<
+						lightning::util::persist::PaginatedListResponse,
+						lightning::io::Error,
+					>,
+				> + 'static
+				       + Send {
+					self.inner.list_paginated(primary_namespace, secondary_namespace, page_token)
+				}
+			}
+
+			for fail_primary in [
+				crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+				crate::io::CHANNEL_TX_FACTS_PERSISTENCE_PRIMARY_NAMESPACE,
+			] {
+				let armed = Arc::new(AtomicBool::new(false));
+				let store = FailOnceNamespaceReadStore {
+					inner: Arc::new(InMemoryStore::new()),
+					fail_primary,
+					armed: Arc::clone(&armed),
+				};
+				let node = test_node_with_store(store.clone());
+				let wallet = Arc::clone(&node.wallet);
+				let coin = set_confirmed_coin(&wallet, 0, 0xf1, 90_000, 100);
+				let send_coin = set_confirmed_coin(&wallet, 1, 0xf4, 90_000, 100);
+				let cp = test_pubkey(2);
+				let ch = ChannelId([6; 32]);
+				let anchor_tx = bump_tx(
+					&[coin],
+					&[OutPoint::new(Txid::from_byte_array([0xf2; 32]), 0)],
+					88_000,
+					foreign_script(1),
+					0,
+				);
+				let ordinary_tx = bump_tx(&[send_coin], &[], 88_000, foreign_script(2), 0);
+				let anc_id = anchor_tx.compute_txid();
+				let ord_id = ordinary_tx.compute_txid();
+				let pid = PaymentId(anc_id.to_byte_array());
+				let ord_pid = PaymentId(ord_id.to_byte_array());
+				let entry = crate::wallet::payment_tracker::TrackedOnchainPayment::new(
+					pid,
+					anc_id,
+					Vec::new(),
+				);
+				let ord_entry = crate::wallet::payment_tracker::TrackedOnchainPayment::new(
+					ord_pid,
+					ord_id,
+					Vec::new(),
+				);
+
+				node.runtime.block_on(async {
+					wallet
+						.record_channel_tx_facts(ChannelTxFacts::new(anc_id).with_self_role(
+							TransactionType::AnchorBump {
+								counterparty_node_id: cp,
+								channel_id: ch,
+							},
+						))
+						.await
+						.unwrap();
+					let stores = wallet.payment_stores.lock().await;
+					for (id, txid, tracked) in [(pid, anc_id, entry.clone()), (ord_pid, ord_id, ord_entry.clone())] {
+						let details = crate::payment::PaymentDetails {
+							id,
+							kind: PaymentKind::Onchain {
+								txid,
+								status: ConfirmationStatus::Unconfirmed,
+								tx_type: None,
+							},
+							amount_msat: Some(10_000),
+							fee_paid_msat: None,
+							direction: PaymentDirection::Outbound,
+							status: PaymentStatus::Pending,
+							latest_update_timestamp: 1,
+						};
+						stores.insert_or_update_payment(details).await.unwrap();
+						stores.mutate_tracked_payment(&id, |_| Some(tracked)).await.unwrap();
+					}
+				});
+				drop(wallet);
+				drop(node);
+
+				// Build a wallet over the same store with empty LRU caches for PaymentStore and
+				// ChannelTxFactsStore so ChainTipChanged must read from KVStore and hit fail-once.
+				let dyn_store: Arc<crate::types::DynStore> =
+					Arc::new(crate::types::DynStoreWrapper(store));
+				let logger = Arc::new(Logger::new_log_facade());
+				let mut config = Config::default();
+				config.network = Network::Regtest;
+				let config = Arc::new(config);
+				let runtime = Arc::new(crate::runtime::Runtime::new(Arc::clone(&logger)).unwrap());
+				let mut persister =
+					KVStoreWalletPersister::new(Arc::clone(&dyn_store), Arc::clone(&logger));
+				let secp = Secp256k1::new();
+				let ext = "wpkh(tprv8ZgxMBicQKsPdy6LMhUtFHAgpocR8GC6QmwMSFpZs7h6Eziw3SpThFfczTDh5rW2krkqffa11UpX3XkeTTB2FvzZKWXqPY54Y6Rq4AQ5R8L/84'/1'/0'/0/*)";
+				let int = "wpkh(tprv8ZgxMBicQKsPdy6LMhUtFHAgpocR8GC6QmwMSFpZs7h6Eziw3SpThFfczTDh5rW2krkqffa11UpX3XkeTTB2FvzZKWXqPY54Y6Rq4AQ5R8L/84'/1'/0'/1/*)";
+				let (descriptor, keymap) =
+					bdk_wallet::descriptor::IntoWalletDescriptor::into_wallet_descriptor(
+						ext,
+						&secp,
+						Network::Regtest.into(),
+					)
+					.unwrap();
+				let (change_descriptor, change_keymap) =
+					bdk_wallet::descriptor::IntoWalletDescriptor::into_wallet_descriptor(
+						int,
+						&secp,
+						Network::Regtest.into(),
+					)
+					.unwrap();
+				let signers = [
+					bdk_wallet::signer::SignersContainer::build(keymap, &descriptor, &secp),
+					bdk_wallet::signer::SignersContainer::build(
+						change_keymap,
+						&change_descriptor,
+						&secp,
+					),
+				];
+				let bdk_wallet = runtime
+					.block_on(
+						bdk_wallet::Wallet::load()
+							.check_network(Network::Regtest)
+							.load_wallet_async(&mut persister),
+					)
+					.unwrap()
+					.expect("existing wallet");
+				let fee_estimator = Arc::new(crate::fee_estimator::OnchainFeeEstimator::new());
+				let broadcaster = Arc::new(Broadcaster::new(Arc::clone(&logger)));
+				let metrics = Arc::new(PersistedNodeMetrics::new(NodeMetrics::default()));
+				let (chain_source, _) = crate::chain::ChainSource::new_esplora(
+					"http://localhost:1".to_string(),
+					HashMap::new(),
+					crate::config::EsploraSyncConfig::default(),
+					Arc::clone(&fee_estimator),
+					Arc::clone(&broadcaster),
+					Arc::clone(&dyn_store),
+					Arc::clone(&config),
+					Arc::clone(&logger),
+					metrics,
+				)
+				.unwrap();
+				let payment_store = Arc::new(crate::types::PaymentStore::new(
+					Vec::new(),
+					crate::data_store::KeepLeastRecentlyUsed::new(
+						crate::config::PAYMENT_CACHE_CAPACITY,
+					),
+					crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+					crate::io::PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+					Arc::clone(&dyn_store),
+					Arc::clone(&logger),
+				));
+				let payment_tracker = Arc::new(OnchainPaymentTracker::new(
+					vec![entry, ord_entry],
+					crate::data_store::KeepAllEntries,
+					crate::io::ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+					crate::io::ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+					Arc::clone(&dyn_store),
+					Arc::clone(&logger),
+				));
+				let facts_store = Arc::new(crate::types::ChannelTxFactsStore::new(
+					Vec::new(),
+					crate::data_store::KeepLeastRecentlyUsed::new(
+						crate::config::CHANNEL_TX_FACTS_CACHE_CAPACITY,
+					),
+					crate::io::CHANNEL_TX_FACTS_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+					crate::io::CHANNEL_TX_FACTS_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+					Arc::clone(&dyn_store),
+					Arc::clone(&logger),
+				));
+				let owners_store = crate::wallet::input_owners::InputOwnersStore::new(dyn_store);
+				let owners = runtime.block_on(owners_store.read(Vec::new())).unwrap();
+				let fail_stop = FailStopCell::new(None).0;
+				let wallet = Arc::new(Wallet::new(
+					bdk_wallet,
+					signers,
+					persister,
+					Vec::new(),
+					broadcaster,
+					fee_estimator,
+					Arc::new(chain_source),
+					payment_store,
+					Arc::clone(&runtime),
+					config,
+					logger,
+					payment_tracker,
+					facts_store,
+					HashSet::new(),
+					crate::wallet::owned_locks::OwnersState::new(owners_store, owners, fail_stop),
+				));
+				let _ = set_confirmed_coin(&wallet, 0, 0xf1, 90_000, 100);
+				let _ = set_confirmed_coin(&wallet, 1, 0xf4, 90_000, 100);
+				{
+					let mut locked = wallet.inner.lock().unwrap();
+					locked.apply_unconfirmed_txs([(anchor_tx, 10), (ordinary_tx, 11)]);
+					let _ = locked.take_staged();
+				}
+
+				runtime.block_on(async {
+					armed.store(true, Ordering::Release);
+					let block_id = |height| BlockId { height, hash: block_hash(height as u8) };
+					let event = bdk_wallet::WalletEvent::ChainTipChanged {
+						old_tip: block_id(100),
+						new_tip: block_id(101),
+					};
+					wallet.update_payment_store(vec![event], 101).await.unwrap();
+					assert!(
+						!armed.load(Ordering::Acquire),
+						"expected transient read error to fire for {fail_primary}"
+					);
+					while let Ok(pkg) = tokio::time::timeout(
+						Duration::from_millis(50),
+						wallet.broadcaster.next_package(),
+					)
+					.await
+					{
+						assert!(
+							pkg.into_sorted_transactions()
+								.iter()
+								.all(|tx| tx.compute_txid() != anc_id),
+							"unclassified AnchorBump must not rebroadcast after transient {fail_primary} read error"
+						);
+					}
+
+					// Next tip recovers cleanly: AnchorBump classifies and stays withheld while
+					// the ordinary send rebroadcasts.
+					let next_event = bdk_wallet::WalletEvent::ChainTipChanged {
+						old_tip: block_id(101),
+						new_tip: block_id(102),
+					};
+					wallet.update_payment_store(vec![next_event], 102).await.unwrap();
+					let pkg = tokio::time::timeout(
+						Duration::from_millis(200),
+						wallet.broadcaster.next_package(),
+					)
+					.await
+					.expect("ordinary send should rebroadcast on healthy tip");
+					assert_eq!(
+						pkg.into_sorted_transactions()
+							.iter()
+							.map(|tx| tx.compute_txid())
+							.collect::<Vec<_>>(),
+						vec![ord_id]
+					);
+					assert!(
+						tokio::time::timeout(
+							Duration::from_millis(50),
+							wallet.broadcaster.next_package(),
+						)
+						.await
+						.is_err(),
+						"classified AnchorBump must stay withheld on healthy tip"
+					);
+					let anc_rec = wallet.payment_stores.payment(&pid).await.unwrap().unwrap();
+					assert!(matches!(
+						anc_rec.kind,
+						PaymentKind::Onchain {
+							tx_type: Some(TransactionType::AnchorBump { .. }),
+							..
+						}
+					));
+				});
+			}
+		}
+
+		#[test]
+		fn prepared_send_apply_blocks_concurrent_bump_selection_before_persist() {
+			use lightning::util::persist::KVStore as _;
+			use std::future::Future;
+			use std::sync::atomic::{AtomicBool, Ordering};
+			use tokio::sync::Notify;
+
+			#[derive(Clone)]
+			struct TxGraphPersistBarrierStore {
+				inner: Arc<InMemoryStore>,
+				entered: Arc<Notify>,
+				release: Arc<Notify>,
+				armed: Arc<AtomicBool>,
+			}
+
+			impl lightning::util::persist::KVStore for TxGraphPersistBarrierStore {
+				fn read(
+					&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+				) -> impl Future<Output = Result<Vec<u8>, lightning::io::Error>> + 'static + Send {
+					self.inner.read(primary_namespace, secondary_namespace, key)
+				}
+
+				fn write(
+					&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+					buf: Vec<u8>,
+				) -> impl Future<Output = Result<(), lightning::io::Error>> + 'static + Send {
+					let should_pause = primary_namespace
+						== crate::io::BDK_WALLET_TX_GRAPH_PRIMARY_NAMESPACE
+						&& self.armed.swap(false, Ordering::AcqRel);
+					let entered = Arc::clone(&self.entered);
+					let release = Arc::clone(&self.release);
+					let fut = self.inner.write(primary_namespace, secondary_namespace, key, buf);
+					async move {
+						if should_pause {
+							entered.notify_one();
+							release.notified().await;
+						}
+						fut.await
+					}
+				}
+
+				fn remove(
+					&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+					lazy: bool,
+				) -> impl Future<Output = Result<(), lightning::io::Error>> + 'static + Send {
+					self.inner.remove(primary_namespace, secondary_namespace, key, lazy)
+				}
+
+				fn list(
+					&self, primary_namespace: &str, secondary_namespace: &str,
+				) -> impl Future<Output = Result<Vec<String>, lightning::io::Error>> + 'static + Send {
+					self.inner.list(primary_namespace, secondary_namespace)
+				}
+			}
+
+			impl lightning::util::persist::PaginatedKVStore for TxGraphPersistBarrierStore {
+				fn list_paginated(
+					&self, primary_namespace: &str, secondary_namespace: &str,
+					page_token: Option<lightning::util::persist::PageToken>,
+				) -> impl Future<
+					Output = Result<
+						lightning::util::persist::PaginatedListResponse,
+						lightning::io::Error,
+					>,
+				> + 'static
+				       + Send {
+					self.inner.list_paginated(primary_namespace, secondary_namespace, page_token)
+				}
+			}
+
+			// Prepare on a scratch node and copy only the prepared_onchain_txs record into a fresh
+			// barrier-backed store (simulating a crash after write_prepared_onchain_tx and before
+			// BDK persist).
+			let prep_store = TxGraphPersistBarrierStore {
+				inner: Arc::new(InMemoryStore::new()),
+				entered: Arc::new(Notify::new()),
+				release: Arc::new(Notify::new()),
+				armed: Arc::new(AtomicBool::new(false)),
+			};
+			let prep_node = test_node_with_store(prep_store.clone());
+			let prep_wallet = Arc::clone(&prep_node.wallet);
+			let coin = set_confirmed_coin(&prep_wallet, 0, 0xf3, 90_000, 100);
+			let op_id = crate::payment::OnchainOperationId {
+				payment_id: PaymentId([0xf3; 32]),
+				version: 0,
+			};
+			let dest = foreign_addr(3);
+			let prepared = prep_node
+				.runtime
+				.block_on(prep_wallet.prepare_send_to_address(
+					op_id,
+					&dest,
+					crate::wallet::PreparedSendAmount::Exact {
+						amount_sats: 20_000,
+						cur_anchor_reserve_sats: 0,
+					},
+					Some(FeeRate::from_sat_per_kwu(500)),
+					Some(1),
+				))
+				.unwrap();
+			let prepared_key = crate::wallet::prepared_tx::prepared_tx_key(op_id);
+			let raw_prepared = prep_node
+				.runtime
+				.block_on(prep_store.inner.read(
+					crate::io::PREPARED_ONCHAIN_TX_PERSISTENCE_PRIMARY_NAMESPACE,
+					crate::io::PREPARED_ONCHAIN_TX_PERSISTENCE_SECONDARY_NAMESPACE,
+					&prepared_key,
+				))
+				.unwrap();
+			drop(prep_wallet);
+			drop(prep_node);
+
+			let entered = Arc::new(Notify::new());
+			let release = Arc::new(Notify::new());
+			let armed = Arc::new(AtomicBool::new(false));
+			let store = TxGraphPersistBarrierStore {
+				inner: Arc::new(InMemoryStore::new()),
+				entered: Arc::clone(&entered),
+				release: Arc::clone(&release),
+				armed: Arc::clone(&armed),
+			};
+			let reloaded = test_node_with_store(store.clone());
+			let wallet = Arc::clone(&reloaded.wallet);
+			let reloaded_coin = set_confirmed_coin(&wallet, 0, 0xf3, 90_000, 100);
+			assert_eq!(reloaded_coin, coin);
+			let _ = wallet.inner.lock().unwrap().take_staged();
+
+			let coin_eligible_for_bump = |locked: &bdk_wallet::Wallet| {
+				let empty_claims = HashMap::new();
+				let classification = classify_bump_txs(locked, &empty_claims, &HashMap::new());
+				let empty_ops = HashSet::new();
+				let empty_txids = HashSet::new();
+				let eligible = eligible_bump_utxos(
+					locked,
+					&empty_claims,
+					&classification,
+					&BumpEligibilityQuery {
+						locked_excluded: &empty_ops,
+						closing_unpromoted_round_txids: &empty_txids,
+						event_used_coins: &empty_ops,
+						allowed_own_outpoints: &empty_ops,
+						preimage_channel_id: None,
+						rep_wallet_inputs: &empty_ops,
+					},
+				);
+				eligible.tier1.iter().chain(eligible.tier2.iter()).any(|u| u.outpoint == coin)
+			};
+			assert!(
+				coin_eligible_for_bump(&wallet.inner.lock().unwrap()),
+				"control: coin must be eligible for bump selection before prepared apply"
+			);
+
+			reloaded.runtime.block_on(async {
+				store
+					.inner
+					.write(
+						crate::io::PREPARED_ONCHAIN_TX_PERSISTENCE_PRIMARY_NAMESPACE,
+						crate::io::PREPARED_ONCHAIN_TX_PERSISTENCE_SECONDARY_NAMESPACE,
+						&prepared_key,
+						raw_prepared,
+					)
+					.await
+					.unwrap();
+				armed.store(true, Ordering::Release);
+				let w_task = Arc::clone(&wallet);
+				let handle = tokio::spawn(async move {
+					w_task.broadcast_prepared_onchain_tx(op_id).await.unwrap()
+				});
+
+				tokio::time::timeout(Duration::from_secs(5), entered.notified())
+					.await
+					.expect("ensure_prepared_tx_applied must reach tx_graph persist");
+
+				{
+					let locked = wallet.inner.lock().unwrap();
+					assert!(
+						locked.transactions().any(|t| t.tx_node.txid == prepared.txid),
+						"prepared tx must be canonical before tx_graph persist"
+					);
+					assert!(
+						!coin_eligible_for_bump(&locked),
+						"bump selection must not pick coin spent by in-flight prepared apply"
+					);
+				}
+
+				release.notify_one();
+				assert_eq!(
+					handle.await.unwrap(),
+					crate::wallet::PreparedBroadcastOutcome::Broadcast { txid: prepared.txid }
+				);
+			});
 		}
 	}
 }
