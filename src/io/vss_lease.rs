@@ -27,8 +27,9 @@ use crate::io::vss_store::{CustomRetryPolicy, VssStoreBuildError};
 use crate::logger::{log_error, log_warn, LdkLogger, Logger};
 
 const DEFAULT_RENEW_INTERVAL: Duration = Duration::from_secs(10);
-// A lazy removal can take about 92 seconds when each attempt first has to log in.
-const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(100);
+// A lazy removal may first look up its key's version. Each of its two requests can take about 92
+// seconds when every attempt first has to log in.
+const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(200);
 
 /// A 32-byte identifier a host keeps in non-volatile storage, one per device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -488,6 +489,10 @@ impl LeaseSession {
 	pub(crate) fn mutation_error(&self, error: VssError, context: String) -> io::Error {
 		match error {
 			VssError::LeaseEpochMismatchError(_) => self.lose(),
+			// Only one writer holds the lease, so another version means the store is not as written.
+			e @ VssError::ConflictError(_) => {
+				io::Error::new(ErrorKind::InvalidData, format!("{}: {}", context, e))
+			},
 			e => io::Error::new(ErrorKind::Other, format!("{}: {}", context, e)),
 		}
 	}

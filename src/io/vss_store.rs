@@ -52,6 +52,7 @@ use crate::io::vss_lease::{setup_error, AcquiredLease, LeaseOptions, LeaseSessio
 pub use crate::io::vss_lease::{
 	LeasePolicy, PersistentDeviceId, VssLeaseLost, VssReleaseError, VssStartMode,
 };
+use crate::io::vss_versions::{check_sealed, Mutation, VersionCache};
 use crate::lnurl_auth::LNURL_AUTH_HARDENED_CHILD_INDEX;
 use crate::logger::{log_error, LdkLogger, Logger};
 use crate::runtime::StoreRuntime;
@@ -504,6 +505,7 @@ struct VssStoreInner {
 	// Per-key locks that ensures that we don't have concurrent writes to the same namespace/key.
 	// The lock also encapsulates the latest written version per key.
 	locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<u64>>>>,
+	versions: VersionCache,
 	// Held by the one lazy removal that may run at a time.
 	lazy_removal_permit: tokio::sync::Mutex<()>,
 }
@@ -528,6 +530,7 @@ impl VssStoreInner {
 			key_obfuscator,
 			entropy_source,
 			locks,
+			versions: VersionCache::default(),
 			lazy_removal_permit: tokio::sync::Mutex::new(()),
 		}
 	}
@@ -684,21 +687,62 @@ impl VssStoreInner {
 
 		// unwrap safety: resp.value must be always present for a non-erroneous VSS response, otherwise
 		// it is an API-violation which is converted to [`VssError::InternalServerError`] in [`VssClient`]
-		let storable =
-			Storable::decode(&resp.value.expect("VSS response must contain a value").value[..])
-				.map_err(|e| {
-					let msg = format!(
-						"Failed to decode data read from key {}/{}/{}: {}",
-						primary_namespace, secondary_namespace, key, e
-					);
-					Error::new(ErrorKind::InvalidData, msg)
-				})?;
+		let value = resp.value.expect("VSS response must contain a value");
+		let storable = Storable::decode(&value.value[..]).map_err(|e| {
+			let msg = format!(
+				"Failed to decode data read from key {}/{}/{}: {}",
+				primary_namespace, secondary_namespace, key, e
+			);
+			Error::new(ErrorKind::InvalidData, msg)
+		})?;
 
 		let storable_builder = StorableBuilder::new(VssEntropySource(&self.entropy_source));
 		let aad =
 			if self.schema_version == VssSchemaVersion::V1 { store_key.as_bytes() } else { &[] };
-		let decrypted = storable_builder.deconstruct(storable, &self.data_encryption_key, aad)?.0;
+		let (decrypted, sealed) =
+			storable_builder.deconstruct(storable, &self.data_encryption_key, aad)?;
+		check_sealed(value.version, sealed).map_err(|e| {
+			let msg = format!(
+				"Refusing key {}/{}/{}: {}",
+				primary_namespace, secondary_namespace, key, e
+			);
+			Error::new(ErrorKind::InvalidData, msg)
+		})?;
 		Ok(decrypted)
+	}
+
+	/// The version a write to or removal of `store_key` has to name, asking the server if unknown.
+	/// The caller must hold the key's lock.
+	async fn expected_version(
+		&self, client: &VssClient<CustomRetryPolicy>, store_key: &str,
+	) -> io::Result<Option<i64>> {
+		if let Some(version) = self.versions.get(store_key) {
+			return Ok(version);
+		}
+		let mut request = ListKeyVersionsRequest {
+			store_id: self.store_id.clone(),
+			key_prefix: Some(store_key.to_string()),
+			page_token: None,
+			page_size: Some(1),
+		};
+		loop {
+			let response = client.list_key_versions(&request).await.map_err(|e| {
+				let msg = format!("Failed to look up the version of {}: {}", store_key, e);
+				Error::new(ErrorKind::Other, msg)
+			})?;
+			// The prefix also matches longer keys, which may come first.
+			if let Some(found) = response.key_versions.iter().find(|kv| kv.key == store_key) {
+				if found.version < 1 {
+					let msg = format!("Key {} is at version {}", store_key, found.version);
+					return Err(Error::new(ErrorKind::InvalidData, msg));
+				}
+				return Ok(Some(found.version));
+			}
+			request.page_token = response.next_page_token.filter(|t| !t.is_empty());
+			if request.page_token.is_none() || response.key_versions.is_empty() {
+				return Ok(None);
+			}
+		}
 	}
 
 	async fn write_internal(
@@ -714,28 +758,37 @@ impl VssStoreInner {
 		)?;
 
 		let store_key = self.build_obfuscated_key(&primary_namespace, &secondary_namespace, &key);
-		let vss_version = -1;
-		let storable_builder = StorableBuilder::new(VssEntropySource(&self.entropy_source));
-		let aad =
-			if self.schema_version == VssSchemaVersion::V1 { store_key.as_bytes() } else { &[] };
-		let storable =
-			storable_builder.build(buf.to_vec(), vss_version, &self.data_encryption_key, aad);
-		let request = PutObjectRequest {
-			store_id: self.store_id.clone(),
-			global_version: None,
-			transaction_items: vec![KeyValue {
-				key: store_key,
-				version: vss_version,
-				value: storable.encode_to_vec(),
-				key_seq: Some(key_seq(version)),
-			}],
-			delete_items: vec![],
-			lease_epoch: Some(self.lease.epoch()),
-		};
-
 		self.execute_locked_write(inner_lock_ref, locking_key, version, async move || {
 			self.lease.check_held()?;
-			client.put_object(&request).await.map_err(|e| {
+			let expected = self.expected_version(client, &store_key).await?;
+			let sealed = expected.unwrap_or(0).checked_add(1).ok_or_else(|| {
+				let msg = format!("The version of key {} is exhausted", store_key);
+				Error::new(ErrorKind::InvalidData, msg)
+			})?;
+			let storable_builder = StorableBuilder::new(VssEntropySource(&self.entropy_source));
+			let aad = if self.schema_version == VssSchemaVersion::V1 {
+				store_key.as_bytes()
+			} else {
+				&[]
+			};
+			let storable = storable_builder.build(buf, sealed, &self.data_encryption_key, aad);
+			let request = PutObjectRequest {
+				store_id: self.store_id.clone(),
+				global_version: None,
+				transaction_items: vec![KeyValue {
+					key: store_key.clone(),
+					version: expected.unwrap_or(0),
+					value: storable.encode_to_vec(),
+					key_seq: Some(key_seq(version)),
+				}],
+				delete_items: vec![],
+				lease_epoch: Some(self.lease.epoch()),
+			};
+
+			self.lease.check_held()?;
+			let result = client.put_object(&request).await;
+			self.versions.settle(&store_key, expected, Mutation::Put, &result);
+			result.map_err(|e| {
 				let context = format!(
 					"Failed to write to key {}/{}/{}",
 					primary_namespace, secondary_namespace, key
@@ -760,24 +813,28 @@ impl VssStoreInner {
 			"remove",
 		)?;
 
-		let obfuscated_key =
-			self.build_obfuscated_key(&primary_namespace, &secondary_namespace, &key);
+		let store_key = self.build_obfuscated_key(&primary_namespace, &secondary_namespace, &key);
 
-		let key_value = KeyValue {
-			key: obfuscated_key,
-			version: -1,
-			value: vec![],
-			key_seq: Some(key_seq(version)),
-		};
 		self.execute_locked_write(inner_lock_ref, locking_key, version, async move || {
+			self.lease.check_held()?;
+			let expected = self.expected_version(client, &store_key).await?;
+			// Sent even for an absent key: the server then records `key_seq`, which refuses an
+			// earlier write that is still on its way.
 			let request = DeleteObjectRequest {
 				store_id: self.store_id.clone(),
-				key_value: Some(key_value),
+				key_value: Some(KeyValue {
+					key: store_key.clone(),
+					version: expected.unwrap_or(0),
+					value: vec![],
+					key_seq: Some(key_seq(version)),
+				}),
 				lease_epoch: Some(self.lease.epoch()),
 			};
 
 			self.lease.check_held()?;
-			client.delete_object(&request).await.map_err(|e| {
+			let result = client.delete_object(&request).await;
+			self.versions.settle(&store_key, expected, Mutation::Delete, &result);
+			result.map_err(|e| {
 				let context = format!(
 					"Failed to delete key {}/{}/{}",
 					primary_namespace, secondary_namespace, key
@@ -938,7 +995,9 @@ impl VssStoreInner {
 	}
 }
 
-fn derive_data_encryption_and_obfuscation_keys(vss_seed: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
+pub(super) fn derive_data_encryption_and_obfuscation_keys(
+	vss_seed: &[u8; 32],
+) -> ([u8; 32], [u8; 32]) {
 	let hkdf = |initial_key_material: &[u8], salt: &[u8]| -> [u8; 32] {
 		let mut engine = HmacEngine::<sha256::Hash>::new(salt);
 		engine.input(initial_key_material);
@@ -1019,17 +1078,17 @@ async fn determine_and_write_schema_version(
 
 		// unwrap safety: resp.value must be always present for a non-erroneous VSS response, otherwise
 		// it is an API-violation which is converted to [`VssError::InternalServerError`] in [`VssClient`]
-		let storable =
-			Storable::decode(&resp.value.expect("VSS response must contain a value").value[..])
-				.map_err(|e| unsupported(format!("an undecodable version: {}", e)))?;
+		let value = resp.value.expect("VSS response must contain a value");
+		let storable = Storable::decode(&value.value[..])
+			.map_err(|e| unsupported(format!("an undecodable version: {}", e)))?;
 
 		let storable_builder = StorableBuilder::new(VssEntropySource(entropy_source));
 		// Schema version was added starting with V1, so if set at all, we use the key as `aad`
 		let aad = store_key.as_bytes();
-		let decrypted = storable_builder
+		let (decrypted, sealed) = storable_builder
 			.deconstruct(storable, &data_encryption_key, aad)
-			.map_err(|e| unsupported(format!("an undecryptable version: {}", e)))?
-			.0;
+			.map_err(|e| unsupported(format!("an undecryptable version: {}", e)))?;
+		check_sealed(value.version, sealed).map_err(|e| unsupported(format!("a version {}", e)))?;
 
 		match Readable::read(&mut &*decrypted) {
 			Ok(VssSchemaVersion::V1) => Ok(VssSchemaVersion::V1),
@@ -1059,17 +1118,15 @@ async fn determine_and_write_schema_version(
 		let encoded_version = schema_version.encode();
 
 		let storable_builder = StorableBuilder::new(VssEntropySource(entropy_source));
-		let vss_version = -1;
 		let aad = store_key.as_bytes();
-		let storable =
-			storable_builder.build(encoded_version, vss_version, &data_encryption_key, aad);
+		let storable = storable_builder.build(encoded_version, 1, &data_encryption_key, aad);
 
 		let request = PutObjectRequest {
 			store_id: store_id.to_string(),
 			global_version: None,
 			transaction_items: vec![KeyValue {
 				key: store_key,
-				version: vss_version,
+				version: 0,
 				value: storable.encode_to_vec(),
 				key_seq: Some(1),
 			}],
@@ -1603,7 +1660,12 @@ pub(super) mod local_server_tests {
 				"/putObjects" => {
 					let request = PutObjectRequest::decode(body).unwrap();
 					let written = request.transaction_items.into_iter();
-					self.objects.lock().unwrap().extend(written.map(|kv| (kv.key.clone(), kv)));
+					self.objects
+						.lock()
+						.unwrap()
+						.extend(written.map(|kv| {
+							(kv.key.clone(), KeyValue { version: kv.version + 1, ..kv })
+						}));
 					Ok(PutObjectResponse::default().encode_to_vec())
 				},
 				_ => Ok(free_lease_response(path).expect("unexpected VSS endpoint")),

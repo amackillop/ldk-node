@@ -19,8 +19,8 @@ use vss_client::headers::FixedHeaders;
 use vss_client::types::{
 	AcquireLeaseRequest, AcquireLeaseResponse, DeleteObjectRequest, DeleteObjectResponse,
 	ErrorCode, ErrorResponse, GetLeaseResponse, GetObjectRequest, GetObjectResponse, KeyValue,
-	LeaseState, ListKeyVersionsResponse, PutObjectRequest, PutObjectResponse, ReleaseLeaseRequest,
-	ReleaseLeaseResponse, RenewLeaseResponse,
+	LeaseState, ListKeyVersionsRequest, ListKeyVersionsResponse, PutObjectRequest,
+	PutObjectResponse, ReleaseLeaseRequest, ReleaseLeaseResponse, RenewLeaseResponse,
 };
 
 use crate::entropy::NodeEntropy;
@@ -45,30 +45,38 @@ pub(super) fn free_lease_response(path: &str) -> Option<Vec<u8>> {
 }
 
 #[derive(Clone, Copy)]
-enum Fault {
+pub(super) enum Fault {
 	Refuse(ErrorCode),
 	/// What a server without the route answers.
 	UnknownRoute,
+	/// Applies the request, then answers with more than a small client accepts.
+	Oversized,
 }
 
 #[derive(Default)]
-struct Script {
+pub(super) struct Script {
 	observed: GetLeaseResponse,
 	faults: HashMap<&'static str, Fault>,
 	/// How many more requests to a route fail with a server error.
 	transient: HashMap<&'static str, usize>,
 	delays: HashMap<&'static str, Duration>,
-	objects: HashMap<String, KeyValue>,
+	pub(super) objects: HashMap<String, KeyValue>,
 	requests: Vec<(String, Vec<u8>)>,
 }
 
-struct MockVss {
+impl Script {
+	pub(super) fn clear_faults(&mut self) {
+		self.faults.clear();
+	}
+}
+
+pub(super) struct MockVss {
 	url: String,
-	script: Mutex<Script>,
+	pub(super) script: Mutex<Script>,
 }
 
 impl MockVss {
-	fn start() -> Arc<Self> {
+	pub(super) fn start() -> Arc<Self> {
 		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
 		let url = format!("http://{}", listener.local_addr().unwrap());
 		let server = Arc::new(Self { url, script: Mutex::default() });
@@ -111,12 +119,13 @@ impl MockVss {
 			(status, response.encode_to_vec())
 		};
 		let mut script = self.script.lock().unwrap();
+		let oversized = matches!(script.faults.get(path), Some(Fault::Oversized));
 		match script.faults.get(path) {
 			Some(Fault::Refuse(error_code)) => return refusal(*error_code),
 			Some(Fault::UnknownRoute) => {
 				return ("400 Bad Request", b"Invalid request path.".to_vec())
 			},
-			None => {},
+			Some(Fault::Oversized) | None => {},
 		}
 		if let Some(left) = script.transient.get_mut(path).filter(|left| **left > 0) {
 			*left -= 1;
@@ -139,15 +148,36 @@ impl MockVss {
 					None => return refusal(ErrorCode::NoSuchKeyException),
 				}
 			},
-			"/listKeyVersions" => ListKeyVersionsResponse {
-				key_versions: script.objects.values().cloned().collect(),
-				..Default::default()
-			}
-			.encode_to_vec(),
+			"/listKeyVersions" => {
+				let request = ListKeyVersionsRequest::decode(body).unwrap();
+				let prefix = request.key_prefix.unwrap_or_default();
+				let after = request.page_token;
+				// Descending, so that a longer key is listed before the key it extends.
+				let mut matching: Vec<_> = script
+					.objects
+					.values()
+					.filter(|kv| kv.key.starts_with(&prefix))
+					.filter(|kv| after.as_ref().map_or(true, |after| kv.key < *after))
+					.cloned()
+					.collect();
+				matching.sort_by(|a, b| b.key.cmp(&a.key));
+				let size = request.page_size.map_or(matching.len(), |size| size as usize);
+				let next_page_token =
+					(matching.len() > size).then(|| matching[size - 1].key.clone());
+				matching.truncate(size);
+				ListKeyVersionsResponse {
+					key_versions: matching,
+					next_page_token,
+					..Default::default()
+				}
+				.encode_to_vec()
+			},
 			"/putObjects" => {
 				let request = PutObjectRequest::decode(body).unwrap();
 				let written = request.transaction_items.into_iter();
-				script.objects.extend(written.map(|kv| (kv.key.clone(), kv)));
+				script.objects.extend(
+					written.map(|kv| (kv.key.clone(), KeyValue { version: kv.version + 1, ..kv })),
+				);
 				PutObjectResponse::default().encode_to_vec()
 			},
 			"/deleteObject" => {
@@ -157,6 +187,7 @@ impl MockVss {
 			},
 			_ => free_lease_response(path).expect("unexpected VSS endpoint"),
 		};
+		let body = if oversized { vec![0; 4096] } else { body };
 		("200 OK", body)
 	}
 
@@ -169,7 +200,7 @@ impl MockVss {
 		};
 	}
 
-	fn fault(&self, path: &'static str, fault: Fault) {
+	pub(super) fn fault(&self, path: &'static str, fault: Fault) {
 		self.script.lock().unwrap().faults.insert(path, fault);
 	}
 
@@ -185,11 +216,11 @@ impl MockVss {
 		self.script.lock().unwrap().requests.iter().map(|(path, _)| path.clone()).collect()
 	}
 
-	fn count(&self, path: &str) -> usize {
+	pub(super) fn count(&self, path: &str) -> usize {
 		self.paths().iter().filter(|p| *p == path).count()
 	}
 
-	fn requests<M: Message + Default>(&self, path: &str) -> Vec<M> {
+	pub(super) fn requests<M: Message + Default>(&self, path: &str) -> Vec<M> {
 		let script = self.script.lock().unwrap();
 		let matching = script.requests.iter().filter(|(p, _)| p == path);
 		matching.map(|(_, body)| M::decode(&body[..]).unwrap()).collect()
@@ -204,7 +235,7 @@ impl MockVss {
 	}
 }
 
-fn open(server: &MockVss, options: VssOptions) -> Result<VssStore, VssStoreBuildError> {
+pub(super) fn open(server: &MockVss, options: VssOptions) -> Result<VssStore, VssStoreBuildError> {
 	VssStore::new(
 		server.url.clone(),
 		"store".to_string(),
@@ -215,13 +246,13 @@ fn open(server: &MockVss, options: VssOptions) -> Result<VssStore, VssStoreBuild
 	)
 }
 
-fn start_mode(start_mode: VssStartMode) -> VssOptions {
+pub(super) fn start_mode(start_mode: VssStartMode) -> VssOptions {
 	let mut options = VssOptions::default();
 	options.lease.start_mode = start_mode;
 	options
 }
 
-fn refused(server: &MockVss, options: VssOptions) -> VssStoreBuildError {
+pub(super) fn refused(server: &MockVss, options: VssOptions) -> VssStoreBuildError {
 	open(server, options).map(|_| ()).expect_err("the store should be refused")
 }
 
@@ -237,15 +268,15 @@ fn timed(
 }
 
 /// Options under which only the test's own requests can find the lease lost.
-fn no_renewal() -> (VssOptions, Receiver<VssLeaseLost>) {
+pub(super) fn no_renewal() -> (VssOptions, Receiver<VssLeaseLost>) {
 	timed(Duration::from_secs(3600), Duration::from_secs(5))
 }
 
-async fn write(store: &VssStore, key: &str) -> io::Result<()> {
+pub(super) async fn write(store: &VssStore, key: &str) -> io::Result<()> {
 	KVStore::write(store, "namespace", "", key, vec![1]).await
 }
 
-async fn remove(store: &VssStore, key: &str, lazy: bool) -> io::Result<()> {
+pub(super) async fn remove(store: &VssStore, key: &str, lazy: bool) -> io::Result<()> {
 	KVStore::remove(store, "namespace", "", key, lazy).await
 }
 

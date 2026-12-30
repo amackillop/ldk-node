@@ -22,6 +22,8 @@ mod vss_lease;
 mod vss_lease_tests;
 #[cfg(feature = "storage-vss")]
 pub mod vss_store;
+#[cfg(feature = "storage-vss")]
+mod vss_versions;
 
 /// The event queue will be persisted under this key.
 pub(crate) const EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE: &str = "";
