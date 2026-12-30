@@ -7,6 +7,8 @@
 
 //! Objects and traits for data persistence.
 
+#[cfg(feature = "storage-vss")]
+pub mod freshness;
 #[cfg(feature = "storage-filesystem")]
 pub(crate) mod fs_store;
 #[cfg(feature = "storage-postgres")]
@@ -16,10 +18,14 @@ pub mod sqlite_store;
 #[cfg(test)]
 pub(crate) mod test_utils;
 pub(crate) mod utils;
+#[cfg(all(test, feature = "storage-vss"))]
+mod vss_freshness_tests;
 #[cfg(feature = "storage-vss")]
 mod vss_lease;
 #[cfg(all(test, feature = "storage-vss"))]
 mod vss_lease_tests;
+#[cfg(feature = "storage-vss")]
+mod vss_manifest;
 #[cfg(feature = "storage-vss")]
 pub mod vss_store;
 #[cfg(feature = "storage-vss")]

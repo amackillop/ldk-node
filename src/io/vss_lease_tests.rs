@@ -174,6 +174,9 @@ impl MockVss {
 			},
 			"/putObjects" => {
 				let request = PutObjectRequest::decode(body).unwrap();
+				for removed in &request.delete_items {
+					script.objects.remove(&removed.key);
+				}
 				let written = request.transaction_items.into_iter();
 				script.objects.extend(
 					written.map(|kv| (kv.key.clone(), KeyValue { version: kv.version + 1, ..kv })),
@@ -191,7 +194,7 @@ impl MockVss {
 		("200 OK", body)
 	}
 
-	fn observed(&self, state: LeaseState, lease_epoch: i64, initialized: bool) {
+	pub(super) fn observed(&self, state: LeaseState, lease_epoch: i64, initialized: bool) {
 		self.script.lock().unwrap().observed = GetLeaseResponse {
 			state: state.into(),
 			lease_epoch,
@@ -208,7 +211,7 @@ impl MockVss {
 		self.script.lock().unwrap().transient.insert(path, 1);
 	}
 
-	fn delay(&self, path: &'static str, delay: Duration) {
+	pub(super) fn delay(&self, path: &'static str, delay: Duration) {
 		self.script.lock().unwrap().delays.insert(path, delay);
 	}
 
@@ -226,7 +229,7 @@ impl MockVss {
 		matching.map(|(_, body)| M::decode(&body[..]).unwrap()).collect()
 	}
 
-	async fn wait_for(&self, path: &str, count: usize) {
+	pub(super) async fn wait_for(&self, path: &str, count: usize) {
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
 		while self.count(path) < count {
 			assert!(tokio::time::Instant::now() < deadline, "no {count} requests to {path}");

@@ -47,12 +47,18 @@ use vss_client::util::storable_builder::{EntropySource, StorableBuilder};
 
 use crate::builder::optionally_install_rustls_cryptoprovider;
 use crate::entropy::NodeEntropy;
+use crate::io::freshness::FreshnessOptions;
+pub use crate::io::freshness::{
+	FreshnessCell, FreshnessCellError, FreshnessCellState, FreshnessHandoffState, FreshnessMark,
+	FreshnessMismatch, FreshnessStartMode, KeyMismatch, StoreIdentity,
+};
 use crate::io::utils::check_namespace_key_validity;
 use crate::io::vss_lease::{setup_error, AcquiredLease, LeaseOptions, LeaseSession};
 pub use crate::io::vss_lease::{
 	LeasePolicy, PersistentDeviceId, VssLeaseLost, VssReleaseError, VssStartMode,
 };
-use crate::io::vss_versions::{check_sealed, Mutation, VersionCache};
+use crate::io::vss_manifest::{Freshness, SendState, Slot, MANIFEST_KEY};
+use crate::io::vss_versions::{check_sealed, Mutation, VersionCache, VersionMismatch};
 use crate::lnurl_auth::LNURL_AUTH_HARDENED_CHILD_INDEX;
 use crate::logger::{log_error, LdkLogger, Logger};
 use crate::runtime::StoreRuntime;
@@ -82,7 +88,7 @@ impl_writeable_tlv_based_enum!(VssSchemaVersion,
 
 const PAGE_SIZE: i32 = 50;
 
-// `key_seq` 1 belongs to the write of the schema version during setup.
+// `key_seq` 1 belongs to the writes made during setup.
 const FIRST_WRITE_VERSION: u64 = 2;
 
 const VSS_HARDENED_CHILD_INDEX: u32 = 877;
@@ -101,13 +107,7 @@ const INTERNAL_RUNTIME_WORKERS: usize = 2;
 /// [VSS]: https://github.com/lightningdevkit/vss-server/blob/main/README.md
 #[derive(Clone)]
 pub struct VssStore {
-	inner: Arc<VssStoreInner>,
-	// Version counter to ensure that writes are applied in the correct order. It is assumed that read and list
-	// operations aren't sensitive to the order of execution.
-	#[cfg(target_has_atomic = "64")]
-	next_version: Arc<AtomicU64>,
-	#[cfg(not(target_has_atomic = "64"))]
-	next_version: Arc<Mutex<u64>>,
+	pub(super) inner: Arc<VssStoreInner>,
 	// A VSS-internal runtime that drives VSS I/O independently from the node runtime.
 	internal_runtime: Option<Arc<StoreRuntime>>,
 	logger: Arc<Logger>,
@@ -118,10 +118,6 @@ impl VssStore {
 		base_url: String, store_id: String, vss_seed: [u8; 32],
 		header_provider: Arc<dyn VssHeaderProvider>, logger: Arc<Logger>, options: VssOptions,
 	) -> Result<Self, VssStoreBuildError> {
-		#[cfg(target_has_atomic = "64")]
-		let next_version = Arc::new(AtomicU64::new(FIRST_WRITE_VERSION));
-		#[cfg(not(target_has_atomic = "64"))]
-		let next_version = Arc::new(Mutex::new(FIRST_WRITE_VERSION));
 		let internal_runtime = Arc::new(
 			StoreRuntime::new("ldk-node-vss-runtime", INTERNAL_RUNTIME_WORKERS, "VSS").map_err(
 				|e| {
@@ -134,7 +130,6 @@ impl VssStore {
 		let (data_encryption_key, obfuscation_master_key) =
 			derive_data_encryption_and_obfuscation_keys(&vss_seed);
 		let key_obfuscator = KeyObfuscator::new(obfuscation_master_key);
-		let setup_key_obfuscator = KeyObfuscator::new(obfuscation_master_key);
 
 		let mut entropy_seed = [0u8; 32];
 		getrandom::fill(&mut entropy_seed).expect("Failed to generate random bytes");
@@ -159,79 +154,68 @@ impl VssStore {
 		let renew_client = new_client(renew_retry_policy());
 
 		let runtime_handle = internal_runtime.handle().clone();
-		let (lease, schema_version) = std::thread::scope(|scope| {
-			scope
-				.spawn(|| {
-					runtime_handle.block_on(async {
-						let lease = AcquiredLease::acquire(
-							&setup_client,
-							&base_url,
-							&store_id,
-							&options.lease,
-						)
-						.await?;
-						let schema_version = determine_and_write_schema_version(
-							&setup_client,
-							&store_id,
-							&lease,
-							data_encryption_key,
-							&setup_key_obfuscator,
-							&entropy_source,
-						)
-						.await;
-						match schema_version {
-							Ok(schema_version) => Ok((lease, schema_version)),
-							Err(e) => {
-								// Nothing has started that could still write. A store in use
-								// has a successor, which the server would not let us release.
-								if !matches!(e, VssStoreBuildError::KVStoreAlreadyInUse { .. }) {
-									if let Err(release_error) = lease.release(&release_client).await
-									{
-										log_error!(
-											logger,
-											"Failed to release the VSS lease after a failed setup: {}",
-											release_error
-										);
-									}
-								}
-								Err(e)
-							},
-						}
-					})
-				})
-				.join()
-		})
-		.map_err(|_| {
-			log_error!(logger, "VSS setup task panicked");
-			VssStoreBuildError::StoreSetupFailed
-		})??;
+		let setup_logger = Arc::clone(&logger);
+		let setup = async move {
+			let freshness = Freshness::read_cell(options.freshness, &base_url, &store_id).await?;
+			let lease = AcquiredLease::acquire(
+				&setup_client,
+				&base_url,
+				&store_id,
+				&options.lease,
+				&|observed, store_epoch| freshness.check_before_acquire(observed, store_epoch),
+			)
+			.await?;
+			let (initialized, store_epoch) = (lease.initialized, lease.store_epoch);
+			let lease = LeaseSession::new(lease, options.lease, Arc::clone(&setup_logger));
+			let inner = VssStoreInner::new(
+				release_client,
+				data_client,
+				lazy_removal_client,
+				lease,
+				store_id,
+				data_encryption_key,
+				key_obfuscator,
+				entropy_source,
+				freshness,
+			);
+			if let Err(e) = inner.open(&setup_client, initialized, store_epoch).await {
+				// Nothing has started that could still write. A store in use has a successor,
+				// which the server would not let us release.
+				if !matches!(e, VssStoreBuildError::KVStoreAlreadyInUse { .. }) {
+					if let Err(release_error) = inner.lease.release(&inner.release_client).await {
+						log_error!(
+							setup_logger,
+							"Failed to release the VSS lease after a failed setup: {}",
+							release_error
+						);
+					}
+				}
+				return Err(e);
+			}
+			// Started here so that a takeover during `open` fails the build instead of losing
+			// the lease of a store that no host holds yet.
+			inner.lease.start_renewal(renew_client, &tokio::runtime::Handle::current());
+			Ok(inner)
+		};
+		let inner =
+			std::thread::scope(|scope| scope.spawn(|| runtime_handle.block_on(setup)).join())
+				.map_err(|_| {
+					log_error!(logger, "VSS setup task panicked");
+					VssStoreBuildError::StoreSetupFailed
+				})??;
 
-		let lease = LeaseSession::start(
-			lease,
-			options.lease,
-			renew_client,
-			internal_runtime.handle(),
-			Arc::clone(&logger),
-		);
-
-		let inner = Arc::new(VssStoreInner::new(
-			schema_version,
-			release_client,
-			data_client,
-			lazy_removal_client,
-			lease,
-			store_id,
-			data_encryption_key,
-			key_obfuscator,
-			entropy_source,
-		));
-
-		Ok(Self { inner, next_version, internal_runtime: Some(internal_runtime), logger })
+		Ok(Self { inner: Arc::new(inner), internal_runtime: Some(internal_runtime), logger })
 	}
 
 	/// Returns the loss of this store's lease, after which the node must halt.
 	pub fn lease_lost(&self) -> Option<VssLeaseLost> {
 		self.inner.lease.lost()
+	}
+
+	/// Whether this start showed the store not to be rolled back: it created the store, or matched
+	/// it against a [`FreshnessCell`] that had already seen it.
+	pub fn is_freshness_proven(&self) -> bool {
+		self.inner.freshness.proven()
 	}
 
 	/// Releases the lease, so that the next instance can acquire it without a takeover.
@@ -281,17 +265,7 @@ impl VssStore {
 	fn get_new_version_and_lock_ref(
 		&self, locking_key: String,
 	) -> (Arc<tokio::sync::Mutex<u64>>, u64) {
-		#[cfg(target_has_atomic = "64")]
-		let version = self.next_version.fetch_add(1, Ordering::Relaxed);
-		#[cfg(not(target_has_atomic = "64"))]
-		let version = {
-			let mut counter = self.next_version.lock().unwrap();
-			let next = counter.wrapping_add(1);
-			std::mem::replace(&mut *counter, next)
-		};
-		if version == u64::MAX {
-			panic!("VssStore version counter overflowed");
-		}
+		let version = self.inner.next_version();
 
 		// Get a reference to the inner lock. We do this early so that the arc can double as an in-flight counter for
 		// cleaning up unused locks.
@@ -308,12 +282,19 @@ impl KVStore for VssStore {
 		let primary_namespace = primary_namespace.to_string();
 		let secondary_namespace = secondary_namespace.to_string();
 		let key = key.to_string();
+		let locking_key = self.build_locking_key(&primary_namespace, &secondary_namespace, &key);
 		let inner = Arc::clone(&self.inner);
 		let runtime = self.internal_runtime();
 		async move {
 			let task = runtime.spawn(async move {
 				inner
-					.read_internal(&inner.data_client, primary_namespace, secondary_namespace, key)
+					.read_verified(
+						&inner.data_client,
+						primary_namespace,
+						secondary_namespace,
+						key,
+						locking_key,
+					)
 					.await
 			});
 			task.await.map_err(|e| {
@@ -324,6 +305,7 @@ impl KVStore for VssStore {
 	fn write(
 		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
 	) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
+		self.inner.freshness.unpin(primary_namespace, secondary_namespace, key);
 		let prepared = self.inner.lease.admit().map(|in_flight| {
 			let locking_key = self.build_locking_key(primary_namespace, secondary_namespace, key);
 			let (inner_lock_ref, version) = self.get_new_version_and_lock_ref(locking_key.clone());
@@ -337,6 +319,8 @@ impl KVStore for VssStore {
 		async move {
 			let (in_flight, inner_lock_ref, locking_key, version) = prepared?;
 			let lease = Arc::clone(&inner.lease);
+			let pending = inner.freshness.pending_ack();
+			let send = pending.state();
 			let task = runtime.spawn(async move {
 				let _in_flight = in_flight;
 				inner
@@ -349,16 +333,20 @@ impl KVStore for VssStore {
 						secondary_namespace,
 						key,
 						buf,
+						&send,
 					)
 					.await
 			});
-			task.await.map_err(|e| lease.task_error(e))?
+			let result = task.await;
+			pending.acknowledge();
+			result.map_err(|e| lease.task_error(e))?
 		}
 	}
 	fn remove(
 		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
 	) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
 		// A lazy removal is admitted only once it has its turn, so that a release drops it.
+		self.inner.freshness.unpin(primary_namespace, secondary_namespace, key);
 		let admitted = if lazy {
 			self.inner.lease.check_open().map(|()| None)
 		} else {
@@ -371,7 +359,9 @@ impl KVStore for VssStore {
 			let secondary_namespace = secondary_namespace.to_string();
 			let key = key.to_string();
 			let inner = Arc::clone(&self.inner);
-			async move {
+			let pending = inner.freshness.pending_ack();
+			let send = pending.state();
+			let removal = async move {
 				// Taken before the key's lock, so that a removal waiting its turn never holds up a
 				// write.
 				let _permit =
@@ -395,15 +385,18 @@ impl KVStore for VssStore {
 						primary_namespace,
 						secondary_namespace,
 						key,
+						lazy,
+						&send,
 					)
 					.await
-			}
+			};
+			(removal, pending)
 		});
 		let lease = Arc::clone(&self.inner.lease);
 		let runtime = self.internal_runtime();
 		let logger = Arc::clone(&self.logger);
 		async move {
-			let fut = prepared?;
+			let (fut, pending) = prepared?;
 			if lazy {
 				runtime.spawn(async move {
 					if let Err(e) = fut.await {
@@ -413,7 +406,9 @@ impl KVStore for VssStore {
 				Ok(())
 			} else {
 				let task = runtime.spawn(fut);
-				task.await.map_err(|e| lease.task_error(e))?
+				let result = task.await;
+				pending.acknowledge();
+				result.map_err(|e| lease.task_error(e))?
 			}
 		}
 	}
@@ -490,37 +485,48 @@ impl Drop for VssStore {
 	}
 }
 
-struct VssStoreInner {
+pub(super) struct VssStoreInner {
 	schema_version: VssSchemaVersion,
 	release_client: VssClient<CustomRetryPolicy>,
 	data_client: VssClient<CustomRetryPolicy>,
 	// Used by lazy removals alone. A client sends everything over one connection, on which a write
 	// waits for the answers to all earlier requests.
 	lazy_removal_client: VssClient<CustomRetryPolicy>,
-	lease: Arc<LeaseSession>,
-	store_id: String,
+	pub(super) lease: Arc<LeaseSession>,
+	pub(super) store_id: String,
 	data_encryption_key: [u8; 32],
 	key_obfuscator: KeyObfuscator,
 	entropy_source: RandomBytes,
 	// Per-key locks that ensures that we don't have concurrent writes to the same namespace/key.
 	// The lock also encapsulates the latest written version per key.
 	locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<u64>>>>,
-	versions: VersionCache,
+	pub(super) versions: VersionCache,
+	pub(super) freshness: Freshness,
+	// Version counter to ensure that writes are applied in the correct order. It is assumed that
+	// read and list operations aren't sensitive to the order of execution.
+	#[cfg(target_has_atomic = "64")]
+	next_version: AtomicU64,
+	#[cfg(not(target_has_atomic = "64"))]
+	next_version: Mutex<u64>,
 	// Held by the one lazy removal that may run at a time.
 	lazy_removal_permit: tokio::sync::Mutex<()>,
 }
 
 impl VssStoreInner {
-	pub(crate) fn new(
-		schema_version: VssSchemaVersion, release_client: VssClient<CustomRetryPolicy>,
-		data_client: VssClient<CustomRetryPolicy>,
+	fn new(
+		release_client: VssClient<CustomRetryPolicy>, data_client: VssClient<CustomRetryPolicy>,
 		lazy_removal_client: VssClient<CustomRetryPolicy>, lease: Arc<LeaseSession>,
 		store_id: String, data_encryption_key: [u8; 32], key_obfuscator: KeyObfuscator,
-		entropy_source: RandomBytes,
+		entropy_source: RandomBytes, freshness: Freshness,
 	) -> Self {
 		let locks = Mutex::new(HashMap::new());
+		#[cfg(target_has_atomic = "64")]
+		let next_version = AtomicU64::new(FIRST_WRITE_VERSION);
+		#[cfg(not(target_has_atomic = "64"))]
+		let next_version = Mutex::new(FIRST_WRITE_VERSION);
 		Self {
-			schema_version,
+			// A store in any other schema is refused when it is opened.
+			schema_version: VssSchemaVersion::V1,
 			release_client,
 			data_client,
 			lazy_removal_client,
@@ -531,16 +537,37 @@ impl VssStoreInner {
 			entropy_source,
 			locks,
 			versions: VersionCache::default(),
+			freshness,
+			next_version,
 			lazy_removal_permit: tokio::sync::Mutex::new(()),
 		}
 	}
 
-	fn get_inner_lock_ref(&self, locking_key: String) -> Arc<tokio::sync::Mutex<u64>> {
+	fn next_version(&self) -> u64 {
+		#[cfg(target_has_atomic = "64")]
+		let version = self.next_version.fetch_add(1, Ordering::Relaxed);
+		#[cfg(not(target_has_atomic = "64"))]
+		let version = {
+			let mut counter = self.next_version.lock().unwrap();
+			let next = counter.wrapping_add(1);
+			std::mem::replace(&mut *counter, next)
+		};
+		if version == u64::MAX {
+			panic!("VssStore version counter overflowed");
+		}
+		version
+	}
+
+	pub(super) fn next_key_seq(&self) -> i64 {
+		key_seq(self.next_version())
+	}
+
+	pub(super) fn get_inner_lock_ref(&self, locking_key: String) -> Arc<tokio::sync::Mutex<u64>> {
 		let mut outer_lock = self.locks.lock().expect("lock");
 		Arc::clone(&outer_lock.entry(locking_key).or_default())
 	}
 
-	fn build_obfuscated_key(
+	pub(super) fn build_obfuscated_key(
 		&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
 	) -> String {
 		if self.schema_version == VssSchemaVersion::V1 {
@@ -658,7 +685,11 @@ impl VssStoreInner {
 
 		let mut keys = Vec::with_capacity(response.key_versions.len());
 		for kv in response.key_versions {
-			keys.push(self.extract_key(&kv.key)?);
+			let key = self.extract_key(&kv.key)?;
+			if is_manifest_key(primary_namespace, secondary_namespace, &key) {
+				continue;
+			}
+			keys.push(key);
 		}
 
 		// VSS may return an empty string instead of None to signal the last page.
@@ -666,54 +697,55 @@ impl VssStoreInner {
 		Ok((keys, next_page_token))
 	}
 
-	async fn read_internal(
+	pub(super) async fn read_internal(
 		&self, client: &VssClient<CustomRetryPolicy>, primary_namespace: String,
 		secondary_namespace: String, key: String,
 	) -> io::Result<Vec<u8>> {
 		check_namespace_key_validity(&primary_namespace, &secondary_namespace, Some(&key), "read")?;
 
 		let store_key = self.build_obfuscated_key(&primary_namespace, &secondary_namespace, &key);
-		let request = GetObjectRequest { store_id: self.store_id.clone(), key: store_key.clone() };
-		let resp = client.get_object(&request).await.map_err(|e| {
-			let msg = format!(
-				"Failed to read from key {}/{}/{}: {}",
-				primary_namespace, secondary_namespace, key, e
-			);
-			match e {
-				VssError::NoSuchKeyError(..) => Error::new(ErrorKind::NotFound, msg),
-				_ => Error::new(ErrorKind::Other, msg),
-			}
-		})?;
+		match self.fetch(client, &store_key).await {
+			Ok((plaintext, _)) => Ok(plaintext),
+			Err(e) => {
+				Err(e.into_io(&format!("{}/{}/{}", primary_namespace, secondary_namespace, key)))
+			},
+		}
+	}
+
+	/// Returns the value of `store_key` and the version it was served and sealed at.
+	pub(super) async fn fetch(
+		&self, client: &VssClient<CustomRetryPolicy>, store_key: &str,
+	) -> Result<(Vec<u8>, i64), FetchError> {
+		let request =
+			GetObjectRequest { store_id: self.store_id.clone(), key: store_key.to_string() };
+		let resp = client.get_object(&request).await.map_err(FetchError::Request)?;
 
 		// unwrap safety: resp.value must be always present for a non-erroneous VSS response, otherwise
 		// it is an API-violation which is converted to [`VssError::InternalServerError`] in [`VssClient`]
 		let value = resp.value.expect("VSS response must contain a value");
-		let storable = Storable::decode(&value.value[..]).map_err(|e| {
-			let msg = format!(
-				"Failed to decode data read from key {}/{}/{}: {}",
-				primary_namespace, secondary_namespace, key, e
-			);
-			Error::new(ErrorKind::InvalidData, msg)
-		})?;
+		let storable = Storable::decode(&value.value[..]).map_err(FetchError::Decode)?;
 
 		let storable_builder = StorableBuilder::new(VssEntropySource(&self.entropy_source));
 		let aad =
 			if self.schema_version == VssSchemaVersion::V1 { store_key.as_bytes() } else { &[] };
-		let (decrypted, sealed) =
-			storable_builder.deconstruct(storable, &self.data_encryption_key, aad)?;
-		check_sealed(value.version, sealed).map_err(|e| {
-			let msg = format!(
-				"Refusing key {}/{}/{}: {}",
-				primary_namespace, secondary_namespace, key, e
-			);
-			Error::new(ErrorKind::InvalidData, msg)
-		})?;
-		Ok(decrypted)
+		let (decrypted, sealed) = storable_builder
+			.deconstruct(storable, &self.data_encryption_key, aad)
+			.map_err(FetchError::Decrypt)?;
+		check_sealed(value.version, sealed).map_err(FetchError::Version)?;
+		Ok((decrypted, value.version))
+	}
+
+	/// Encrypts `plaintext` as the value of `store_key` at `version`.
+	pub(super) fn seal(&self, store_key: &str, version: i64, plaintext: Vec<u8>) -> Vec<u8> {
+		let storable_builder = StorableBuilder::new(VssEntropySource(&self.entropy_source));
+		let aad =
+			if self.schema_version == VssSchemaVersion::V1 { store_key.as_bytes() } else { &[] };
+		storable_builder.build(plaintext, version, &self.data_encryption_key, aad).encode_to_vec()
 	}
 
 	/// The version a write to or removal of `store_key` has to name, asking the server if unknown.
 	/// The caller must hold the key's lock.
-	async fn expected_version(
+	pub(super) async fn expected_version(
 		&self, client: &VssClient<CustomRetryPolicy>, store_key: &str,
 	) -> io::Result<Option<i64>> {
 		if let Some(version) = self.versions.get(store_key) {
@@ -748,7 +780,7 @@ impl VssStoreInner {
 	async fn write_internal(
 		&self, client: &VssClient<CustomRetryPolicy>, inner_lock_ref: Arc<tokio::sync::Mutex<u64>>,
 		locking_key: String, version: u64, primary_namespace: String, secondary_namespace: String,
-		key: String, buf: Vec<u8>,
+		key: String, buf: Vec<u8>, send: &SendState,
 	) -> io::Result<()> {
 		check_namespace_key_validity(
 			&primary_namespace,
@@ -758,27 +790,31 @@ impl VssStoreInner {
 		)?;
 
 		let store_key = self.build_obfuscated_key(&primary_namespace, &secondary_namespace, &key);
+		let slot = Slot::route(&primary_namespace, &secondary_namespace, &key)?;
+		let claim = self.freshness.claim(slot, false).await;
+		let claimed = claim.as_ref().map(|claim| &claim.slot);
 		self.execute_locked_write(inner_lock_ref, locking_key, version, async move || {
+			if let Some(slot) = claimed {
+				let name = format!("{}/{}/{}", primary_namespace, secondary_namespace, key);
+				let key_seq = key_seq(version);
+				return self
+					.commit_money_state(client, slot, store_key, name, Some(buf), key_seq, send)
+					.await;
+			}
 			self.lease.check_held()?;
 			let expected = self.expected_version(client, &store_key).await?;
 			let sealed = expected.unwrap_or(0).checked_add(1).ok_or_else(|| {
 				let msg = format!("The version of key {} is exhausted", store_key);
 				Error::new(ErrorKind::InvalidData, msg)
 			})?;
-			let storable_builder = StorableBuilder::new(VssEntropySource(&self.entropy_source));
-			let aad = if self.schema_version == VssSchemaVersion::V1 {
-				store_key.as_bytes()
-			} else {
-				&[]
-			};
-			let storable = storable_builder.build(buf, sealed, &self.data_encryption_key, aad);
+			let value = self.seal(&store_key, sealed, buf);
 			let request = PutObjectRequest {
 				store_id: self.store_id.clone(),
 				global_version: None,
 				transaction_items: vec![KeyValue {
 					key: store_key.clone(),
 					version: expected.unwrap_or(0),
-					value: storable.encode_to_vec(),
+					value,
 					key_seq: Some(key_seq(version)),
 				}],
 				delete_items: vec![],
@@ -804,7 +840,7 @@ impl VssStoreInner {
 	async fn remove_internal(
 		&self, client: &VssClient<CustomRetryPolicy>, inner_lock_ref: Arc<tokio::sync::Mutex<u64>>,
 		locking_key: String, version: u64, primary_namespace: String, secondary_namespace: String,
-		key: String,
+		key: String, lazy: bool, send: &SendState,
 	) -> io::Result<()> {
 		check_namespace_key_validity(
 			&primary_namespace,
@@ -814,45 +850,66 @@ impl VssStoreInner {
 		)?;
 
 		let store_key = self.build_obfuscated_key(&primary_namespace, &secondary_namespace, &key);
+		let slot = Slot::route(&primary_namespace, &secondary_namespace, &key)?;
+		let claim = if lazy { None } else { self.freshness.claim(slot.clone(), true).await };
+		let claimed = claim.as_ref().map(|claim| &claim.slot);
 
 		self.execute_locked_write(inner_lock_ref, locking_key, version, async move || {
+			let name = format!("{}/{}/{}", primary_namespace, secondary_namespace, key);
+			if let Some(slot) = claimed {
+				let key_seq = key_seq(version);
+				return self
+					.commit_money_state(client, slot, store_key, name, None, key_seq, send)
+					.await;
+			}
+			// Removing a key the manifest requires would leave a store that no start accepts.
+			if lazy && slot.is_some_and(|slot| self.freshness.requires(&slot)) {
+				return Ok(());
+			}
 			self.lease.check_held()?;
 			let expected = self.expected_version(client, &store_key).await?;
-			// Sent even for an absent key: the server then records `key_seq`, which refuses an
-			// earlier write that is still on its way.
-			let request = DeleteObjectRequest {
-				store_id: self.store_id.clone(),
-				key_value: Some(KeyValue {
-					key: store_key.clone(),
-					version: expected.unwrap_or(0),
-					value: vec![],
-					key_seq: Some(key_seq(version)),
-				}),
-				lease_epoch: Some(self.lease.epoch()),
-			};
-
-			self.lease.check_held()?;
-			let result = client.delete_object(&request).await;
-			self.versions.settle(&store_key, expected, Mutation::Delete, &result);
-			result.map_err(|e| {
-				let context = format!(
-					"Failed to delete key {}/{}/{}",
-					primary_namespace, secondary_namespace, key
-				);
-				self.lease.mutation_error(e, context)
-			})?;
-
-			Ok(())
+			self.delete_target(client, store_key, name, expected, key_seq(version)).await
 		})
 		.await
 	}
 
-	async fn list_internal(
+	pub(super) async fn delete_target(
+		&self, client: &VssClient<CustomRetryPolicy>, store_key: String, name: String,
+		expected: Option<i64>, key_seq: i64,
+	) -> io::Result<()> {
+		// Sent even for an absent key: the server then records `key_seq`, which refuses an
+		// earlier write that is still on its way.
+		let request = DeleteObjectRequest {
+			store_id: self.store_id.clone(),
+			key_value: Some(KeyValue {
+				key: store_key.clone(),
+				version: expected.unwrap_or(0),
+				value: vec![],
+				key_seq: Some(key_seq),
+			}),
+			lease_epoch: Some(self.lease.epoch()),
+		};
+
+		self.lease.check_held()?;
+		let result = client.delete_object(&request).await;
+		self.versions.settle(&store_key, expected, Mutation::Delete, &result);
+		result.map_err(|e| {
+			let context = format!("Failed to delete key {}", name);
+			self.lease.mutation_error(e, context)
+		})?;
+
+		Ok(())
+	}
+
+	pub(super) async fn list_internal(
 		&self, client: &VssClient<CustomRetryPolicy>, primary_namespace: String,
 		secondary_namespace: String,
 	) -> io::Result<Vec<String>> {
 		check_namespace_key_validity(&primary_namespace, &secondary_namespace, None, "list")?;
 
+		if let Some(keys) = self.freshness.pinned_list(&primary_namespace, &secondary_namespace) {
+			return Ok(keys);
+		}
 		let key_prefix = self.build_obfuscated_prefix(&primary_namespace, &secondary_namespace);
 		let mut page_token: Option<String> = None;
 		let mut keys = vec![];
@@ -934,9 +991,10 @@ impl VssStoreInner {
 					},
 					Err(e) => return Err(e),
 				};
-				if primary_namespace.is_empty()
-					&& secondary_namespace.is_empty()
-					&& key == VSS_SCHEMA_VERSION_KEY
+				if is_manifest_key(&primary_namespace, &secondary_namespace, &key)
+					|| (primary_namespace.is_empty()
+						&& secondary_namespace.is_empty()
+						&& key == VSS_SCHEMA_VERSION_KEY)
 				{
 					continue;
 				}
@@ -980,7 +1038,9 @@ impl VssStoreInner {
 		res
 	}
 
-	fn clean_locks(&self, inner_lock_ref: Arc<tokio::sync::Mutex<u64>>, locking_key: String) {
+	pub(super) fn clean_locks(
+		&self, inner_lock_ref: Arc<tokio::sync::Mutex<u64>>, locking_key: String,
+	) {
 		// If there no arcs in use elsewhere, this means that there are no in-flight writes. We can remove the map entry
 		// to prevent leaking memory. The outer lock is obtained first, to avoid a new arc being cloned after we've already
 		// counted. Our own arc is dropped before counting, so two operations finishing at the same time can't each count
@@ -1051,99 +1111,113 @@ fn retry_policy_of(
 		}) as _)
 }
 
-/// Accepts a `V1` store, writing the version to one that is empty and was never written.
-async fn determine_and_write_schema_version(
-	client: &VssClient<CustomRetryPolicy>, store_id: &str, lease: &AcquiredLease,
-	data_encryption_key: [u8; 32], key_obfuscator: &KeyObfuscator, entropy_source: &RandomBytes,
-) -> Result<VssSchemaVersion, VssStoreBuildError> {
-	// Build the obfuscated `vss_schema_version` key.
-	let obfuscated_prefix = key_obfuscator.obfuscate(&format! {"{}#{}", "", ""});
-	let obfuscated_key = key_obfuscator.obfuscate(VSS_SCHEMA_VERSION_KEY);
-	let store_key = format!("{}#{}", obfuscated_prefix, obfuscated_key);
+fn is_manifest_key(primary_namespace: &str, secondary_namespace: &str, key: &str) -> bool {
+	primary_namespace.is_empty() && secondary_namespace.is_empty() && key == MANIFEST_KEY
+}
 
-	// Try to read the stored schema version.
-	let request = GetObjectRequest { store_id: store_id.to_string(), key: store_key.clone() };
-	let resp = match client.get_object(&request).await {
-		Ok(resp) => Some(resp),
-		Err(VssError::NoSuchKeyError(..)) => {
-			// The value is not set.
-			None
-		},
-		Err(e) => return Err(setup_error("GetObject", e)),
-	};
+/// What a store says about its schema.
+pub(super) enum StoredSchema {
+	V1,
+	/// The store holds no data.
+	Absent,
+}
 
-	if let Some(resp) = resp {
-		// The schema version was present, so just decrypt the stored data.
+impl VssStoreInner {
+	fn schema_key(&self) -> String {
+		self.build_obfuscated_key("", "", VSS_SCHEMA_VERSION_KEY)
+	}
+
+	/// The first write of the schema version to an empty store.
+	pub(super) fn schema_item(&self) -> KeyValue {
+		let key = self.schema_key();
+		let value = self.seal(&key, 1, VssSchemaVersion::V1.encode());
+		KeyValue { key, version: 0, value, key_seq: Some(1) }
+	}
+
+	/// Accepts a `V1` store and an empty one.
+	pub(super) async fn stored_schema(
+		&self, client: &VssClient<CustomRetryPolicy>,
+	) -> Result<StoredSchema, VssStoreBuildError> {
 		let unsupported = |found: String| VssStoreBuildError::UnsupportedSchemaVersion { found };
+		let decrypted = match self.fetch(client, &self.schema_key()).await {
+			Ok((decrypted, _)) => Some(decrypted),
+			Err(FetchError::Request(VssError::NoSuchKeyError(..))) => None,
+			Err(FetchError::Request(e)) => return Err(setup_error("GetObject", e)),
+			Err(FetchError::Decode(e)) => {
+				return Err(unsupported(format!("an undecodable version: {}", e)))
+			},
+			Err(FetchError::Decrypt(e)) => {
+				return Err(unsupported(format!("an undecryptable version: {}", e)))
+			},
+			Err(FetchError::Version(e)) => return Err(unsupported(format!("a version {}", e))),
+		};
 
-		// unwrap safety: resp.value must be always present for a non-erroneous VSS response, otherwise
-		// it is an API-violation which is converted to [`VssError::InternalServerError`] in [`VssClient`]
-		let value = resp.value.expect("VSS response must contain a value");
-		let storable = Storable::decode(&value.value[..])
-			.map_err(|e| unsupported(format!("an undecodable version: {}", e)))?;
-
-		let storable_builder = StorableBuilder::new(VssEntropySource(entropy_source));
-		// Schema version was added starting with V1, so if set at all, we use the key as `aad`
-		let aad = store_key.as_bytes();
-		let (decrypted, sealed) = storable_builder
-			.deconstruct(storable, &data_encryption_key, aad)
-			.map_err(|e| unsupported(format!("an undecryptable version: {}", e)))?;
-		check_sealed(value.version, sealed).map_err(|e| unsupported(format!("a version {}", e)))?;
-
-		match Readable::read(&mut &*decrypted) {
-			Ok(VssSchemaVersion::V1) => Ok(VssSchemaVersion::V1),
-			Ok(VssSchemaVersion::V0) => Err(unsupported("version V0".to_string())),
-			Err(e) => Err(unsupported(format!("an unknown version: {}", e))),
+		if let Some(decrypted) = decrypted {
+			return match Readable::read(&mut &*decrypted) {
+				Ok(VssSchemaVersion::V1) => Ok(StoredSchema::V1),
+				Ok(VssSchemaVersion::V0) => Err(unsupported("version V0".to_string())),
+				Err(e) => Err(unsupported(format!("an unknown version: {}", e))),
+			};
 		}
-	} else {
+
+		// Two, so that a manifest alone does not read as data.
 		let request = ListKeyVersionsRequest {
-			store_id: store_id.to_string(),
+			store_id: self.store_id.clone(),
 			key_prefix: None,
 			page_token: None,
-			page_size: Some(1),
+			page_size: Some(2),
 		};
 		let response = client
 			.list_key_versions(&request)
 			.await
 			.map_err(|e| setup_error("ListKeyVersions", e))?;
-		if !response.key_versions.is_empty() {
-			let found = "data without a schema version".to_string();
-			return Err(VssStoreBuildError::UnsupportedSchemaVersion { found });
+		let manifest_key = self.build_obfuscated_key("", "", MANIFEST_KEY);
+		if response.key_versions.iter().any(|kv| kv.key != manifest_key) {
+			return Err(unsupported("data without a schema version".to_string()));
 		}
-		if lease.initialized {
-			return Err(VssStoreBuildError::MissingInitializedState);
+		Ok(StoredSchema::Absent)
+	}
+}
+
+/// Why a value could not be read.
+pub(super) enum FetchError {
+	Request(VssError),
+	Decode(prost::DecodeError),
+	Decrypt(std::io::Error),
+	Version(VersionMismatch),
+}
+
+impl fmt::Display for FetchError {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		match self {
+			Self::Request(e) => write!(f, "{}", e),
+			Self::Decode(e) => write!(f, "it does not decode: {}", e),
+			Self::Decrypt(e) => write!(f, "it does not decrypt: {}", e),
+			Self::Version(e) => write!(f, "it is {}", e),
 		}
+	}
+}
 
-		let schema_version = VssSchemaVersion::V1;
-		let encoded_version = schema_version.encode();
-
-		let storable_builder = StorableBuilder::new(VssEntropySource(entropy_source));
-		let aad = store_key.as_bytes();
-		let storable = storable_builder.build(encoded_version, 1, &data_encryption_key, aad);
-
-		let request = PutObjectRequest {
-			store_id: store_id.to_string(),
-			global_version: None,
-			transaction_items: vec![KeyValue {
-				key: store_key,
-				version: 0,
-				value: storable.encode_to_vec(),
-				key_seq: Some(1),
-			}],
-			delete_items: vec![],
-			lease_epoch: Some(lease.epoch()),
-		};
-
-		client.put_object(&request).await.map_err(|e| match e {
-			// A successor took over, at an epoch the reply does not name.
-			VssError::LeaseEpochMismatchError(..) => VssStoreBuildError::KVStoreAlreadyInUse {
-				lease_epoch: None,
-				last_heartbeat_secs: None,
+impl FetchError {
+	pub(super) fn into_io(self, name: &str) -> io::Error {
+		match self {
+			Self::Request(e) => {
+				let msg = format!("Failed to read from key {}: {}", name, e);
+				match e {
+					VssError::NoSuchKeyError(..) => Error::new(ErrorKind::NotFound, msg),
+					_ => Error::new(ErrorKind::Other, msg),
+				}
 			},
-			e => setup_error("PutObject", e),
-		})?;
-
-		Ok(schema_version)
+			Self::Decode(e) => {
+				let msg = format!("Failed to decode data read from key {}: {}", name, e);
+				Error::new(ErrorKind::InvalidData, msg)
+			},
+			Self::Decrypt(e) => e.into(),
+			Self::Version(e) => {
+				let msg = format!("Refusing key {}: {}", name, e);
+				Error::new(ErrorKind::InvalidData, msg)
+			},
+		}
 	}
 }
 
@@ -1188,6 +1262,26 @@ pub enum VssStoreBuildError {
 	},
 	/// The store has been written to before, and is now empty.
 	MissingInitializedState,
+	/// The store is not the one the [`FreshnessCell`] saw, or does not match its own manifest.
+	///
+	/// It is left as it was, and so is the cell.
+	FreshnessMismatch {
+		/// What the cell held, if one is attached and has seen the store.
+		cell: Option<FreshnessCellState>,
+		/// What differs.
+		mismatch: FreshnessMismatch,
+	},
+	/// The [`FreshnessCell`] could not be read or written.
+	FreshnessCellFailed {
+		/// The call.
+		operation: &'static str,
+		/// The cause.
+		error: FreshnessCellError,
+	},
+	/// The store holds data and no freshness manifest.
+	///
+	/// Such a store is never adopted, under any [`FreshnessStartMode`].
+	MissingFreshnessManifest,
 	/// The server does not implement leases.
 	UnsupportedServer {
 		/// The server's answer.
@@ -1238,6 +1332,23 @@ impl fmt::Display for VssStoreBuildError {
 			Self::MissingInitializedState => {
 				write!(f, "The VSS store was written to before and is now empty")
 			},
+			Self::FreshnessMismatch { cell, mismatch } => {
+				write!(f, "The VSS store is not fresh: {}", mismatch)?;
+				if let Some(FreshnessCellState { mark, .. }) = cell {
+					write!(
+						f,
+						", the cell is at epoch {} and sequence {}",
+						mark.lease_epoch, mark.freshness_seq
+					)?;
+				}
+				Ok(())
+			},
+			Self::FreshnessCellFailed { operation, error } => {
+				write!(f, "Failed to {} the freshness cell: {}", operation, error)
+			},
+			Self::MissingFreshnessManifest => {
+				write!(f, "The VSS store has data and no freshness manifest")
+			},
 			Self::UnsupportedServer { message } => {
 				write!(f, "The VSS server does not support leases: {}", message)
 			},
@@ -1259,6 +1370,7 @@ impl std::error::Error for VssStoreBuildError {}
 pub(crate) struct VssOptions {
 	pub(crate) lease: LeaseOptions,
 	pub(crate) max_response_body_size: Option<usize>,
+	pub(crate) freshness: Option<FreshnessOptions>,
 }
 
 /// A builder for a [`VssStore`] instance.
@@ -1309,6 +1421,17 @@ impl VssStoreBuilder {
 		&mut self, on_lease_lost: Arc<dyn Fn(VssLeaseLost) + Send + Sync>,
 	) -> &mut Self {
 		self.options.lease.on_lease_lost = Some(on_lease_lost);
+		self
+	}
+
+	/// Attaches a record kept on this device, with which a rolled-back store is refused.
+	///
+	/// Without one the server is trusted to serve the latest state. See
+	/// [`VssStore::is_freshness_proven`].
+	pub fn set_freshness_cell(
+		&mut self, cell: Arc<dyn FreshnessCell>, start_mode: FreshnessStartMode,
+	) -> &mut Self {
+		self.options.freshness = Some(FreshnessOptions { cell, mode: start_mode });
 		self
 	}
 

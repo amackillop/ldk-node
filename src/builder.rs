@@ -253,6 +253,12 @@ pub enum BuildError {
 	RemoteStoreNotFound,
 	/// The remote store was written to before and is now empty.
 	MissingInitializedState,
+	/// The remote store was rolled back, or its history is not the one this device saw.
+	FreshnessMismatch,
+	/// The host's freshness cell could not be read or written.
+	FreshnessCellFailed,
+	/// The remote store holds data and no freshness manifest.
+	MissingFreshnessManifest,
 	/// The remote store's server does not implement leases.
 	UnsupportedServer,
 	/// The remote store's server rejected the credentials.
@@ -339,6 +345,11 @@ impl fmt::Display for BuildError {
 			Self::RemoteStoreNotFound => write!(f, "The remote store does not exist."),
 			Self::MissingInitializedState => {
 				write!(f, "The remote store was written to before and is now empty.")
+			},
+			Self::FreshnessMismatch => write!(f, "The remote store is not fresh."),
+			Self::FreshnessCellFailed => write!(f, "The freshness cell failed."),
+			Self::MissingFreshnessManifest => {
+				write!(f, "The remote store has no freshness manifest.")
 			},
 			Self::UnsupportedServer => write!(f, "The remote store's server is not supported."),
 			Self::AuthFailed => write!(f, "Authentication with the remote store failed."),
@@ -3148,6 +3159,9 @@ fn vss_store_build_error(logger: &Logger, e: VssStoreBuildError) -> BuildError {
 		},
 		VssStoreBuildError::RemoteStoreNotFound { .. } => BuildError::RemoteStoreNotFound,
 		VssStoreBuildError::MissingInitializedState => BuildError::MissingInitializedState,
+		VssStoreBuildError::FreshnessMismatch { .. } => BuildError::FreshnessMismatch,
+		VssStoreBuildError::FreshnessCellFailed { .. } => BuildError::FreshnessCellFailed,
+		VssStoreBuildError::MissingFreshnessManifest => BuildError::MissingFreshnessManifest,
 		VssStoreBuildError::UnsupportedServer { .. } => BuildError::UnsupportedServer,
 		VssStoreBuildError::AuthFailed { .. } => BuildError::AuthFailed,
 		VssStoreBuildError::UnsupportedSchemaVersion { .. } => BuildError::UnsupportedSchemaVersion,

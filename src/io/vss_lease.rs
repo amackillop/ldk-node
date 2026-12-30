@@ -218,6 +218,8 @@ pub(crate) struct AcquiredLease {
 	owner_id: [u8; 32],
 	// At least 1.
 	epoch: i64,
+	/// The epoch the store was at before this one.
+	pub(crate) store_epoch: u64,
 	/// Whether the server has seen data in the store.
 	pub(crate) initialized: bool,
 }
@@ -250,6 +252,7 @@ impl AcquiredLease {
 	pub(crate) async fn acquire(
 		client: &VssClient<CustomRetryPolicy>, endpoint: &str, store_id: &str,
 		options: &LeaseOptions,
+		check: &(dyn Fn(Option<LeaseState>, u64) -> Result<(), VssStoreBuildError> + Send + Sync),
 	) -> Result<Self, VssStoreBuildError> {
 		let mut owner_id = [0u8; 32];
 		getrandom::fill(&mut owner_id).expect("Failed to generate random bytes");
@@ -263,6 +266,7 @@ impl AcquiredLease {
 						last_heartbeat_secs: None,
 					}
 				})?;
+				check(None, expected_epoch.unsigned_abs())?;
 				(plan_force_takeover(options.policy, expected_epoch), None)
 			},
 			mode @ (VssStartMode::Normal | VssStartMode::InitializeEmpty) => {
@@ -279,6 +283,7 @@ impl AcquiredLease {
 						message: format!("Unknown lease state {}", observed.state),
 					}
 				})?;
+				check(Some(state), observed.lease_epoch.unsigned_abs())?;
 				let allow_create = mode == VssStartMode::InitializeEmpty;
 				let plan = plan_start(options.policy, allow_create, state, observed.lease_epoch)
 					.map_err(|HeldUnderStrict| VssStoreBuildError::KVStoreAlreadyInUse {
@@ -328,6 +333,7 @@ impl AcquiredLease {
 			store_id: store_id.to_string(),
 			owner_id,
 			epoch: response.lease_epoch,
+			store_epoch: plan.expected_epoch.unsigned_abs(),
 			initialized: response.initialized,
 		})
 	}
@@ -382,39 +388,45 @@ pub(crate) struct LeaseSession {
 	lost: Mutex<Option<VssLeaseLost>>,
 	on_lease_lost: Option<LeaseLostCallback>,
 	renewal: Mutex<Option<JoinHandle<()>>>,
+	renew_interval: Duration,
 	drain_timeout: Duration,
 	logger: Arc<Logger>,
 }
 
 impl LeaseSession {
-	/// Starts renewing `lease` on `runtime`.
-	pub(crate) fn start(
-		lease: AcquiredLease, options: LeaseOptions, renew_client: VssClient<CustomRetryPolicy>,
-		runtime: &tokio::runtime::Handle, logger: Arc<Logger>,
+	/// Does not renew until [`Self::start_renewal`].
+	pub(crate) fn new(
+		lease: AcquiredLease, options: LeaseOptions, logger: Arc<Logger>,
 	) -> Arc<Self> {
-		let session = Arc::new(Self {
+		Arc::new(Self {
 			lease,
 			gate: Arc::new(watch::Sender::new(ShutdownGate::default())),
 			lost: Mutex::new(None),
 			on_lease_lost: options.on_lease_lost,
 			renewal: Mutex::new(None),
+			renew_interval: options.renew_interval,
 			drain_timeout: options.drain_timeout,
 			logger,
-		});
-		let renewal =
-			runtime.spawn(Arc::clone(&session).renew(renew_client, options.renew_interval));
-		*session.renewal.lock().expect("lock") = Some(renewal);
-		session
+		})
 	}
 
-	async fn renew(self: Arc<Self>, client: VssClient<CustomRetryPolicy>, interval: Duration) {
+	/// Starts renewing the lease on `runtime`. Call at most once.
+	pub(crate) fn start_renewal(
+		self: &Arc<Self>, renew_client: VssClient<CustomRetryPolicy>,
+		runtime: &tokio::runtime::Handle,
+	) {
+		let renewal = runtime.spawn(Arc::clone(self).renew(renew_client));
+		*self.renewal.lock().expect("lock") = Some(renewal);
+	}
+
+	async fn renew(self: Arc<Self>, client: VssClient<CustomRetryPolicy>) {
 		let request = RenewLeaseRequest {
 			store_id: self.lease.store_id.clone(),
 			owner_id: self.lease.owner_id.to_vec(),
 			lease_epoch: self.lease.epoch,
 		};
 		loop {
-			tokio::time::sleep(interval).await;
+			tokio::time::sleep(self.renew_interval).await;
 			match client.renew_lease(&request).await {
 				Ok(_) => {},
 				Err(VssError::LeaseEpochMismatchError(_)) => self.lose(),

@@ -58,6 +58,11 @@ impl VersionCache {
 		self.0.lock().expect("lock").get(key).copied()
 	}
 
+	/// Records a version found by reading `key`.
+	pub(crate) fn seed(&self, key: &str, version: Option<i64>) {
+		self.0.lock().expect("lock").insert(key.to_string(), version);
+	}
+
 	/// Records how `mutation`, conditional on `expected`, ended.
 	pub(crate) fn settle<T>(
 		&self, key: &str, expected: Option<i64>, mutation: Mutation, result: &Result<T, VssError>,
