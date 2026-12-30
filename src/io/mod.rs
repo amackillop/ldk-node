@@ -17,6 +17,10 @@ pub mod sqlite_store;
 pub(crate) mod test_utils;
 pub(crate) mod utils;
 #[cfg(feature = "storage-vss")]
+mod vss_lease;
+#[cfg(all(test, feature = "storage-vss"))]
+mod vss_lease_tests;
+#[cfg(feature = "storage-vss")]
 pub mod vss_store;
 
 /// The event queue will be persisted under this key.

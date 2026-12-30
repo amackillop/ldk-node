@@ -12,8 +12,17 @@ mod common;
 use std::collections::HashMap;
 
 use ldk_node::entropy::NodeEntropy;
+use ldk_node::io::vss_store::{VssStartMode, VssStore, VssStoreBuilder};
 use ldk_node::Builder;
 use rand::RngCore;
+
+fn create_vss_store(node_entropy: NodeEntropy, vss_url: String, store_id: &str) -> VssStore {
+	let network = bitcoin::Network::Regtest;
+	VssStoreBuilder::new(node_entropy, vss_url, store_id.to_owned(), network)
+		.set_start_mode(VssStartMode::InitializeEmpty)
+		.build_with_sigs_auth(HashMap::new())
+		.unwrap()
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn channel_full_cycle_with_vss_store() {
@@ -24,14 +33,8 @@ async fn channel_full_cycle_with_vss_store() {
 	let mut builder_a = Builder::from_config(config_a.node_config);
 	builder_a.set_chain_source_esplora(esplora_url.clone(), None);
 	let vss_base_url = std::env::var("TEST_VSS_BASE_URL").unwrap();
-	let node_a = builder_a
-		.build_with_vss_store(
-			config_a.node_entropy,
-			vss_base_url.clone(),
-			"store_id".to_owned(),
-			HashMap::new(),
-		)
-		.unwrap();
+	let store_a = create_vss_store(config_a.node_entropy, vss_base_url.clone(), "store_id");
+	let node_a = builder_a.build_with_store(config_a.node_entropy, store_a).unwrap();
 	node_a.start().unwrap();
 
 	println!("\n== Node B ==");
@@ -39,14 +42,8 @@ async fn channel_full_cycle_with_vss_store() {
 	config_b.node_config.manually_handle_unknown_bolt11_payments = true;
 	let mut builder_b = Builder::from_config(config_b.node_config);
 	builder_b.set_chain_source_esplora(esplora_url.clone(), None);
-	let node_b = builder_b
-		.build_with_vss_store(
-			config_b.node_entropy,
-			vss_base_url,
-			"store".to_owned(),
-			HashMap::new(),
-		)
-		.unwrap();
+	let store_b = create_vss_store(config_b.node_entropy, vss_base_url, "store");
+	let node_b = builder_b.build_with_store(config_b.node_entropy, store_b).unwrap();
 	node_b.start().unwrap();
 
 	common::do_channel_full_cycle(
@@ -79,14 +76,8 @@ async fn vss_node_restart() {
 		builder.set_network(bitcoin::Network::Regtest);
 		builder.set_storage_dir_path(storage_path.clone());
 		builder.set_chain_source_esplora(esplora_url.clone(), None);
-		let node = builder
-			.build_with_vss_store(
-				node_entropy,
-				vss_base_url.clone(),
-				"store_id".to_owned(),
-				HashMap::new(),
-			)
-			.unwrap();
+		let store = create_vss_store(node_entropy, vss_base_url.clone(), "store_id");
+		let node = builder.build_with_store(node_entropy, store).unwrap();
 
 		node.start().unwrap();
 		let addr = node.onchain_payment().new_address().unwrap();

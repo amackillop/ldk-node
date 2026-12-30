@@ -243,7 +243,26 @@ pub enum BuildError {
 	/// [`KVStore`]: lightning::util::persist::KVStore
 	KVStoreSetupFailed,
 	/// The configured [`KVStore`] is already in use by another node.
-	KVStoreAlreadyInUse,
+	KVStoreAlreadyInUse {
+		/// The lease epoch expected to be held, if the store reports one.
+		lease_epoch: Option<u64>,
+		/// When the holder last renewed, in seconds since the Unix epoch, if the store reports it.
+		last_heartbeat_secs: Option<i64>,
+	},
+	/// The remote store is empty and was not to be created.
+	RemoteStoreNotFound,
+	/// The remote store was written to before and is now empty.
+	MissingInitializedState,
+	/// The remote store's server does not implement leases.
+	UnsupportedServer,
+	/// The remote store's server rejected the credentials.
+	AuthFailed,
+	/// The remote store's data is in a schema version that is not supported.
+	UnsupportedSchemaVersion,
+	/// A request needed to open the remote store failed.
+	TransportFailed,
+	/// We failed to derive the remote store's keys.
+	KeyDerivationFailed,
 	/// We failed to setup the onchain wallet.
 	WalletSetupFailed,
 	/// We failed to setup the logger.
@@ -307,7 +326,27 @@ impl fmt::Display for BuildError {
 			Self::PaymentWriteFailed => write!(f, "A payment write has no known outcome."),
 			Self::StoragePathAccessFailed => write!(f, "Failed to access the given storage path."),
 			Self::KVStoreSetupFailed => write!(f, "Failed to setup KVStore."),
-			Self::KVStoreAlreadyInUse => write!(f, "KVStore is already in use by another node."),
+			Self::KVStoreAlreadyInUse { lease_epoch, last_heartbeat_secs } => {
+				write!(f, "KVStore is already in use by another node.")?;
+				if let Some(lease_epoch) = lease_epoch {
+					write!(f, " Lease epoch: {}.", lease_epoch)?;
+				}
+				if let Some(secs) = last_heartbeat_secs {
+					write!(f, " Last renewed at Unix time {}.", secs)?;
+				}
+				Ok(())
+			},
+			Self::RemoteStoreNotFound => write!(f, "The remote store does not exist."),
+			Self::MissingInitializedState => {
+				write!(f, "The remote store was written to before and is now empty.")
+			},
+			Self::UnsupportedServer => write!(f, "The remote store's server is not supported."),
+			Self::AuthFailed => write!(f, "Authentication with the remote store failed."),
+			Self::UnsupportedSchemaVersion => {
+				write!(f, "The remote store's schema version is not supported.")
+			},
+			Self::TransportFailed => write!(f, "A request to the remote store failed."),
+			Self::KeyDerivationFailed => write!(f, "Failed to derive the remote store's keys."),
 			Self::WalletSetupFailed => write!(f, "Failed to setup onchain wallet."),
 			Self::LoggerSetupFailed => write!(f, "Failed to setup the logger."),
 			Self::ChainSourceSetupFailed => write!(f, "Failed to setup the chain source."),
@@ -941,7 +980,10 @@ impl NodeBuilder {
 			))
 			.map_err(|e| {
 				if e.kind() == lightning::io::ErrorKind::AlreadyExists {
-					return BuildError::KVStoreAlreadyInUse;
+					return BuildError::KVStoreAlreadyInUse {
+						lease_epoch: None,
+						last_heartbeat_secs: None,
+					};
 				}
 				log_error!(logger, "Failed to set up Postgres store: {e}");
 				BuildError::KVStoreSetupFailed
@@ -973,6 +1015,11 @@ impl NodeBuilder {
 	/// previously configured.
 	///
 	/// The store must have this node as its only writer; see [One writer](#one-writer).
+	///
+	/// An empty store is refused. Create it through [`VssStoreBuilder`] with
+	/// [`VssStartMode::InitializeEmpty`] and pass it to [`Self::build_with_store`].
+	///
+	/// [`VssStartMode::InitializeEmpty`]: crate::io::vss_store::VssStartMode::InitializeEmpty
 	///
 	/// Uses a simple authentication scheme proving knowledge of a secret key.
 	///
@@ -1007,6 +1054,11 @@ impl NodeBuilder {
 	/// previously configured.
 	///
 	/// The store must have this node as its only writer; see [One writer](#one-writer).
+	///
+	/// An empty store is refused. Create it through [`VssStoreBuilder`] with
+	/// [`VssStartMode::InitializeEmpty`] and pass it to [`Self::build_with_store`].
+	///
+	/// [`VssStartMode::InitializeEmpty`]: crate::io::vss_store::VssStartMode::InitializeEmpty
 	///
 	/// Uses [LNURL-auth] based authentication scheme as default method for authentication/authorization.
 	///
@@ -1047,6 +1099,11 @@ impl NodeBuilder {
 	///
 	/// The store must have this node as its only writer; see [One writer](#one-writer).
 	///
+	/// An empty store is refused. Create it through [`VssStoreBuilder`] with
+	/// [`VssStartMode::InitializeEmpty`] and pass it to [`Self::build_with_store`].
+	///
+	/// [`VssStartMode::InitializeEmpty`]: crate::io::vss_store::VssStartMode::InitializeEmpty
+	///
 	/// Uses [`FixedHeaders`] as default method for authentication/authorization.
 	///
 	/// Given `fixed_headers` are included as it is in all the requests made to VSS.
@@ -1076,6 +1133,11 @@ impl NodeBuilder {
 	/// previously configured.
 	///
 	/// The store must have this node as its only writer; see [One writer](#one-writer).
+	///
+	/// An empty store is refused. Create it through [`VssStoreBuilder`] with
+	/// [`VssStartMode::InitializeEmpty`] and pass it to [`Self::build_with_store`].
+	///
+	/// [`VssStartMode::InitializeEmpty`]: crate::io::vss_store::VssStartMode::InitializeEmpty
 	///
 	/// Given `header_provider` is used to attach headers to every request made
 	/// to VSS.
@@ -3079,9 +3141,17 @@ pub(crate) fn optionally_install_rustls_cryptoprovider(
 fn vss_store_build_error(logger: &Logger, e: VssStoreBuildError) -> BuildError {
 	log_error!(logger, "Failed to setup VSS store: {}", e);
 	match e {
-		VssStoreBuildError::KeyDerivationFailed | VssStoreBuildError::StoreSetupFailed => {
-			BuildError::KVStoreSetupFailed
+		VssStoreBuildError::KeyDerivationFailed => BuildError::KeyDerivationFailed,
+		VssStoreBuildError::StoreSetupFailed => BuildError::KVStoreSetupFailed,
+		VssStoreBuildError::KVStoreAlreadyInUse { lease_epoch, last_heartbeat_secs } => {
+			BuildError::KVStoreAlreadyInUse { lease_epoch, last_heartbeat_secs }
 		},
+		VssStoreBuildError::RemoteStoreNotFound { .. } => BuildError::RemoteStoreNotFound,
+		VssStoreBuildError::MissingInitializedState => BuildError::MissingInitializedState,
+		VssStoreBuildError::UnsupportedServer { .. } => BuildError::UnsupportedServer,
+		VssStoreBuildError::AuthFailed { .. } => BuildError::AuthFailed,
+		VssStoreBuildError::UnsupportedSchemaVersion { .. } => BuildError::UnsupportedSchemaVersion,
+		VssStoreBuildError::TransportFailed { .. } => BuildError::TransportFailed,
 		VssStoreBuildError::TlsCryptoProviderMissing => BuildError::TlsCryptoProviderMissing,
 	}
 }

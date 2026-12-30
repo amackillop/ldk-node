@@ -39,7 +39,7 @@ async fn channel_full_cycle_with_postgres_store() {
 		Some("channel_cycle_a".to_string()),
 		None,
 	);
-	assert!(matches!(result, Err(BuildError::KVStoreAlreadyInUse)));
+	assert!(matches!(result, Err(BuildError::KVStoreAlreadyInUse { .. })));
 	node_a.start().unwrap();
 
 	println!("\n== Node B ==");

@@ -48,11 +48,15 @@ use vss_client::util::storable_builder::{EntropySource, StorableBuilder};
 use crate::builder::optionally_install_rustls_cryptoprovider;
 use crate::entropy::NodeEntropy;
 use crate::io::utils::check_namespace_key_validity;
+use crate::io::vss_lease::{setup_error, AcquiredLease, LeaseOptions, LeaseSession};
+pub use crate::io::vss_lease::{
+	LeasePolicy, PersistentDeviceId, VssLeaseLost, VssReleaseError, VssStartMode,
+};
 use crate::lnurl_auth::LNURL_AUTH_HARDENED_CHILD_INDEX;
 use crate::logger::{log_error, LdkLogger, Logger};
 use crate::runtime::StoreRuntime;
 
-type CustomRetryPolicy = FilteredRetryPolicy<
+pub(super) type CustomRetryPolicy = FilteredRetryPolicy<
 	JitteredRetryPolicy<
 		MaxTotalDelayRetryPolicy<MaxAttemptsRetryPolicy<ExponentialBackoffRetryPolicy<VssError>>>,
 	>,
@@ -77,6 +81,9 @@ impl_writeable_tlv_based_enum!(VssSchemaVersion,
 
 const PAGE_SIZE: i32 = 50;
 
+// `key_seq` 1 belongs to the write of the schema version during setup.
+const FIRST_WRITE_VERSION: u64 = 2;
+
 const VSS_HARDENED_CHILD_INDEX: u32 = 877;
 const VSS_SIGS_AUTH_HARDENED_CHILD_INDEX: u32 = 139;
 const VSS_SCHEMA_VERSION_KEY: &str = "vss_schema_version";
@@ -87,15 +94,19 @@ const INTERNAL_RUNTIME_WORKERS: usize = 2;
 
 /// A [`KVStore`] implementation that writes to and reads from a [VSS] backend.
 ///
+/// Building a store takes a lease on it, which fences off every earlier instance. See
+/// [`LeasePolicy`] and [`Self::release_if_quiescent`]. Clones share one lease.
+///
 /// [VSS]: https://github.com/lightningdevkit/vss-server/blob/main/README.md
+#[derive(Clone)]
 pub struct VssStore {
 	inner: Arc<VssStoreInner>,
 	// Version counter to ensure that writes are applied in the correct order. It is assumed that read and list
 	// operations aren't sensitive to the order of execution.
 	#[cfg(target_has_atomic = "64")]
-	next_version: AtomicU64,
+	next_version: Arc<AtomicU64>,
 	#[cfg(not(target_has_atomic = "64"))]
-	next_version: Mutex<u64>,
+	next_version: Arc<Mutex<u64>>,
 	// A VSS-internal runtime that drives VSS I/O independently from the node runtime.
 	internal_runtime: Option<Arc<StoreRuntime>>,
 	logger: Arc<Logger>,
@@ -104,14 +115,20 @@ pub struct VssStore {
 impl VssStore {
 	pub(crate) fn new(
 		base_url: String, store_id: String, vss_seed: [u8; 32],
-		header_provider: Arc<dyn VssHeaderProvider>, logger: Arc<Logger>,
-	) -> io::Result<Self> {
+		header_provider: Arc<dyn VssHeaderProvider>, logger: Arc<Logger>, options: VssOptions,
+	) -> Result<Self, VssStoreBuildError> {
 		#[cfg(target_has_atomic = "64")]
-		let next_version = AtomicU64::new(1);
+		let next_version = Arc::new(AtomicU64::new(FIRST_WRITE_VERSION));
 		#[cfg(not(target_has_atomic = "64"))]
-		let next_version = Mutex::new(1);
-		let internal_runtime =
-			Arc::new(StoreRuntime::new("ldk-node-vss-runtime", INTERNAL_RUNTIME_WORKERS, "VSS")?);
+		let next_version = Arc::new(Mutex::new(FIRST_WRITE_VERSION));
+		let internal_runtime = Arc::new(
+			StoreRuntime::new("ldk-node-vss-runtime", INTERNAL_RUNTIME_WORKERS, "VSS").map_err(
+				|e| {
+					log_error!(logger, "{}", e);
+					VssStoreBuildError::StoreSetupFailed
+				},
+			)?,
+		);
 
 		let (data_encryption_key, obfuscation_master_key) =
 			derive_data_encryption_and_obfuscation_keys(&vss_seed);
@@ -122,46 +139,86 @@ impl VssStore {
 		getrandom::fill(&mut entropy_seed).expect("Failed to generate random bytes");
 		let entropy_source = RandomBytes::new(entropy_seed);
 
-		let setup_retry_policy = retry_policy();
-		let setup_client = VssClient::new_with_headers(
-			base_url.clone(),
-			setup_retry_policy,
-			Arc::clone(&header_provider),
-		);
+		let new_client = |retry_policy| {
+			let client = VssClient::new_with_headers(
+				base_url.clone(),
+				retry_policy,
+				Arc::clone(&header_provider),
+			);
+			match options.max_response_body_size {
+				Some(limit) => client.with_max_response_body_size(limit),
+				None => client,
+			}
+		};
+		let setup_client = new_client(retry_policy());
+		let data_client = new_client(retry_policy());
+		let lazy_removal_client = new_client(lazy_removal_retry_policy());
+		// Shutdown and a failed setup wait for the release, so an outage must not hold it for long.
+		let release_client = new_client(lazy_removal_retry_policy());
+		let renew_client = new_client(renew_retry_policy());
 
-		let async_retry_policy = retry_policy();
-		let async_client = VssClient::new_with_headers(
-			base_url.clone(),
-			async_retry_policy,
-			Arc::clone(&header_provider),
-		);
-		let lazy_removal_client =
-			VssClient::new_with_headers(base_url, lazy_removal_retry_policy(), header_provider);
-
-		let setup_store_id = store_id.clone();
 		let runtime_handle = internal_runtime.handle().clone();
-		let schema_version = std::thread::scope(|scope| {
+		let (lease, schema_version) = std::thread::scope(|scope| {
 			scope
 				.spawn(|| {
 					runtime_handle.block_on(async {
-						determine_and_write_schema_version(
+						let lease = AcquiredLease::acquire(
 							&setup_client,
-							&setup_store_id,
+							&base_url,
+							&store_id,
+							&options.lease,
+						)
+						.await?;
+						let schema_version = determine_and_write_schema_version(
+							&setup_client,
+							&store_id,
+							&lease,
 							data_encryption_key,
 							&setup_key_obfuscator,
 							&entropy_source,
 						)
-						.await
+						.await;
+						match schema_version {
+							Ok(schema_version) => Ok((lease, schema_version)),
+							Err(e) => {
+								// Nothing has started that could still write. A store in use
+								// has a successor, which the server would not let us release.
+								if !matches!(e, VssStoreBuildError::KVStoreAlreadyInUse { .. }) {
+									if let Err(release_error) = lease.release(&release_client).await
+									{
+										log_error!(
+											logger,
+											"Failed to release the VSS lease after a failed setup: {}",
+											release_error
+										);
+									}
+								}
+								Err(e)
+							},
+						}
 					})
 				})
 				.join()
 		})
-		.map_err(|_| io::Error::new(io::ErrorKind::Other, "VSS schema setup task panicked"))??;
+		.map_err(|_| {
+			log_error!(logger, "VSS setup task panicked");
+			VssStoreBuildError::StoreSetupFailed
+		})??;
+
+		let lease = LeaseSession::start(
+			lease,
+			options.lease,
+			renew_client,
+			internal_runtime.handle(),
+			Arc::clone(&logger),
+		);
 
 		let inner = Arc::new(VssStoreInner::new(
 			schema_version,
-			async_client,
+			release_client,
+			data_client,
 			lazy_removal_client,
+			lease,
 			store_id,
 			data_encryption_key,
 			key_obfuscator,
@@ -169,6 +226,34 @@ impl VssStore {
 		));
 
 		Ok(Self { inner, next_version, internal_runtime: Some(internal_runtime), logger })
+	}
+
+	/// Returns the loss of this store's lease, after which the node must halt.
+	pub fn lease_lost(&self) -> Option<VssLeaseLost> {
+		self.inner.lease.lost()
+	}
+
+	/// Releases the lease, so that the next instance can acquire it without a takeover.
+	///
+	/// Pass `true` only if nothing can start another write, e.g.
+	/// [`Node::quiescent_for_lease_release`] after [`Node::stop`]. With `false` this does nothing
+	/// and returns [`VssReleaseError::NotQuiescent`].
+	///
+	/// Otherwise every later write and removal fails with [`ErrorKind::BrokenPipe`], lazy removals
+	/// still waiting their turn are dropped, and the lease is released once the running writes and
+	/// removals have ended. If they outlast the drain timeout, the lease stays held.
+	///
+	/// [`Node::stop`]: crate::Node::stop
+	/// [`Node::quiescent_for_lease_release`]: crate::Node::quiescent_for_lease_release
+	pub async fn release_if_quiescent(&self, quiescent: bool) -> Result<(), VssReleaseError> {
+		if !quiescent {
+			return Err(VssReleaseError::NotQuiescent);
+		}
+		let inner = Arc::clone(&self.inner);
+		let task = self
+			.internal_runtime()
+			.spawn(async move { inner.lease.release(&inner.release_client).await });
+		task.await.map_err(|e| VssReleaseError::TaskFailed { message: e.to_string() })?
 	}
 
 	fn internal_runtime(&self) -> Arc<StoreRuntime> {
@@ -227,7 +312,7 @@ impl KVStore for VssStore {
 		async move {
 			let task = runtime.spawn(async move {
 				inner
-					.read_internal(&inner.async_client, primary_namespace, secondary_namespace, key)
+					.read_internal(&inner.data_client, primary_namespace, secondary_namespace, key)
 					.await
 			});
 			task.await.map_err(|e| {
@@ -238,18 +323,24 @@ impl KVStore for VssStore {
 	fn write(
 		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
 	) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
-		let locking_key = self.build_locking_key(primary_namespace, secondary_namespace, key);
-		let (inner_lock_ref, version) = self.get_new_version_and_lock_ref(locking_key.clone());
+		let prepared = self.inner.lease.admit().map(|in_flight| {
+			let locking_key = self.build_locking_key(primary_namespace, secondary_namespace, key);
+			let (inner_lock_ref, version) = self.get_new_version_and_lock_ref(locking_key.clone());
+			(in_flight, inner_lock_ref, locking_key, version)
+		});
 		let primary_namespace = primary_namespace.to_string();
 		let secondary_namespace = secondary_namespace.to_string();
 		let key = key.to_string();
 		let inner = Arc::clone(&self.inner);
 		let runtime = self.internal_runtime();
 		async move {
+			let (in_flight, inner_lock_ref, locking_key, version) = prepared?;
+			let lease = Arc::clone(&inner.lease);
 			let task = runtime.spawn(async move {
+				let _in_flight = in_flight;
 				inner
 					.write_internal(
-						&inner.async_client,
+						&inner.data_client,
 						inner_lock_ref,
 						locking_key,
 						version,
@@ -260,39 +351,58 @@ impl KVStore for VssStore {
 					)
 					.await
 			});
-			task.await.map_err(|e| {
-				io::Error::new(io::ErrorKind::Other, format!("VSS runtime task failed: {}", e))
-			})?
+			task.await.map_err(|e| lease.task_error(e))?
 		}
 	}
 	fn remove(
 		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
 	) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
-		let locking_key = self.build_locking_key(primary_namespace, secondary_namespace, key);
-		let (inner_lock_ref, version) = self.get_new_version_and_lock_ref(locking_key.clone());
-		let primary_namespace = primary_namespace.to_string();
-		let secondary_namespace = secondary_namespace.to_string();
-		let key = key.to_string();
-		let inner = Arc::clone(&self.inner);
-		let runtime = self.internal_runtime();
-		let fut = async move {
-			// Taken before the key's lock, so that a removal waiting its turn never holds up a write.
-			let _permit = if lazy { Some(inner.lazy_removal_permit.lock().await) } else { None };
-			let client = if lazy { &inner.lazy_removal_client } else { &inner.async_client };
-			inner
-				.remove_internal(
-					client,
-					inner_lock_ref,
-					locking_key,
-					version,
-					primary_namespace,
-					secondary_namespace,
-					key,
-				)
-				.await
+		// A lazy removal is admitted only once it has its turn, so that a release drops it.
+		let admitted = if lazy {
+			self.inner.lease.check_open().map(|()| None)
+		} else {
+			self.inner.lease.admit().map(Some)
 		};
+		let prepared = admitted.map(|in_flight| {
+			let locking_key = self.build_locking_key(primary_namespace, secondary_namespace, key);
+			let (inner_lock_ref, version) = self.get_new_version_and_lock_ref(locking_key.clone());
+			let primary_namespace = primary_namespace.to_string();
+			let secondary_namespace = secondary_namespace.to_string();
+			let key = key.to_string();
+			let inner = Arc::clone(&self.inner);
+			async move {
+				// Taken before the key's lock, so that a removal waiting its turn never holds up a
+				// write.
+				let _permit =
+					if lazy { Some(inner.lazy_removal_permit.lock().await) } else { None };
+				let _in_flight = match in_flight {
+					Some(in_flight) => in_flight,
+					None => match inner.lease.admit() {
+						Ok(in_flight) => in_flight,
+						// A release drops the lazy removals still waiting.
+						Err(_) if inner.lease.lost().is_none() => return Ok(()),
+						Err(e) => return Err(e),
+					},
+				};
+				let client = if lazy { &inner.lazy_removal_client } else { &inner.data_client };
+				inner
+					.remove_internal(
+						client,
+						inner_lock_ref,
+						locking_key,
+						version,
+						primary_namespace,
+						secondary_namespace,
+						key,
+					)
+					.await
+			}
+		});
+		let lease = Arc::clone(&self.inner.lease);
+		let runtime = self.internal_runtime();
 		let logger = Arc::clone(&self.logger);
 		async move {
+			let fut = prepared?;
 			if lazy {
 				runtime.spawn(async move {
 					if let Err(e) = fut.await {
@@ -302,9 +412,7 @@ impl KVStore for VssStore {
 				Ok(())
 			} else {
 				let task = runtime.spawn(fut);
-				task.await.map_err(|e| {
-					io::Error::new(io::ErrorKind::Other, format!("VSS runtime task failed: {}", e))
-				})?
+				task.await.map_err(|e| lease.task_error(e))?
 			}
 		}
 	}
@@ -318,7 +426,7 @@ impl KVStore for VssStore {
 		async move {
 			let task = runtime.spawn(async move {
 				inner
-					.list_internal(&inner.async_client, primary_namespace, secondary_namespace)
+					.list_internal(&inner.data_client, primary_namespace, secondary_namespace)
 					.await
 			});
 			task.await.map_err(|e| {
@@ -340,7 +448,7 @@ impl PaginatedKVStore for VssStore {
 			let task = runtime.spawn(async move {
 				inner
 					.list_paginated_internal(
-						&inner.async_client,
+						&inner.data_client,
 						primary_namespace,
 						secondary_namespace,
 						page_token,
@@ -363,7 +471,7 @@ impl MigratableKVStore for VssStore {
 		let runtime = self.internal_runtime();
 		async move {
 			let task = runtime
-				.spawn(async move { inner.list_all_keys_internal(&inner.async_client).await });
+				.spawn(async move { inner.list_all_keys_internal(&inner.data_client).await });
 			task.await.map_err(|e| {
 				io::Error::new(io::ErrorKind::Other, format!("VSS runtime task failed: {}", e))
 			})?
@@ -383,12 +491,12 @@ impl Drop for VssStore {
 
 struct VssStoreInner {
 	schema_version: VssSchemaVersion,
-	// A secondary client that will only be used for async persistence via `KVStore`, to ensure TCP
-	// connections aren't shared between our outer and the internal runtime.
-	async_client: VssClient<CustomRetryPolicy>,
+	release_client: VssClient<CustomRetryPolicy>,
+	data_client: VssClient<CustomRetryPolicy>,
 	// Used by lazy removals alone. A client sends everything over one connection, on which a write
 	// waits for the answers to all earlier requests.
 	lazy_removal_client: VssClient<CustomRetryPolicy>,
+	lease: Arc<LeaseSession>,
 	store_id: String,
 	data_encryption_key: [u8; 32],
 	key_obfuscator: KeyObfuscator,
@@ -402,15 +510,19 @@ struct VssStoreInner {
 
 impl VssStoreInner {
 	pub(crate) fn new(
-		schema_version: VssSchemaVersion, async_client: VssClient<CustomRetryPolicy>,
-		lazy_removal_client: VssClient<CustomRetryPolicy>, store_id: String,
-		data_encryption_key: [u8; 32], key_obfuscator: KeyObfuscator, entropy_source: RandomBytes,
+		schema_version: VssSchemaVersion, release_client: VssClient<CustomRetryPolicy>,
+		data_client: VssClient<CustomRetryPolicy>,
+		lazy_removal_client: VssClient<CustomRetryPolicy>, lease: Arc<LeaseSession>,
+		store_id: String, data_encryption_key: [u8; 32], key_obfuscator: KeyObfuscator,
+		entropy_source: RandomBytes,
 	) -> Self {
 		let locks = Mutex::new(HashMap::new());
 		Self {
 			schema_version,
-			async_client,
+			release_client,
+			data_client,
 			lazy_removal_client,
+			lease,
 			store_id,
 			data_encryption_key,
 			key_obfuscator,
@@ -615,19 +727,20 @@ impl VssStoreInner {
 				key: store_key,
 				version: vss_version,
 				value: storable.encode_to_vec(),
-				key_seq: None,
+				key_seq: Some(key_seq(version)),
 			}],
 			delete_items: vec![],
-			lease_epoch: None,
+			lease_epoch: Some(self.lease.epoch()),
 		};
 
 		self.execute_locked_write(inner_lock_ref, locking_key, version, async move || {
+			self.lease.check_held()?;
 			client.put_object(&request).await.map_err(|e| {
-				let msg = format!(
-					"Failed to write to key {}/{}/{}: {}",
-					primary_namespace, secondary_namespace, key, e
+				let context = format!(
+					"Failed to write to key {}/{}/{}",
+					primary_namespace, secondary_namespace, key
 				);
-				Error::new(ErrorKind::Other, msg)
+				self.lease.mutation_error(e, context)
 			})?;
 
 			Ok(())
@@ -650,20 +763,26 @@ impl VssStoreInner {
 		let obfuscated_key =
 			self.build_obfuscated_key(&primary_namespace, &secondary_namespace, &key);
 
-		let key_value = KeyValue { key: obfuscated_key, version: -1, value: vec![], key_seq: None };
+		let key_value = KeyValue {
+			key: obfuscated_key,
+			version: -1,
+			value: vec![],
+			key_seq: Some(key_seq(version)),
+		};
 		self.execute_locked_write(inner_lock_ref, locking_key, version, async move || {
 			let request = DeleteObjectRequest {
 				store_id: self.store_id.clone(),
 				key_value: Some(key_value),
-				lease_epoch: None,
+				lease_epoch: Some(self.lease.epoch()),
 			};
 
+			self.lease.check_held()?;
 			client.delete_object(&request).await.map_err(|e| {
-				let msg = format!(
-					"Failed to delete key {}/{}/{}: {}",
-					primary_namespace, secondary_namespace, key, e
+				let context = format!(
+					"Failed to delete key {}/{}/{}",
+					primary_namespace, secondary_namespace, key
 				);
-				Error::new(ErrorKind::Other, msg)
+				self.lease.mutation_error(e, context)
 			})?;
 
 			Ok(())
@@ -832,6 +951,10 @@ fn derive_data_encryption_and_obfuscation_keys(vss_seed: &[u8; 32]) -> ([u8; 32]
 	(k1, k2)
 }
 
+fn key_seq(version: u64) -> i64 {
+	i64::try_from(version).expect("VssStore version counter overflowed")
+}
+
 fn retry_policy() -> CustomRetryPolicy {
 	retry_policy_of(Duration::from_millis(10), 100, Duration::from_secs(180))
 }
@@ -840,6 +963,11 @@ fn retry_policy() -> CustomRetryPolicy {
 /// that is lost, and all others wait while one is retried.
 fn lazy_removal_retry_policy() -> CustomRetryPolicy {
 	retry_policy_of(Duration::from_millis(500), 3, Duration::from_secs(3))
+}
+
+/// Tries once. The next renewal is the retry.
+fn renew_retry_policy() -> CustomRetryPolicy {
+	retry_policy_of(Duration::ZERO, 1, Duration::ZERO)
 }
 
 fn retry_policy_of(
@@ -856,121 +984,109 @@ fn retry_policy_of(
 					| VssError::InvalidRequestError(..)
 					| VssError::ConflictError(..)
 					| VssError::VSSVersionMismatchError { .. }
+					| VssError::LeaseHeldError(..)
+					| VssError::LeaseEpochMismatchError(..)
+					| VssError::AuthError(..)
+					| VssError::ResponseBodyTooLarge { .. }
 			)
 		}) as _)
 }
 
+/// Accepts a `V1` store, writing the version to one that is empty and was never written.
 async fn determine_and_write_schema_version(
-	client: &VssClient<CustomRetryPolicy>, store_id: &String, data_encryption_key: [u8; 32],
-	key_obfuscator: &KeyObfuscator, entropy_source: &RandomBytes,
-) -> io::Result<VssSchemaVersion> {
+	client: &VssClient<CustomRetryPolicy>, store_id: &str, lease: &AcquiredLease,
+	data_encryption_key: [u8; 32], key_obfuscator: &KeyObfuscator, entropy_source: &RandomBytes,
+) -> Result<VssSchemaVersion, VssStoreBuildError> {
 	// Build the obfuscated `vss_schema_version` key.
 	let obfuscated_prefix = key_obfuscator.obfuscate(&format! {"{}#{}", "", ""});
 	let obfuscated_key = key_obfuscator.obfuscate(VSS_SCHEMA_VERSION_KEY);
 	let store_key = format!("{}#{}", obfuscated_prefix, obfuscated_key);
 
 	// Try to read the stored schema version.
-	let request = GetObjectRequest { store_id: store_id.clone(), key: store_key.clone() };
+	let request = GetObjectRequest { store_id: store_id.to_string(), key: store_key.clone() };
 	let resp = match client.get_object(&request).await {
 		Ok(resp) => Some(resp),
 		Err(VssError::NoSuchKeyError(..)) => {
 			// The value is not set.
 			None
 		},
-		Err(VssError::VSSVersionMismatchError { version_served, version_expected }) => {
-			let msg = format!(
-				"VSS version mismatch, expected: {version_expected}, got: {version_served:?}"
-			);
-			return Err(Error::new(ErrorKind::Other, msg));
-		},
-		Err(e) => {
-			let msg = format!("Failed to read schema version: {}", e);
-			return Err(Error::new(ErrorKind::Other, msg));
-		},
+		Err(e) => return Err(setup_error("GetObject", e)),
 	};
 
 	if let Some(resp) = resp {
 		// The schema version was present, so just decrypt the stored data.
+		let unsupported = |found: String| VssStoreBuildError::UnsupportedSchemaVersion { found };
 
 		// unwrap safety: resp.value must be always present for a non-erroneous VSS response, otherwise
 		// it is an API-violation which is converted to [`VssError::InternalServerError`] in [`VssClient`]
 		let storable =
 			Storable::decode(&resp.value.expect("VSS response must contain a value").value[..])
-				.map_err(|e| {
-					let msg = format!("Failed to decode schema version: {}", e);
-					Error::new(ErrorKind::Other, msg)
-				})?;
+				.map_err(|e| unsupported(format!("an undecodable version: {}", e)))?;
 
 		let storable_builder = StorableBuilder::new(VssEntropySource(entropy_source));
 		// Schema version was added starting with V1, so if set at all, we use the key as `aad`
 		let aad = store_key.as_bytes();
 		let decrypted = storable_builder
 			.deconstruct(storable, &data_encryption_key, aad)
-			.map_err(|e| {
-				let msg = format!("Failed to decode schema version: {}", e);
-				Error::new(ErrorKind::Other, msg)
-			})?
+			.map_err(|e| unsupported(format!("an undecryptable version: {}", e)))?
 			.0;
 
-		let schema_version: VssSchemaVersion = Readable::read(&mut &*decrypted).map_err(|e| {
-			let msg = format!("Failed to decode schema version: {}", e);
-			Error::new(ErrorKind::Other, msg)
-		})?;
-		Ok(schema_version)
+		match Readable::read(&mut &*decrypted) {
+			Ok(VssSchemaVersion::V1) => Ok(VssSchemaVersion::V1),
+			Ok(VssSchemaVersion::V0) => Err(unsupported("version V0".to_string())),
+			Err(e) => Err(unsupported(format!("an unknown version: {}", e))),
+		}
 	} else {
-		// The schema version wasn't present, this either means we're running for the first time *or* it's V0 pre-migration (predating writing of the schema version).
-
-		// Check if any `bdk_wallet` data was written by listing keys under the respective
-		// (unobfuscated) prefix.
-		const V0_BDK_WALLET_PREFIX: &str = "bdk_wallet#";
 		let request = ListKeyVersionsRequest {
-			store_id: store_id.clone(),
-			key_prefix: Some(V0_BDK_WALLET_PREFIX.to_string()),
+			store_id: store_id.to_string(),
+			key_prefix: None,
 			page_token: None,
-			page_size: None,
+			page_size: Some(1),
+		};
+		let response = client
+			.list_key_versions(&request)
+			.await
+			.map_err(|e| setup_error("ListKeyVersions", e))?;
+		if !response.key_versions.is_empty() {
+			let found = "data without a schema version".to_string();
+			return Err(VssStoreBuildError::UnsupportedSchemaVersion { found });
+		}
+		if lease.initialized {
+			return Err(VssStoreBuildError::MissingInitializedState);
+		}
+
+		let schema_version = VssSchemaVersion::V1;
+		let encoded_version = schema_version.encode();
+
+		let storable_builder = StorableBuilder::new(VssEntropySource(entropy_source));
+		let vss_version = -1;
+		let aad = store_key.as_bytes();
+		let storable =
+			storable_builder.build(encoded_version, vss_version, &data_encryption_key, aad);
+
+		let request = PutObjectRequest {
+			store_id: store_id.to_string(),
+			global_version: None,
+			transaction_items: vec![KeyValue {
+				key: store_key,
+				version: vss_version,
+				value: storable.encode_to_vec(),
+				key_seq: Some(1),
+			}],
+			delete_items: vec![],
+			lease_epoch: Some(lease.epoch()),
 		};
 
-		let response = client.list_key_versions(&request).await.map_err(|e| {
-			let msg = format!("Failed to determine schema version: {}", e);
-			Error::new(ErrorKind::Other, msg)
+		client.put_object(&request).await.map_err(|e| match e {
+			// A successor took over, at an epoch the reply does not name.
+			VssError::LeaseEpochMismatchError(..) => VssStoreBuildError::KVStoreAlreadyInUse {
+				lease_epoch: None,
+				last_heartbeat_secs: None,
+			},
+			e => setup_error("PutObject", e),
 		})?;
 
-		let wallet_data_present = !response.key_versions.is_empty();
-		if wallet_data_present {
-			// If the wallet data is present, it means we're not running for the first time.
-			Ok(VssSchemaVersion::V0)
-		} else {
-			// We're running for the first time, write the schema version to save unnecessary IOps
-			// on future startup.
-			let schema_version = VssSchemaVersion::V1;
-			let encoded_version = schema_version.encode();
-
-			let storable_builder = StorableBuilder::new(VssEntropySource(entropy_source));
-			let vss_version = -1;
-			let aad = store_key.as_bytes();
-			let storable =
-				storable_builder.build(encoded_version, vss_version, &data_encryption_key, aad);
-
-			let request = PutObjectRequest {
-				store_id: store_id.clone(),
-				global_version: None,
-				transaction_items: vec![KeyValue {
-					key: store_key,
-					version: vss_version,
-					value: storable.encode_to_vec(),
-					key_seq: None,
-				}],
-				delete_items: vec![],
-				lease_epoch: None,
-			};
-
-			client.put_object(&request).await.map_err(|e| {
-				let msg = format!("Failed to write schema version: {}", e);
-				Error::new(ErrorKind::Other, msg)
-			})?;
-
-			Ok(schema_version)
-		}
+		Ok(schema_version)
 	}
 }
 
@@ -999,6 +1115,44 @@ pub enum VssStoreBuildError {
 	KeyDerivationFailed,
 	/// Store setup failed
 	StoreSetupFailed,
+	/// Another instance holds the lease, or the store's lease changed during setup.
+	KVStoreAlreadyInUse {
+		/// The epoch expected to be held, if known.
+		lease_epoch: Option<u64>,
+		/// When the holder last renewed, in seconds since the Unix epoch, if the server said.
+		last_heartbeat_secs: Option<i64>,
+	},
+	/// The store is empty and was not to be created. See [`VssStartMode::InitializeEmpty`].
+	RemoteStoreNotFound {
+		/// The VSS server's URL.
+		endpoint: String,
+		/// The store's id.
+		store_id: String,
+	},
+	/// The store has been written to before, and is now empty.
+	MissingInitializedState,
+	/// The server does not implement leases.
+	UnsupportedServer {
+		/// The server's answer.
+		message: String,
+	},
+	/// The server rejected the credentials.
+	AuthFailed {
+		/// The server's answer.
+		message: String,
+	},
+	/// The store's data is not in the `V1` schema.
+	UnsupportedSchemaVersion {
+		/// What was found instead.
+		found: String,
+	},
+	/// A setup request failed.
+	TransportFailed {
+		/// The request.
+		operation: &'static str,
+		/// The cause.
+		message: String,
+	},
 	/// No `rustls` [`CryptoProvider`] is installed, and the `aws-lc-rs` feature that installs one
 	/// is disabled.
 	///
@@ -1008,15 +1162,47 @@ pub enum VssStoreBuildError {
 
 impl fmt::Display for VssStoreBuildError {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-		match *self {
+		match self {
 			Self::KeyDerivationFailed => write!(f, "Key derivation failed"),
 			Self::StoreSetupFailed => write!(f, "Store setup failed"),
+			Self::KVStoreAlreadyInUse { lease_epoch, last_heartbeat_secs } => {
+				write!(f, "The VSS store is in use by another instance")?;
+				if let Some(lease_epoch) = lease_epoch {
+					write!(f, " at lease epoch {}", lease_epoch)?;
+				}
+				if let Some(secs) = last_heartbeat_secs {
+					write!(f, ", last renewed at Unix time {}", secs)?;
+				}
+				Ok(())
+			},
+			Self::RemoteStoreNotFound { endpoint, store_id } => {
+				write!(f, "No VSS store {} exists at {}", store_id, endpoint)
+			},
+			Self::MissingInitializedState => {
+				write!(f, "The VSS store was written to before and is now empty")
+			},
+			Self::UnsupportedServer { message } => {
+				write!(f, "The VSS server does not support leases: {}", message)
+			},
+			Self::AuthFailed { message } => write!(f, "VSS authentication failed: {}", message),
+			Self::UnsupportedSchemaVersion { found } => {
+				write!(f, "Unsupported VSS schema, found {}", found)
+			},
+			Self::TransportFailed { operation, message } => {
+				write!(f, "VSS {} failed: {}", operation, message)
+			},
 			Self::TlsCryptoProviderMissing => write!(f, "No rustls CryptoProvider is installed"),
 		}
 	}
 }
 
 impl std::error::Error for VssStoreBuildError {}
+
+#[derive(Clone, Default)]
+pub(crate) struct VssOptions {
+	pub(crate) lease: LeaseOptions,
+	pub(crate) max_response_body_size: Option<usize>,
+}
 
 /// A builder for a [`VssStore`] instance.
 pub struct VssStoreBuilder {
@@ -1025,6 +1211,7 @@ pub struct VssStoreBuilder {
 	store_id: String,
 	network: Network,
 	logger: Arc<Logger>,
+	options: VssOptions,
 }
 
 impl VssStoreBuilder {
@@ -1033,7 +1220,39 @@ impl VssStoreBuilder {
 		node_entropy: NodeEntropy, vss_url: String, store_id: String, network: Network,
 	) -> Self {
 		let logger = Arc::new(Logger::new_log_facade());
-		Self { node_entropy, vss_url, store_id, network, logger }
+		let options = VssOptions::default();
+		Self { node_entropy, vss_url, store_id, network, logger, options }
+	}
+
+	/// Sets the largest response body accepted from the server, in bytes. Defaults to 16 MiB.
+	pub fn set_max_response_body_size(&mut self, max_response_body_size: usize) -> &mut Self {
+		self.options.max_response_body_size = Some(max_response_body_size);
+		self
+	}
+
+	/// Sets how startup treats a lease that may still be held.
+	pub fn set_lease_policy(&mut self, policy: LeasePolicy) -> &mut Self {
+		self.options.lease.policy = policy;
+		self
+	}
+
+	/// Sets what the caller asserts about the store. Defaults to [`VssStartMode::Normal`], which
+	/// refuses an empty store.
+	pub fn set_start_mode(&mut self, start_mode: VssStartMode) -> &mut Self {
+		self.options.lease.start_mode = start_mode;
+		self
+	}
+
+	/// Sets a callback run once, on one of the store's threads, if the lease is lost.
+	///
+	/// The store then panics on that thread. A host that does not build with `panic = "abort"` must
+	/// halt or reset the device from this callback. A loss that
+	/// [`VssStore::release_if_quiescent`] finds is only returned from it.
+	pub fn set_on_lease_lost(
+		&mut self, on_lease_lost: Arc<dyn Fn(VssLeaseLost) + Send + Sync>,
+	) -> &mut Self {
+		self.options.lease.on_lease_lost = Some(on_lease_lost);
+		self
 	}
 
 	/// Has the store log to `logger` instead of the `log` facade.
@@ -1174,21 +1393,19 @@ impl VssStoreBuilder {
 		optionally_install_rustls_cryptoprovider()
 			.ok_or(VssStoreBuildError::TlsCryptoProviderMissing)?;
 
-		let vss_store = VssStore::new(
+		VssStore::new(
 			self.vss_url.clone(),
 			self.store_id.clone(),
 			vss_seed_bytes,
 			header_provider,
 			Arc::clone(&self.logger),
+			self.options.clone(),
 		)
-		.map_err(|_| VssStoreBuildError::StoreSetupFailed)?;
-
-		Ok(vss_store)
 	}
 }
 
 #[cfg(test)]
-mod local_server_tests {
+pub(super) mod local_server_tests {
 	use std::io::{Read, Write};
 	use std::net::{TcpListener, TcpStream};
 
@@ -1198,9 +1415,10 @@ mod local_server_tests {
 	};
 
 	use super::*;
+	use crate::io::vss_lease_tests::free_lease_response;
 	use crate::logger::{LogRecord, LogWriter};
 
-	fn read_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
+	pub(in crate::io) fn read_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
 		let mut request = Vec::new();
 		let header_end = loop {
 			let mut buffer = [0; 1024];
@@ -1234,7 +1452,9 @@ mod local_server_tests {
 		write_response_on(stream, status, body, "close");
 	}
 
-	fn write_response_on(stream: &mut TcpStream, status: &str, body: Vec<u8>, connection: &str) {
+	pub(in crate::io) fn write_response_on(
+		stream: &mut TcpStream, status: &str, body: Vec<u8>, connection: &str,
+	) {
 		let headers = format!(
 			"HTTP/1.1 {status}\r\ncontent-length: {}\r\nvss-protocol-version: 0\r\nconnection: {connection}\r\n\r\n",
 			body.len()
@@ -1269,7 +1489,10 @@ mod local_server_tests {
 						PutObjectResponse::default().encode_to_vec(),
 					);
 				},
-				_ => panic!("unexpected VSS endpoint: {path}"),
+				_ => {
+					let response = free_lease_response(&path).expect("unexpected VSS endpoint");
+					write_response(&mut stream, "200 OK", response);
+				},
 			}
 		}
 		put_requests
@@ -1292,6 +1515,7 @@ mod local_server_tests {
 			[42; 32],
 			Arc::new(FixedHeaders::new(HashMap::new())),
 			Arc::new(Logger::new_log_facade()),
+			VssOptions::default(),
 		)
 		.unwrap();
 		KVStore::write(&store, "namespace", "", "key", vec![42]).await.unwrap();
@@ -1339,8 +1563,10 @@ mod local_server_tests {
 			});
 			let header_provider = Arc::new(FixedHeaders::new(HashMap::new()));
 			let store_id = "store".to_string();
+			let logger = Arc::new(logger);
+			let options = VssOptions::default();
 			let store =
-				VssStore::new(base_url, store_id, [42; 32], header_provider, Arc::new(logger));
+				VssStore::new(base_url, store_id, [42; 32], header_provider, logger, options);
 			(server, store.unwrap())
 		}
 
@@ -1380,7 +1606,7 @@ mod local_server_tests {
 					self.objects.lock().unwrap().extend(written.map(|kv| (kv.key.clone(), kv)));
 					Ok(PutObjectResponse::default().encode_to_vec())
 				},
-				_ => panic!("unexpected VSS endpoint: {path}"),
+				_ => Ok(free_lease_response(path).expect("unexpected VSS endpoint")),
 			}
 		}
 
@@ -1511,6 +1737,25 @@ mod local_server_tests {
 		assert_eq!(missing.kind(), ErrorKind::NotFound);
 	}
 
+	#[tokio::test]
+	async fn a_release_drops_queued_lazy_removals_quietly() {
+		let logs = Arc::new(CollectingLogger::default());
+		let writer = Arc::clone(&logs) as Arc<dyn LogWriter>;
+		let (server, store) =
+			InMemoryVss::start(Removals::default(), Logger::new_custom_writer(writer));
+		let turn = store.inner.lazy_removal_permit.lock().await;
+		promptly(KVStore::remove(&store, "namespace", "", "key", true)).await;
+		// Long enough for the removal to queue for its turn.
+		tokio::time::sleep(Duration::from_millis(50)).await;
+		store.release_if_quiescent(true).await.unwrap();
+		drop(turn);
+		// Turns are first come, first served, so the removal has had its own by now.
+		let _turn = store.inner.lazy_removal_permit.lock().await;
+		tokio::time::sleep(Duration::from_millis(50)).await;
+		assert_eq!(server.removals.lock().unwrap().done, 0);
+		assert_eq!(*logs.0.lock().unwrap(), Vec::<String>::new());
+	}
+
 	/// Answers the store's schema setup as an empty VSS would, and then each read with the next of
 	/// `responses`, a status and a body.
 	fn serve_reads(listener: TcpListener, responses: Vec<(&'static str, Vec<u8>)>) {
@@ -1533,7 +1778,7 @@ mod local_server_tests {
 					set_up = true;
 					("200 OK", PutObjectResponse::default().encode_to_vec())
 				},
-				_ => panic!("unexpected VSS endpoint: {path}"),
+				_ => ("200 OK", free_lease_response(&path).expect("unexpected VSS endpoint")),
 			};
 			write_response(&mut stream, status, body);
 		}
@@ -1568,6 +1813,7 @@ mod local_server_tests {
 			[42; 32],
 			Arc::new(FixedHeaders::new(HashMap::new())),
 			Arc::new(Logger::new_log_facade()),
+			VssOptions::default(),
 		)
 		.unwrap();
 		for kind in [ErrorKind::InvalidData, ErrorKind::InvalidData, ErrorKind::Other] {
@@ -1597,6 +1843,7 @@ mod tests {
 		rng.fill_bytes(&mut node_seed);
 		let entropy = NodeEntropy::from_seed_bytes(node_seed);
 		VssStoreBuilder::new(entropy, vss_base_url, rand_store_id, Network::Testnet)
+			.set_start_mode(VssStartMode::InitializeEmpty)
 			.build_with_sigs_auth(HashMap::new())
 			.unwrap()
 	}
