@@ -7,7 +7,7 @@
 
 use std::future::Future;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,6 +26,8 @@ pub(crate) struct Runtime {
 	background_tasks: Mutex<JoinSet<()>>,
 	cancellable_background_tasks: Mutex<CancellableBackgroundTasks>,
 	background_processor_task: Mutex<Option<JoinHandle<()>>>,
+	// Never reset: a panicked task's work is lost for the life of this runtime.
+	cancellable_task_panicked: Arc<AtomicBool>,
 	logger: Arc<Logger>,
 	#[cfg(test)]
 	pub(crate) cancellation_begun: Mutex<Option<std::sync::mpsc::Sender<()>>>,
@@ -85,6 +87,7 @@ impl Runtime {
 			background_tasks,
 			cancellable_background_tasks,
 			background_processor_task,
+			cancellable_task_panicked: Arc::new(AtomicBool::new(false)),
 			logger,
 			#[cfg(test)]
 			cancellation_begun: Mutex::new(None),
@@ -102,6 +105,7 @@ impl Runtime {
 			background_tasks,
 			cancellable_background_tasks,
 			background_processor_task,
+			cancellable_task_panicked: Arc::new(AtomicBool::new(false)),
 			logger,
 			#[cfg(test)]
 			cancellation_begun: Mutex::new(None),
@@ -137,9 +141,12 @@ impl Runtime {
 		// https://docs.rs/tokio/latest/tokio/time/fn.timeout.html#panics) we make sure the futures
 		// are always put in an `async` / `.await` closure.
 		let cancellation_token = cancellable_background_tasks.cancellation_token.clone();
+		let panic_flag = PanicFlag(Arc::clone(&self.cancellable_task_panicked));
 		// Detach the handle while the tracker continues tracking the task.
 		let _ = cancellable_background_tasks.tasks.spawn_on(
 			async move {
+				// Bound inside the task so that a panic in `future` unwinds through it.
+				let _panic_flag = panic_flag;
 				tokio::select! {
 					biased;
 					_ = cancellation_token.cancelled() => {},
@@ -185,7 +192,16 @@ impl Runtime {
 		tokio::task::block_in_place(move || handle.block_on(async { future.await }))
 	}
 
-	pub fn abort_cancellable_background_tasks(&self) {
+	/// Cancels all cancellable background tasks and waits for them to end.
+	///
+	/// Returns `false` if one of them outlasted the timeout, in which case it may still be running.
+	pub fn abort_cancellable_background_tasks(&self) -> bool {
+		self.abort_cancellable_background_tasks_within(Duration::from_secs(
+			BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECS,
+		))
+	}
+
+	fn abort_cancellable_background_tasks_within(&self, timeout: Duration) -> bool {
 		let tasks = {
 			let cancellable_background_tasks =
 				self.cancellable_background_tasks.lock().expect("lock");
@@ -197,16 +213,25 @@ impl Runtime {
 		if let Some(begun) = self.cancellation_begun.lock().expect("lock").take() {
 			let _ = begun.send(());
 		}
-		self.block_on(tasks.wait())
+		match self.block_on(async { tokio::time::timeout(timeout, tasks.wait()).await }) {
+			Ok(()) => true,
+			Err(e) => {
+				log_error!(self.logger, "Stopping cancellable background tasks timed out: {}", e);
+				false
+			},
+		}
 	}
 
 	/// Waits for all non-cancellable background tasks to finish.
 	///
+	/// Returns `false` if one of them panicked or timed out, or if any cancellable task has ever
+	/// panicked.
+	///
 	/// Note this may find no tasks at all, as it's also reached when winding down a startup that
 	/// failed before spawning any.
-	pub fn wait_on_background_tasks(&self) {
+	pub fn wait_on_background_tasks(&self) -> bool {
 		let mut tasks = core::mem::take(&mut *self.background_tasks.lock().expect("lock"));
-		self.block_on(async {
+		let joined = self.block_on(async {
 			loop {
 				let timeout_fut = tokio::time::timeout(
 					Duration::from_secs(BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECS),
@@ -218,28 +243,41 @@ impl Runtime {
 					},
 					Ok(Some(Err(e))) => {
 						tasks.abort_all();
-						log_trace!(self.logger, "Stopping background task failed: {}", e);
-						break;
+						log_error!(self.logger, "Stopping background task failed: {}", e);
+						break false;
 					},
 					Ok(None) => {
 						log_debug!(self.logger, "Stopped all background tasks");
-						break;
+						break true;
 					},
 					Err(e) => {
 						tasks.abort_all();
 						log_error!(self.logger, "Stopping background task timed out: {}", e);
-						break;
+						break false;
 					},
 				}
 			}
-		})
+		});
+		let cancellable_task_panicked = self.cancellable_task_panicked.load(Ordering::Acquire);
+		if cancellable_task_panicked {
+			log_error!(self.logger, "A cancellable background task panicked.");
+		}
+		joined && !cancellable_task_panicked
 	}
 
 	/// Waits for the background processor task to finish.
 	///
+	/// Returns `false` if it panicked or timed out.
+	///
 	/// Note this may find no task at all, as it's also reached when winding down a startup that
 	/// failed before spawning it.
-	pub fn wait_on_background_processor_task(&self) {
+	pub fn wait_on_background_processor_task(&self) -> bool {
+		self.wait_on_background_processor_task_within(Duration::from_secs(
+			LDK_EVENT_HANDLER_SHUTDOWN_TIMEOUT_SECS,
+		))
+	}
+
+	fn wait_on_background_processor_task_within(&self, timeout: Duration) -> bool {
 		if let Some(background_processor_task) =
 			self.background_processor_task.lock().expect("lock").take()
 		{
@@ -247,34 +285,30 @@ impl Runtime {
 			// Since it seems to make a difference to `tokio` (see
 			// https://docs.rs/tokio/latest/tokio/time/fn.timeout.html#panics) we make sure the futures
 			// are always put in an `async` / `.await` closure.
-			let timeout_res = self.block_on(async {
-				tokio::time::timeout(
-					Duration::from_secs(LDK_EVENT_HANDLER_SHUTDOWN_TIMEOUT_SECS),
-					background_processor_task,
-				)
-				.await
-			});
+			let timeout_res = self
+				.block_on(async { tokio::time::timeout(timeout, background_processor_task).await });
 
 			match timeout_res {
-				Ok(stop_res) => match stop_res {
-					Ok(()) => {
-						log_debug!(self.logger, "Stopped background processing of events.");
-					},
-					Err(e) => {
-						abort_handle.abort();
-						log_error!(
-							self.logger,
-							"Stopping event handling failed. This should never happen: {}",
-							e
-						);
-						panic!("Stopping event handling failed. This should never happen.");
-					},
+				Ok(Ok(())) => {
+					log_debug!(self.logger, "Stopped background processing of events.");
+					true
+				},
+				Ok(Err(e)) => {
+					log_error!(
+						self.logger,
+						"Stopping event handling failed. This should never happen: {}",
+						e
+					);
+					false
 				},
 				Err(e) => {
 					abort_handle.abort();
 					log_error!(self.logger, "Stopping event handling timed out: {}", e);
+					false
 				},
 			}
+		} else {
+			true
 		}
 	}
 
@@ -292,6 +326,16 @@ impl Runtime {
 		match &self.mode {
 			RuntimeMode::Owned(rt) => rt.handle(),
 			RuntimeMode::Handle(handle) => handle,
+		}
+	}
+}
+
+struct PanicFlag(Arc<AtomicBool>);
+
+impl Drop for PanicFlag {
+	fn drop(&mut self) {
+		if std::thread::panicking() {
+			self.0.store(true, Ordering::Release);
 		}
 	}
 }
@@ -474,8 +518,81 @@ mod tests {
 		// sequence, so the wind-down has to tolerate finding nothing to wait on.
 		let runtime = test_runtime();
 		runtime.abort_cancellable_background_tasks();
-		runtime.wait_on_background_tasks();
-		runtime.wait_on_background_processor_task();
+		assert!(runtime.wait_on_background_tasks());
+		assert!(runtime.wait_on_background_processor_task());
+	}
+
+	#[test]
+	fn a_panicked_cancellable_task_is_never_quiescent() {
+		let runtime = test_runtime();
+		runtime.spawn_cancellable_background_task(async { panic!("injected") });
+		runtime.block_on(async {
+			let tasks = runtime.cancellable_background_tasks.lock().expect("lock").tasks.clone();
+			while !tasks.is_empty() {
+				tokio::task::yield_now().await;
+			}
+		});
+		runtime.abort_cancellable_background_tasks();
+		assert!(!runtime.wait_on_background_tasks());
+
+		runtime.allow_cancellable_background_task_spawns();
+		runtime.abort_cancellable_background_tasks();
+		assert!(!runtime.wait_on_background_tasks());
+	}
+
+	#[test]
+	fn a_cancelled_task_leaves_shutdown_quiescent() {
+		let runtime = test_runtime();
+		runtime.spawn_cancellable_background_task(std::future::pending());
+		runtime.spawn_background_task(async {});
+		runtime.abort_cancellable_background_tasks();
+		assert!(runtime.wait_on_background_tasks());
+	}
+
+	#[test]
+	fn a_blocked_cancellable_task_times_out_as_unquiescent() {
+		let runtime = test_runtime();
+		let (started_sender, started_receiver) = std::sync::mpsc::channel();
+		let (release_sender, release_receiver) = std::sync::mpsc::channel::<()>();
+		runtime.spawn_cancellable_background_task(async move {
+			started_sender.send(()).expect("test should still be running");
+			// Blocks its worker, so the task cannot observe cancellation.
+			let _ = release_receiver.recv();
+		});
+		started_receiver.recv_timeout(Duration::from_secs(1)).expect("task should start");
+
+		assert!(!runtime.abort_cancellable_background_tasks_within(Duration::from_millis(10)));
+
+		release_sender.send(()).expect("task should still be blocked");
+		assert!(runtime.abort_cancellable_background_tasks());
+	}
+
+	#[test]
+	fn a_panicked_background_task_is_not_quiescent() {
+		let runtime = test_runtime();
+		runtime.spawn_background_task(async { panic!("injected") });
+		assert!(!runtime.wait_on_background_tasks());
+	}
+
+	#[test]
+	fn a_timed_out_background_task_is_not_quiescent() {
+		let runtime = test_runtime();
+		runtime.spawn_background_task(std::future::pending());
+		assert!(!runtime.wait_on_background_tasks());
+	}
+
+	#[test]
+	fn a_panicked_background_processor_is_not_quiescent() {
+		let runtime = test_runtime();
+		runtime.spawn_background_processor_task(async { panic!("injected") });
+		assert!(!runtime.wait_on_background_processor_task());
+	}
+
+	#[test]
+	fn a_timed_out_background_processor_is_not_quiescent() {
+		let runtime = test_runtime();
+		runtime.spawn_background_processor_task(std::future::pending());
+		assert!(!runtime.wait_on_background_processor_task_within(Duration::from_millis(10)));
 	}
 
 	#[test]

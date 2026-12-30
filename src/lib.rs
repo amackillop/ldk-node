@@ -108,6 +108,7 @@ mod message_handler;
 pub mod payment;
 mod peer_store;
 pub mod probing;
+mod run_state;
 mod runtime;
 mod scoring;
 mod splice_watch;
@@ -212,6 +213,7 @@ use peer_store::{PeerInfo, PeerStore};
 pub use probing::ArcedProbingConfigBuilder as ProbingConfigBuilder;
 pub use probing::ProbingConfigError;
 use probing::{run_prober, Prober};
+use run_state::RunStateCell;
 use runtime::Runtime;
 use splice_watch::{read_rounds, SpliceWatch};
 pub use splice_watch::{SpliceOutRound, SpliceOutRoundState, SpliceTxStatus};
@@ -316,6 +318,7 @@ pub struct Node {
 	lnurl_auth: Arc<LnurlAuth>,
 	is_running: Arc<RwLock<bool>>,
 	fail_stop: Arc<FailStopCell>,
+	run_state: Arc<RunStateCell>,
 	node_metrics: Arc<PersistedNodeMetrics>,
 	om_mailbox: Option<Arc<OnionMessageMailbox>>,
 	async_payments_role: Option<AsyncPaymentsRole>,
@@ -345,6 +348,9 @@ impl Node {
 			return Err(Error::AlreadyRunning);
 		}
 
+		// Before any spawn, so a fail-stop mid-start never reads as never started.
+		self.run_state.running();
+
 		match self.start_inner(&mut is_running_lock) {
 			Ok(()) => {
 				drop(is_running_lock);
@@ -359,7 +365,8 @@ impl Node {
 				// Startup spawns background tasks before it can fail, e.g., when binding our
 				// listening addresses. Wind them all back down rather than leaving them running
 				// behind a node that never came up.
-				self.shutdown();
+				let quiescent = self.shutdown();
+				self.run_state.start_failed(quiescent);
 				Err(e)
 			},
 		}
@@ -1073,6 +1080,11 @@ impl Node {
 	/// past its timeout, or a store write already submitted can still land. A new instance on the
 	/// same store must meet the [one-writer precondition](crate::Builder#one-writer).
 	pub fn stop(&self) -> Result<(), Error> {
+		self.stop_with_quiescence().map(|_| ())
+	}
+
+	/// [`Node::stop`], returning [`Node::quiescent_for_lease_release`] as it stands afterwards.
+	pub fn stop_with_quiescence(&self) -> Result<bool, Error> {
 		let mut is_running_lock = self.is_running.write().expect("lock");
 		// Once the cause is set the stop task owns the shutdown, and runs it without this lock.
 		if !*is_running_lock || self.fail_stop.is_set() {
@@ -1081,11 +1093,22 @@ impl Node {
 
 		log_info!(self.logger, "Shutting down LDK Node with node ID {}...", self.node_id());
 
-		self.shutdown();
+		let quiescent = self.shutdown();
+		self.run_state.stopped(quiescent);
 
 		log_info!(self.logger, "Shutdown complete.");
 		*is_running_lock = false;
-		Ok(())
+		Ok(self.quiescent_for_lease_release())
+	}
+
+	/// Whether every background task this [`Node`] ever spawned is known to have ended, which a
+	/// remote store's lease must not be released without.
+	///
+	/// `true` only if the node never started, or if its last start failed or it was stopped with
+	/// every task joined. Once a task panicked or outlasted its timeout this stays `false`. It
+	/// does not cover API calls still in flight or writes already handed to the store.
+	pub fn quiescent_for_lease_release(&self) -> bool {
+		self.run_state.is_quiescent(self.fail_stop.is_set())
 	}
 
 	/// Winds down everything [`Node::start_inner`] may have brought up.
@@ -1094,8 +1117,8 @@ impl Node {
 	/// also used to clean up after a [`Node::start`] that failed part-way through, in which case
 	/// some of the background tasks below were never spawned and the shutdown signals accordingly
 	/// find no receivers.
-	fn shutdown(&self) {
-		self.stop_sequence().run();
+	fn shutdown(&self) -> bool {
+		self.stop_sequence().run()
 	}
 
 	fn stop_sequence(&self) -> StopSequence {
@@ -4059,7 +4082,9 @@ impl StopSequence {
 	/// Makes no assumption about how far startup progressed: some of the tasks below may never
 	/// have been spawned, or already be stopped, and their shutdown signals then find no
 	/// receivers.
-	fn run(&self) {
+	///
+	/// Returns whether every task it waited on ended without panicking or timing out.
+	fn run(&self) -> bool {
 		// Stop background tasks.
 		match self.stop_sender.send(()) {
 			Ok(()) => log_trace!(self.logger, "Sent shutdown signal to background tasks."),
@@ -4067,14 +4092,14 @@ impl StopSequence {
 		}
 
 		// Cancel cancellable background tasks
-		self.runtime.abort_cancellable_background_tasks();
+		let cancellable_quiescent = self.runtime.abort_cancellable_background_tasks();
 
 		// Disconnect all peers.
 		self.peer_manager.disconnect_all_peers();
 		log_debug!(self.logger, "Disconnected all network peers.");
 
 		// Wait until non-cancellable background tasks (mod LDK's background processor) are done.
-		self.runtime.wait_on_background_tasks();
+		let tasks_quiescent = self.runtime.wait_on_background_tasks();
 
 		// Stop the background processor.
 		match self.background_processor_stop_sender.send(()) {
@@ -4083,10 +4108,12 @@ impl StopSequence {
 		}
 
 		// Finally, wait until background processing stopped, at least until a timeout is reached.
-		self.runtime.wait_on_background_processor_task();
+		let processor_quiescent = self.runtime.wait_on_background_processor_task();
 
 		#[cfg(tokio_unstable)]
 		self.runtime.log_metrics();
+
+		cancellable_quiescent && tasks_quiescent && processor_quiescent
 	}
 }
 
@@ -4094,7 +4121,7 @@ impl StopSequence {
 /// returns without stopping anything when the session's cell is dropped unset.
 pub(crate) fn spawn_fail_stop_task(
 	woken: std::sync::mpsc::Receiver<fail_stop::StopTaskWake>, cell: std::sync::Weak<FailStopCell>,
-	is_running: Arc<RwLock<bool>>, sequence: StopSequence,
+	is_running: Arc<RwLock<bool>>, run_state: Arc<RunStateCell>, sequence: StopSequence,
 ) -> std::io::Result<()> {
 	std::thread::Builder::new().name("ldk-node-fail-stop".to_string()).spawn(move || {
 		if woken.recv() != Ok(fail_stop::StopTaskWake::FailStopped) {
@@ -4125,7 +4152,8 @@ pub(crate) fn spawn_fail_stop_task(
 			let mut is_running = is_running.write().unwrap_or_else(|e| e.into_inner());
 			*is_running = false;
 		}
-		sequence.run();
+		let quiescent = sequence.run();
+		run_state.stopped(quiescent);
 		log_info!(sequence.logger, "Shutdown after a fail-stop complete.");
 		#[cfg(test)]
 		if let Some(stopped) = cell.and_then(|cell| cell.hooks.stopped.lock().expect("lock").take())
@@ -4553,11 +4581,20 @@ mod fail_stop_tests {
 		on_line: Option<Box<dyn Fn(&str) + Send + Sync>>,
 		store: Option<crate::event::tests::SharedBarrierTestStore>,
 		listen: bool,
+		port: Option<u16>,
 	}
 
 	impl Setup {
 		fn new(seed: u8) -> Self {
-			Self { seed, handler: None, runtime: None, on_line: None, store: None, listen: false }
+			Self {
+				seed,
+				handler: None,
+				runtime: None,
+				on_line: None,
+				store: None,
+				listen: false,
+				port: None,
+			}
 		}
 
 		/// A Testnet node on a fake Esplora, listening on a free local port if `listen` is set.
@@ -4567,7 +4604,7 @@ mod fail_stop_tests {
 		}
 
 		fn try_build(self) -> (Result<Node, BuildError>, SocketAddress) {
-			let port = free_port();
+			let port = self.port.unwrap_or_else(free_port);
 			let address = SocketAddress::TcpIpV4 { addr: [127, 0, 0, 1], port };
 			let mut config = Config::default();
 			config.network = bitcoin::Network::Testnet;
@@ -4745,6 +4782,74 @@ mod fail_stop_tests {
 		stopped.recv_timeout(DEADLINE).unwrap();
 		assert!(!node.status().is_running);
 		assert_eq!(node.start(), Err(Error::FailStopped));
+	}
+
+	#[test]
+	fn a_fail_stop_mid_start_is_not_quiescent_until_the_stop_task_has_run() {
+		let cell: Arc<Mutex<Option<Arc<FailStopCell>>>> = Arc::new(Mutex::new(None));
+		let hooked = Arc::clone(&cell);
+		let mut setup = Setup::new(160);
+		setup.on_line = Some(Box::new(move |line: &str| {
+			if line.starts_with("Starting up LDK Node") {
+				if let Some(cell) = hooked.lock().unwrap().as_ref() {
+					fail_a_write(cell);
+				}
+			}
+		}));
+		let (node, _) = setup.build();
+		*cell.lock().unwrap() = Some(Arc::clone(&node.fail_stop));
+		let release = gate_claim(&node);
+		let stopped = watch_stopped(&node);
+
+		assert_eq!(node.start(), Err(Error::FailStopped));
+		assert!(!node.quiescent_for_lease_release());
+		release.send(()).unwrap();
+		stopped.recv_timeout(DEADLINE).unwrap();
+		assert!(node.quiescent_for_lease_release());
+	}
+
+	#[test]
+	fn a_fail_stop_before_start_is_not_quiescent_until_the_stop_task_has_run() {
+		let (node, _) = Setup::new(161).build();
+		assert!(node.quiescent_for_lease_release());
+		let release = gate_claim(&node);
+		let stopped = watch_stopped(&node);
+
+		fail_a_write(&node.fail_stop);
+		assert!(!node.quiescent_for_lease_release());
+		release.send(()).unwrap();
+		stopped.recv_timeout(DEADLINE).unwrap();
+		assert!(node.quiescent_for_lease_release());
+	}
+
+	#[test]
+	fn a_failed_start_and_a_clean_stop_report_quiescence() {
+		let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let mut setup = Setup::new(162);
+		setup.listen = true;
+		setup.port = Some(taken.local_addr().unwrap().port());
+		let (node, _) = setup.build();
+		assert_eq!(node.start(), Err(Error::InvalidSocketAddress));
+		assert!(node.quiescent_for_lease_release());
+
+		drop(taken);
+		node.start().unwrap();
+		assert!(!node.quiescent_for_lease_release());
+		assert_eq!(node.stop_with_quiescence(), Ok(true));
+		assert!(node.quiescent_for_lease_release());
+		assert_eq!(node.stop_with_quiescence(), Err(Error::NotRunning));
+	}
+
+	#[test]
+	fn an_unquiescent_stop_stays_unquiescent_across_a_restart() {
+		let (node, _) = Setup::new(163).build();
+		node.start().unwrap();
+		node.runtime.spawn_background_task(async { panic!("injected") });
+		assert_eq!(node.stop_with_quiescence(), Ok(false));
+
+		node.start().unwrap();
+		assert_eq!(node.stop_with_quiescence(), Ok(false));
+		assert!(!node.quiescent_for_lease_release());
 	}
 
 	#[test]

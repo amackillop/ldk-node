@@ -9600,12 +9600,12 @@ async fn splice_out_failure_ldk_could_not_write_is_never_reported() {
 	drop(hold_a);
 	expect_splice_out_failure_held_back(&node_a, &logs_a).await;
 
-	// The panic of LDK's processor comes out of the stop. A drop would stop the node once more.
+	// The background processor panics on the failed write, so stop reports non-quiescence.
 	let store_a_on_disk = store_a.crash();
-	let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| node_a.stop()));
-	assert!(stopped.is_err(), "the channel manager was written");
+	let quiescent = node_a.stop_with_quiescence().unwrap();
+	assert!(!quiescent, "the channel manager was written");
 	assert_eq!(node_a.next_event(), None, "the failure was reported before LDK had written it");
-	std::mem::forget(node_a);
+	drop(node_a);
 	expect_splice_out_back(&electrsd, config_a, &store_a_on_disk);
 	node_b.stop().unwrap();
 }

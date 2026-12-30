@@ -116,6 +116,7 @@ use crate::probing::{
 	HighDegreeStrategy, Prober, ProbingConfig, ProbingStrategy, ProbingStrategyKind,
 	RandomWalkStrategy,
 };
+use crate::run_state::RunStateCell;
 use crate::runtime::{Runtime, RuntimeSpawner};
 use crate::splice_watch::SpliceWatch;
 use crate::tx_broadcaster::TransactionBroadcaster;
@@ -2875,6 +2876,7 @@ fn build_with_store_internal(
 	let (stop_sender, _) = tokio::sync::watch::channel(());
 	let (background_processor_stop_sender, _) = tokio::sync::watch::channel(());
 	let is_running = Arc::new(RwLock::new(false));
+	let run_state = Arc::new(RunStateCell::new());
 
 	let pathfinding_scores_sync_url = pathfinding_scores_sync_config.map(|c| c.url.clone());
 
@@ -2970,6 +2972,7 @@ fn build_with_store_internal(
 		fail_stop_woken,
 		Arc::downgrade(&fail_stop),
 		Arc::clone(&is_running),
+		Arc::clone(&run_state),
 		stop_sequence,
 	)
 	.map_err(|e| {
@@ -3035,6 +3038,7 @@ fn build_with_store_internal(
 		lnurl_auth,
 		is_running,
 		fail_stop,
+		run_state,
 		node_metrics,
 		om_mailbox,
 		async_payments_role,

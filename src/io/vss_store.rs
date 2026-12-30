@@ -615,8 +615,10 @@ impl VssStoreInner {
 				key: store_key,
 				version: vss_version,
 				value: storable.encode_to_vec(),
+				key_seq: None,
 			}],
 			delete_items: vec![],
+			lease_epoch: None,
 		};
 
 		self.execute_locked_write(inner_lock_ref, locking_key, version, async move || {
@@ -648,10 +650,13 @@ impl VssStoreInner {
 		let obfuscated_key =
 			self.build_obfuscated_key(&primary_namespace, &secondary_namespace, &key);
 
-		let key_value = KeyValue { key: obfuscated_key, version: -1, value: vec![] };
+		let key_value = KeyValue { key: obfuscated_key, version: -1, value: vec![], key_seq: None };
 		self.execute_locked_write(inner_lock_ref, locking_key, version, async move || {
-			let request =
-				DeleteObjectRequest { store_id: self.store_id.clone(), key_value: Some(key_value) };
+			let request = DeleteObjectRequest {
+				store_id: self.store_id.clone(),
+				key_value: Some(key_value),
+				lease_epoch: None,
+			};
 
 			client.delete_object(&request).await.map_err(|e| {
 				let msg = format!(
@@ -953,8 +958,10 @@ async fn determine_and_write_schema_version(
 					key: store_key,
 					version: vss_version,
 					value: storable.encode_to_vec(),
+					key_seq: None,
 				}],
 				delete_items: vec![],
+				lease_epoch: None,
 			};
 
 			client.put_object(&request).await.map_err(|e| {
@@ -1538,7 +1545,7 @@ mod local_server_tests {
 		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
 		let base_url = format!("http://{}", listener.local_addr().unwrap());
 		let object = |value: Vec<u8>| {
-			let value = Some(KeyValue { key: "key".to_string(), version: 1, value });
+			let value = Some(KeyValue { key: "key".to_string(), version: 1, value, key_seq: None });
 			("200 OK", GetObjectResponse { value }.encode_to_vec())
 		};
 		let mut undecryptable = StorableBuilder::new(VssEntropySource(&RandomBytes::new([1; 32])))
