@@ -477,7 +477,38 @@ where
 	})
 }
 
-/// Take a write lock on `node_metrics`, apply `update`, and persist the result to `kv_store`.
+/// Whether `current` differs from the `persisted` record in a way a restart depends on.
+///
+/// The wallet sync and fee rate timestamps only matter as present or absent: an incremental
+/// on-chain sync is chosen by presence, and their later values are not written.
+fn warrants_write(persisted: Option<&NodeMetrics>, current: &NodeMetrics) -> bool {
+	let Some(persisted) = persisted else { return true };
+	// Destructured so that a new field cannot be added without a rule here.
+	let NodeMetrics {
+		latest_lightning_wallet_sync_timestamp,
+		latest_onchain_wallet_sync_timestamp,
+		latest_fee_rate_cache_update_timestamp,
+		latest_pathfinding_scores_sync_timestamp,
+		latest_node_announcement_broadcast_timestamp,
+	} = current;
+	let first_set = |old: Option<u64>, new: &Option<u64>| old.is_none() && new.is_some();
+	first_set(
+		persisted.latest_lightning_wallet_sync_timestamp,
+		latest_lightning_wallet_sync_timestamp,
+	) || first_set(
+		persisted.latest_onchain_wallet_sync_timestamp,
+		latest_onchain_wallet_sync_timestamp,
+	) || first_set(
+		persisted.latest_fee_rate_cache_update_timestamp,
+		latest_fee_rate_cache_update_timestamp,
+	) || persisted.latest_pathfinding_scores_sync_timestamp
+		!= *latest_pathfinding_scores_sync_timestamp
+		|| persisted.latest_node_announcement_broadcast_timestamp
+			!= *latest_node_announcement_broadcast_timestamp
+}
+
+/// Take a write lock on `node_metrics`, apply `update`, and persist the result to `kv_store` if
+/// [`warrants_write`].
 pub(crate) async fn update_and_persist_node_metrics<L: Deref>(
 	node_metrics: &PersistedNodeMetrics, kv_store: &DynStore, logger: L,
 	update: impl FnOnce(&mut NodeMetrics),
@@ -485,18 +516,21 @@ pub(crate) async fn update_and_persist_node_metrics<L: Deref>(
 where
 	L::Target: LdkLogger,
 {
-	let _guard = node_metrics.lock_mutation().await;
-	let data = {
+	let mut persisted = node_metrics.lock_persisted().await;
+	let current = {
 		let mut locked_node_metrics = node_metrics.write().expect("lock");
 		update(&mut *locked_node_metrics);
-		locked_node_metrics.encode()
+		locked_node_metrics.clone()
 	};
+	if !warrants_write(persisted.as_ref(), &current) {
+		return Ok(());
+	}
 	KVStore::write(
 		&*kv_store,
 		NODE_METRICS_PRIMARY_NAMESPACE,
 		NODE_METRICS_SECONDARY_NAMESPACE,
 		NODE_METRICS_KEY,
-		data,
+		current.encode(),
 	)
 	.await
 	.map_err(|e| {
@@ -509,7 +543,9 @@ where
 			e
 		);
 		Error::PersistenceFailed
-	})
+	})?;
+	*persisted = Some(current);
+	Ok(())
 }
 
 pub(crate) fn is_valid_kvstore_str(key: &str) -> bool {
@@ -1050,5 +1086,128 @@ mod read_objects_tests {
 		)
 		.await;
 		assert_eq!(std::io::ErrorKind::InvalidData, res.unwrap_err().kind());
+	}
+}
+
+#[cfg(test)]
+mod node_metrics_tests {
+	use std::sync::Arc;
+
+	use lightning::util::test_utils::TestLogger;
+
+	use super::*;
+	use crate::event::tests::{Fault, KvCall, SharedBarrierTestStore};
+	use crate::types::DynStoreWrapper;
+
+	struct Fixture {
+		store: SharedBarrierTestStore,
+		kv_store: Arc<DynStore>,
+		metrics: PersistedNodeMetrics,
+	}
+
+	impl Fixture {
+		fn new(metrics: PersistedNodeMetrics) -> Self {
+			let store = SharedBarrierTestStore::new();
+			let kv_store: Arc<DynStore> = Arc::new(DynStoreWrapper(store.clone()));
+			Self { store, kv_store, metrics }
+		}
+
+		async fn update(&self, update: impl FnOnce(&mut NodeMetrics)) -> Result<(), Error> {
+			let logger = Arc::new(TestLogger::new());
+			update_and_persist_node_metrics(&self.metrics, &*self.kv_store, logger, update).await
+		}
+
+		async fn stored(&self) -> Option<NodeMetrics> {
+			let bytes = self
+				.store
+				.read_present(
+					NODE_METRICS_PRIMARY_NAMESPACE,
+					NODE_METRICS_SECONDARY_NAMESPACE,
+					NODE_METRICS_KEY,
+				)
+				.await?;
+			Some(NodeMetrics::read(&mut &*bytes).unwrap())
+		}
+	}
+
+	fn sync_timestamps(time: u64) -> impl FnOnce(&mut NodeMetrics) {
+		move |m| {
+			m.latest_lightning_wallet_sync_timestamp = Some(time);
+			m.latest_onchain_wallet_sync_timestamp = Some(time);
+			m.latest_fee_rate_cache_update_timestamp = Some(time);
+		}
+	}
+
+	#[tokio::test]
+	async fn each_sync_timestamp_is_written_when_first_set_and_not_when_it_advances() {
+		let fixture = Fixture::new(PersistedNodeMetrics::loaded(NodeMetrics::default()));
+		let setters: [fn(&mut NodeMetrics, u64); 3] = [
+			|m, time| m.latest_lightning_wallet_sync_timestamp = Some(time),
+			|m, time| m.latest_onchain_wallet_sync_timestamp = Some(time),
+			|m, time| m.latest_fee_rate_cache_update_timestamp = Some(time),
+		];
+		let mut expected = NodeMetrics::default();
+		for set in setters {
+			set(&mut expected, 1);
+			fixture.update(|m| set(m, 1)).await.unwrap();
+			assert_eq!(fixture.stored().await.as_ref(), Some(&expected));
+		}
+		fixture.update(sync_timestamps(2)).await.unwrap();
+		assert_eq!(fixture.stored().await, Some(expected));
+		let in_memory = fixture.metrics.read().unwrap().latest_onchain_wallet_sync_timestamp;
+		assert_eq!(in_memory, Some(2));
+	}
+
+	#[tokio::test]
+	async fn the_first_update_without_a_record_is_written() {
+		let fixture = Fixture::new(PersistedNodeMetrics::new(NodeMetrics::default()));
+		fixture.update(|_| {}).await.unwrap();
+		assert_eq!(fixture.stored().await, Some(NodeMetrics::default()));
+	}
+
+	#[tokio::test]
+	async fn a_loaded_record_is_not_rewritten_for_advancing_sync_timestamps() {
+		let mut loaded = NodeMetrics::default();
+		sync_timestamps(1)(&mut loaded);
+		let fixture = Fixture::new(PersistedNodeMetrics::loaded(loaded));
+		fixture.update(sync_timestamps(2)).await.unwrap();
+		assert_eq!(fixture.stored().await, None);
+	}
+
+	#[tokio::test]
+	async fn a_failed_write_is_retried_by_the_next_update() {
+		let fixture = Fixture::new(PersistedNodeMetrics::loaded(NodeMetrics::default()));
+		let namespace = NODE_METRICS_PRIMARY_NAMESPACE;
+		fixture.store.fail(namespace, KvCall::Write, Fault::BeforeCommit);
+		let failed = fixture.update(sync_timestamps(1)).await;
+		assert_eq!(failed, Err(Error::PersistenceFailed));
+		assert_eq!(fixture.stored().await, None);
+
+		fixture.store.reset_faults();
+		fixture.update(sync_timestamps(2)).await.unwrap();
+		let mut expected = NodeMetrics::default();
+		sync_timestamps(2)(&mut expected);
+		assert_eq!(fixture.stored().await, Some(expected));
+	}
+
+	#[tokio::test]
+	async fn every_change_of_an_announcement_or_scores_timestamp_is_written() {
+		let fixture = Fixture::new(PersistedNodeMetrics::loaded(NodeMetrics::default()));
+		for time in [1, 2] {
+			fixture
+				.update(|m| m.latest_node_announcement_broadcast_timestamp = Some(time))
+				.await
+				.unwrap();
+			let stored = fixture.stored().await.unwrap();
+			assert_eq!(stored.latest_node_announcement_broadcast_timestamp, Some(time));
+		}
+		for time in [3, 4] {
+			fixture
+				.update(|m| m.latest_pathfinding_scores_sync_timestamp = Some(time))
+				.await
+				.unwrap();
+			let stored = fixture.stored().await.unwrap();
+			assert_eq!(stored.latest_pathfinding_scores_sync_timestamp, Some(time));
+		}
 	}
 }

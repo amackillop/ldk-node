@@ -1868,7 +1868,7 @@ fn build_with_store_internal(
 
 	// Initialize the status fields.
 	let node_metrics = match node_metris_res {
-		Ok(metrics) => Arc::new(PersistedNodeMetrics::new(metrics)),
+		Ok(metrics) => Arc::new(PersistedNodeMetrics::loaded(metrics)),
 		Err(e) => {
 			if e.kind() == std::io::ErrorKind::NotFound {
 				Arc::new(PersistedNodeMetrics::new(NodeMetrics::default()))

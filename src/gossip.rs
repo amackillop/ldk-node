@@ -139,8 +139,21 @@ impl GossipSource {
 
 				match response.status_code {
 					200 => {
-						let new_latest_sync_timestamp =
-							gossip_sync.update_network_graph(response.as_bytes()).map_err(|e| {
+						let gossip_sync = Arc::clone(gossip_sync);
+						// Keeps running if this future is dropped, so it must only touch memory.
+						let update = tokio::task::spawn_blocking(move || {
+							gossip_sync.update_network_graph(response.as_bytes())
+						});
+						let new_latest_sync_timestamp = update
+							.await
+							.map_err(|e| match e.try_into_panic() {
+								Ok(panic) => std::panic::resume_unwind(panic),
+								Err(e) => {
+									log_error!(logger, "The RGS graph update did not run: {e}");
+									Error::GossipUpdateFailed
+								},
+							})?
+							.map_err(|e| {
 								log_trace!(
 									logger,
 									"Failed to update network graph with RGS data: {:?}",

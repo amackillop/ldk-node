@@ -4245,17 +4245,25 @@ impl Default for NodeMetrics {
 
 pub(crate) struct PersistedNodeMetrics {
 	metrics: RwLock<NodeMetrics>,
-	mutation_lock: tokio::sync::Mutex<()>,
+	// What the store is known to hold, locked for the whole of an update and its write.
+	persisted: tokio::sync::Mutex<Option<NodeMetrics>>,
 }
 
 impl PersistedNodeMetrics {
+	/// Metrics of which the store holds no record.
 	pub(crate) fn new(metrics: NodeMetrics) -> Self {
-		Self { metrics: RwLock::new(metrics), mutation_lock: tokio::sync::Mutex::new(()) }
+		Self { metrics: RwLock::new(metrics), persisted: tokio::sync::Mutex::new(None) }
+	}
+
+	/// Metrics as read from the store.
+	pub(crate) fn loaded(metrics: NodeMetrics) -> Self {
+		let persisted = tokio::sync::Mutex::new(Some(metrics.clone()));
+		Self { metrics: RwLock::new(metrics), persisted }
 	}
 
 	/// Returns the current in-memory metrics.
 	///
-	/// The async mutation lock serializes persistence updates, but this synchronous reader cannot
+	/// The async lock on the persisted copy serializes persistence updates, but this synchronous reader cannot
 	/// wait on it. Until metrics reads are async, callers may observe metrics changes that are
 	/// still being persisted.
 	pub(crate) fn read(
@@ -4267,15 +4275,15 @@ impl PersistedNodeMetrics {
 	/// Returns the in-memory metrics write lock.
 	///
 	/// Persistence updates should go through `update_and_persist_node_metrics` so writers are
-	/// serialized by the async mutation lock.
+	/// serialized by the lock on the persisted copy.
 	pub(crate) fn write(
 		&self,
 	) -> std::sync::LockResult<std::sync::RwLockWriteGuard<'_, NodeMetrics>> {
 		self.metrics.write()
 	}
 
-	pub(crate) async fn lock_mutation(&self) -> tokio::sync::MutexGuard<'_, ()> {
-		self.mutation_lock.lock().await
+	pub(crate) async fn lock_persisted(&self) -> tokio::sync::MutexGuard<'_, Option<NodeMetrics>> {
+		self.persisted.lock().await
 	}
 }
 
