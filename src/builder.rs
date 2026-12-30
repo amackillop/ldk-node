@@ -117,7 +117,7 @@ use crate::probing::{
 	RandomWalkStrategy,
 };
 use crate::run_state::RunStateCell;
-use crate::runtime::{Runtime, RuntimeSpawner};
+use crate::runtime::{PersisterSpawner, Runtime};
 use crate::splice_watch::SpliceWatch;
 use crate::tx_broadcaster::TransactionBroadcaster;
 use crate::types::{
@@ -2403,7 +2403,7 @@ fn build_with_store_internal(
 	let peer_storage_key = keys_manager.get_peer_storage_key();
 	let monitor_reader = Arc::new(AsyncPersister::new(
 		DynStoreRef(Arc::clone(&kv_store)),
-		RuntimeSpawner::new(Arc::clone(&runtime)),
+		PersisterSpawner::new(Arc::clone(&runtime)),
 		Arc::clone(&logger),
 		PERSISTER_MAX_PENDING_UPDATES,
 		Arc::clone(&keys_manager),

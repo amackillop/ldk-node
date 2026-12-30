@@ -288,6 +288,8 @@ fn only_money_state_is_routed() {
 	assert_eq!(route("tender", "invoices", "a"), Some(Slot::Unlisted));
 	assert_eq!(route("prepared_onchain_txs", "", "a"), Some(Slot::Unlisted));
 	assert_eq!(route("input_owners", "", "a"), Some(Slot::Unlisted));
+	assert_eq!(route("outbound_reservations", "", "a"), Some(Slot::Unlisted));
+	assert_eq!(route("outbound_tombstones", "", "a"), Some(Slot::Unlisted));
 	for (primary, secondary, key) in [
 		("", "", "node_metrics"),
 		("", "", "network_graph"),
@@ -516,11 +518,13 @@ async fn unlisted_records_advance_the_manifest_without_growing_it() {
 		(3, ("prepared_onchain_txs", "", "b")),
 		(4, ("input_owners", "", "input_owners")),
 		(5, ("input_owners", "", "input_owners_written")),
+		(6, ("outbound_reservations", "", "a")),
+		(7, ("outbound_tombstones", "", "a")),
 	] {
 		put(&store, path, b"record").await.unwrap();
 		assert_eq!((cell.seq(), manifest_len()), (seq, empty), "{path:?}");
 	}
-	assert_eq!(shapes(&server, 1), [(2, 0); 4]);
+	assert_eq!(shapes(&server, 1), [(2, 0); 6]);
 
 	server.script.lock().unwrap().objects = before;
 	let error = refused_restart(&server, Some(&cell), FreshnessStartMode::Normal);
@@ -1071,4 +1075,50 @@ fn a_takeover_while_opening_fails_the_build_without_renewing() {
 	);
 	assert_eq!(server.count("/renewLease"), 0);
 	assert_eq!(lost.try_iter().count(), 0);
+}
+
+// `fake_esplora` and this form of `Builder` exist only without `uniffi`.
+#[cfg(not(feature = "uniffi"))]
+mod node_stop {
+	use lightning::util::native_async::FutureSpawner;
+
+	use super::*;
+	use crate::config::Config;
+	use crate::entropy::NodeEntropy;
+	use crate::fail_stop_tests::fake_esplora;
+	use crate::runtime::PersisterSpawner;
+	use crate::Builder;
+
+	#[test]
+	fn a_clean_stop_waits_for_a_monitor_write_in_flight() {
+		let server = MockVss::start();
+		let store = start(&server, None);
+		let mut config = Config::default();
+		config.network = bitcoin::Network::Testnet;
+		config.listening_addresses = None;
+		let mut builder = Builder::from_config(config);
+		builder.set_chain_source_esplora(fake_esplora(), None);
+		builder.set_log_facade_logger();
+		let entropy = NodeEntropy::from_seed_bytes([7; 64]);
+		let node = builder.build_with_store(entropy, store.clone()).unwrap();
+		node.start().unwrap();
+
+		server.delay("/putObjects", Duration::from_millis(300));
+		let sent = server.count("/putObjects");
+		let writer = store.clone();
+		let spawner = PersisterSpawner::new(Arc::clone(&node.runtime));
+		let written = spawner.spawn(async move { put(&writer, MONITOR, &monitor(0)).await });
+		// Outlasts the processor, which only waits for writes queued ahead of its own.
+		let mut outlasting =
+			spawner.spawn(async { tokio::time::sleep(Duration::from_secs(2)).await });
+		node.runtime.block_on(server.wait_for("/putObjects", sent + 1));
+
+		assert_eq!(node.stop_with_quiescence(), Ok(true));
+		assert_eq!(outlasting.try_recv(), Ok(()), "stop did not wait for the persister");
+		node.runtime.block_on(async {
+			written.await.expect("the write was cancelled").unwrap();
+			put(&store, MANAGER, b"after").await.expect("the gate is frozen");
+			assert_eq!(get(&store, MONITOR).await.unwrap(), monitor(0));
+		});
+	}
 }

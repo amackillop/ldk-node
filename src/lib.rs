@@ -4110,10 +4110,13 @@ impl StopSequence {
 		// Finally, wait until background processing stopped, at least until a timeout is reached.
 		let processor_quiescent = self.runtime.wait_on_background_processor_task();
 
+		// After the processor, whose final flush spawns more monitor writes.
+		let persister_quiescent = self.runtime.wait_on_persister_tasks();
+
 		#[cfg(tokio_unstable)]
 		self.runtime.log_metrics();
 
-		cancellable_quiescent && tasks_quiescent && processor_quiescent
+		cancellable_quiescent && tasks_quiescent && processor_quiescent && persister_quiescent
 	}
 }
 
@@ -4517,7 +4520,7 @@ mod tests {
 }
 
 #[cfg(all(test, not(feature = "uniffi")))]
-mod fail_stop_tests {
+pub(crate) mod fail_stop_tests {
 	use std::sync::atomic::{AtomicUsize, Ordering};
 	use std::sync::mpsc::{channel, Receiver, Sender};
 	use std::sync::Weak;
@@ -4535,7 +4538,7 @@ mod fail_stop_tests {
 	const DEADLINE: Duration = Duration::from_secs(120);
 
 	/// Serves the Esplora calls a Testnet node makes to start, for a chain of only its genesis.
-	fn fake_esplora() -> String {
+	pub(crate) fn fake_esplora() -> String {
 		use std::io::{Read, Write};
 		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
 		let url = format!("http://{}", listener.local_addr().unwrap());

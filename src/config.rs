@@ -208,6 +208,9 @@ pub(crate) const LDK_EVENT_HANDLER_SHUTDOWN_TIMEOUT_SECS: u64 = 30;
 // The timeout after which we give up waiting on a background task to exit on shutdown.
 pub(crate) const BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
 
+// The time in-flight monitor persistence gets to finish before shutdown stops waiting.
+pub(crate) const PERSISTER_TASK_SHUTDOWN_TIMEOUT_SECS: u64 = 30;
+
 // The maximum encoded size of an RGS snapshot we'll accept.
 // In practice the maximum we see is around 4MiB.
 pub(crate) const RGS_SNAPSHOT_MAX_SIZE: usize = 15 * 1024 * 1024;

@@ -39,6 +39,8 @@ use crate::io::vss_versions::Mutation;
 use crate::io::{
 	INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE, PREPARED_ONCHAIN_TX_PERSISTENCE_PRIMARY_NAMESPACE,
 };
+use crate::payment::reservation::OUTBOUND_RESERVATIONS_PRIMARY_NAMESPACE;
+use crate::payment::tombstone::OUTBOUND_TOMBSTONES_PRIMARY_NAMESPACE;
 
 pub(super) const MANIFEST_KEY: &str = "vss_freshness_manifest";
 const MANIFEST_FORMAT: u8 = 1;
@@ -152,7 +154,9 @@ impl Slot {
 			},
 			// Unlisted so that the manifest stays bounded: prepared records are never removed.
 			PREPARED_ONCHAIN_TX_PERSISTENCE_PRIMARY_NAMESPACE
-			| INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE => Self::Unlisted,
+			| INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE
+			| OUTBOUND_RESERVATIONS_PRIMARY_NAMESPACE
+			| OUTBOUND_TOMBSTONES_PRIMARY_NAMESPACE => Self::Unlisted,
 			_ => return Ok(None),
 		};
 		Ok(Some(slot))

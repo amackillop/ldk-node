@@ -51,7 +51,7 @@ use crate::message_handler::NodeCustomMessageHandler;
 use crate::payment::{
 	ChannelPairForwardingStats, ForwardedPaymentDetails, NodeOffersMessageHandler,
 };
-use crate::runtime::RuntimeSpawner;
+use crate::runtime::PersisterSpawner;
 use crate::wallet::payment_tracker::TrackedOnchainPayment;
 use crate::wallet::provenance::ChannelTxFacts;
 
@@ -219,7 +219,7 @@ impl<T: PaginatedKVStore + Send + Sync> DynStoreTrait for DynStoreWrapper<T> {
 
 pub(crate) type AsyncPersister = MonitorUpdatingPersisterAsync<
 	DynStoreRef,
-	RuntimeSpawner,
+	PersisterSpawner,
 	Arc<Logger>,
 	Arc<KeysManager>,
 	Arc<KeysManager>,
@@ -235,7 +235,7 @@ pub(crate) type ChainMonitor = chainmonitor::ChainMonitor<
 	Arc<Logger>,
 	chainmonitor::AsyncPersister<
 		DynStoreRef,
-		RuntimeSpawner,
+		PersisterSpawner,
 		Arc<Logger>,
 		Arc<KeysManager>,
 		Arc<KeysManager>,

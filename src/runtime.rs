@@ -18,6 +18,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::config::{
 	BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECS, LDK_EVENT_HANDLER_SHUTDOWN_TIMEOUT_SECS,
+	PERSISTER_TASK_SHUTDOWN_TIMEOUT_SECS,
 };
 use crate::logger::{log_debug, log_error, log_trace, LdkLogger, Logger};
 
@@ -26,6 +27,9 @@ pub(crate) struct Runtime {
 	background_tasks: Mutex<JoinSet<()>>,
 	cancellable_background_tasks: Mutex<CancellableBackgroundTasks>,
 	background_processor_task: Mutex<Option<JoinHandle<()>>>,
+	// Never cancelled: dropping a sent VSS write freezes the money-state gate.
+	persister_tasks: TaskTracker,
+	persister_task_panicked: Arc<AtomicBool>,
 	// Never reset: a panicked task's work is lost for the life of this runtime.
 	cancellable_task_panicked: Arc<AtomicBool>,
 	logger: Arc<Logger>,
@@ -87,6 +91,8 @@ impl Runtime {
 			background_tasks,
 			cancellable_background_tasks,
 			background_processor_task,
+			persister_tasks: TaskTracker::new(),
+			persister_task_panicked: Arc::new(AtomicBool::new(false)),
 			cancellable_task_panicked: Arc::new(AtomicBool::new(false)),
 			logger,
 			#[cfg(test)]
@@ -105,6 +111,8 @@ impl Runtime {
 			background_tasks,
 			cancellable_background_tasks,
 			background_processor_task,
+			persister_tasks: TaskTracker::new(),
+			persister_task_panicked: Arc::new(AtomicBool::new(false)),
 			cancellable_task_panicked: Arc::new(AtomicBool::new(false)),
 			logger,
 			#[cfg(test)]
@@ -154,6 +162,21 @@ impl Runtime {
 				}
 			},
 			runtime_handle,
+		);
+	}
+
+	fn spawn_persister_task<F>(&self, future: F)
+	where
+		F: Future<Output = ()> + Send + 'static,
+	{
+		let panic_flag = PanicFlag(Arc::clone(&self.persister_task_panicked));
+		let _ = self.persister_tasks.spawn_on(
+			async move {
+				// Bound inside the task so that a panic in `future` unwinds through it.
+				let _panic_flag = panic_flag;
+				future.await
+			},
+			self.handle(),
 		);
 	}
 
@@ -312,6 +335,36 @@ impl Runtime {
 		}
 	}
 
+	/// Waits for all persister tasks to finish, without cancelling any.
+	///
+	/// Returns `false` if one of them outlasted the timeout, in which case it is still running, or
+	/// if any has ever panicked.
+	pub fn wait_on_persister_tasks(&self) -> bool {
+		self.wait_on_persister_tasks_within(Duration::from_secs(
+			PERSISTER_TASK_SHUTDOWN_TIMEOUT_SECS,
+		))
+	}
+
+	fn wait_on_persister_tasks_within(&self, timeout: Duration) -> bool {
+		// `TaskTracker::wait` only returns once closed. Closing does not refuse later spawns.
+		self.persister_tasks.close();
+		let waited = self
+			.block_on(async { tokio::time::timeout(timeout, self.persister_tasks.wait()).await });
+		if let Err(e) = &waited {
+			log_error!(
+				self.logger,
+				"Waiting on {} persister tasks timed out: {}",
+				self.persister_tasks.len(),
+				e
+			);
+		}
+		let panicked = self.persister_task_panicked.load(Ordering::Acquire);
+		if panicked {
+			log_error!(self.logger, "A persister task panicked.");
+		}
+		waited.is_ok() && !panicked
+	}
+
 	#[cfg(tokio_unstable)]
 	pub fn log_metrics(&self) {
 		let runtime_handle = self.handle();
@@ -449,6 +502,32 @@ impl FutureSpawner for RuntimeSpawner {
 		self.runtime.spawn_cancellable_background_task(async move {
 			// We don't care if the send works or not, if the receiver is dropped its not our
 			// problem.
+			let _ = result.send(future.await);
+		});
+		output
+	}
+}
+
+/// Spawns monitor persistence, which shutdown waits for and never cancels.
+pub(crate) struct PersisterSpawner {
+	runtime: Arc<Runtime>,
+}
+
+impl PersisterSpawner {
+	pub(crate) fn new(runtime: Arc<Runtime>) -> Self {
+		Self { runtime }
+	}
+}
+
+impl FutureSpawner for PersisterSpawner {
+	type E = tokio::sync::oneshot::error::RecvError;
+	type SpawnedFutureResult<O> = tokio::sync::oneshot::Receiver<O>;
+	fn spawn<O: Send + 'static, F: Future<Output = O> + Send + 'static>(
+		&self, future: F,
+	) -> Self::SpawnedFutureResult<O> {
+		let (result, output) = tokio::sync::oneshot::channel();
+		self.runtime.spawn_persister_task(async move {
+			// The receiver may have been dropped, which is not an error.
 			let _ = result.send(future.await);
 		});
 		output
@@ -593,6 +672,36 @@ mod tests {
 		let runtime = test_runtime();
 		runtime.spawn_background_processor_task(std::future::pending());
 		assert!(!runtime.wait_on_background_processor_task_within(Duration::from_millis(10)));
+	}
+
+	#[test]
+	fn a_persister_task_outlives_cancellation_and_is_waited_for() {
+		let runtime = test_runtime();
+		let (release_sender, release_receiver) = oneshot::channel::<()>();
+		let (done_sender, done_receiver) = std::sync::mpsc::channel();
+		runtime.spawn_persister_task(async move {
+			release_receiver.await.expect("test should still be running");
+			done_sender.send(()).expect("test should still be running");
+		});
+
+		assert!(runtime.abort_cancellable_background_tasks());
+		assert!(!runtime.wait_on_persister_tasks_within(Duration::from_millis(10)));
+
+		release_sender.send(()).expect("the task should not have been cancelled");
+		assert!(runtime.wait_on_persister_tasks());
+		assert_eq!(done_receiver.try_recv(), Ok(()));
+
+		// A restarted node spawns on the closed tracker and must still be waited for.
+		runtime.spawn_persister_task(std::future::pending());
+		assert!(!runtime.wait_on_persister_tasks_within(Duration::from_millis(10)));
+	}
+
+	#[test]
+	fn a_panicked_persister_task_is_never_quiescent() {
+		let runtime = test_runtime();
+		runtime.spawn_persister_task(async { panic!("injected") });
+		assert!(!runtime.wait_on_persister_tasks());
+		assert!(!runtime.wait_on_persister_tasks());
 	}
 
 	#[test]
