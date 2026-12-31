@@ -9,7 +9,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, RwLock, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::{Amount, Transaction};
@@ -21,7 +21,7 @@ use lightning::ln::channel_state::{
 	ChannelDetails, ChannelShutdownState, OutboundHTLCStateDetails, SpliceCandidateStatus,
 };
 use lightning::ln::channelmanager::{
-	InterceptId, InterceptedHTLCFailureReason, SpliceContributionError,
+	CancelFundingOutcome, InterceptId, InterceptedHTLCFailureReason, SpliceContributionError,
 };
 use lightning::ln::funding::FundingContributionError;
 use lightning::ln::types::ChannelId;
@@ -29,10 +29,12 @@ use lightning::sign::EntropySource;
 use lightning::util::errors::APIError;
 use lightning_liquidity::lsps0::ser::LSPSDateTime;
 use lightning_liquidity::lsps2::event::LSPS2ServiceEvent;
-use lightning_liquidity::lsps2::msgs::LSPS2RawOpeningFeeParams;
+use lightning_liquidity::lsps2::msgs::{LSPS2OpeningFeeParams, LSPS2RawOpeningFeeParams};
 use lightning_liquidity::lsps2::service::{
-	BuyAwaitingChannel, LSPS2ServiceConfig as LdkLSPS2ServiceConfig, LSPS2ServiceError,
+	BuyAwaitingChannel, LSPS2BuyRejectionReason, LSPS2ServiceConfig as LdkLSPS2ServiceConfig,
+	LSPS2ServiceError,
 };
+use lightning_liquidity::lsps2::utils::compute_opening_fee;
 use lightning_types::features::InitFeatures;
 use lightning_types::payment::PaymentHash;
 use tokio::sync::Notify;
@@ -41,7 +43,11 @@ use crate::config::{splice_config_update, SpliceSettings};
 use crate::fee_estimator::{
 	max_funding_feerate, ConfirmationTarget, FeeEstimator, OnchainFeeEstimator,
 };
-use crate::liquidity::service::reservations::BuyReservations;
+use crate::liquidity::service::reservations::{
+	AdmissionPolicy, BuyAdmissionRejection, BuyAdmissionRequest, BuyFundingKind, BuyReservations,
+	PromoteResult, QuoteRequest, ReconcileContext, DEFAULT_BUY_RESERVATION_TTL,
+	DEFAULT_MAX_ACTIVE_RESERVATIONS_PER_ESTABLISHED_PEER, MAX_WAIT_FOR_PIN_HOLD,
+};
 use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger};
 use crate::types::{ChannelManager, KeysManager, LiquidityManager, PeerManager, Wallet};
 use crate::wallet::{FundingCoinsSummary, Lsps2BuyCoinSelectionSource, Lsps2SpliceBuy};
@@ -282,24 +288,262 @@ where
 
 		for ps in lsps2_service_handler.pending_splices(None) {
 			if !ps.negotiated {
-				if let Err(e) = self.channel_manager.cancel_funding_contributed_for(
+				match self.channel_manager.cancel_funding_contributed_for_checked(
 					&ps.channel_id,
 					&ps.counterparty_node_id,
 					ps.user_splice_id,
 				) {
-					log_debug!(
-						self.logger,
-						"Did not cancel pending LSPS2 splice {} on channel {} at startup: {:?}",
-						ps.user_splice_id,
-						ps.channel_id,
-						e,
+					Ok(CancelFundingOutcome::AlreadySigned) => {
+						let peer_channels = self
+							.channel_manager
+							.list_channels_with_counterparty(&ps.counterparty_node_id);
+						let is_unestablished = self.is_peer_unestablished(&peer_channels);
+						self.buy_reservations.lock().expect("lock").seed_signed_splice_funding(
+							ps.user_channel_id,
+							ps.counterparty_node_id,
+							ps.user_splice_id,
+							is_unestablished,
+							Instant::now(),
+						);
+					},
+					Ok(CancelFundingOutcome::Canceled | CancelFundingOutcome::NotFound) => {},
+					Err(e) => {
+						log_debug!(
+							self.logger,
+							"Did not cancel pending LSPS2 splice {} on channel {} at startup: {:?}",
+							ps.user_splice_id,
+							ps.channel_id,
+							e,
+						);
+					},
+				}
+			}
+		}
+
+		if let Some(service_config) = self.lsps2_service.as_ref().map(|s| s.service_config.clone())
+		{
+			let listed_user_channel_ids: HashSet<u128> = self
+				.channel_manager
+				.list_channels()
+				.into_iter()
+				.map(|c| c.user_channel_id)
+				.collect();
+			let policy = self.admission_policy(&service_config);
+			let base_fee_rate = self
+				.fee_estimator
+				.estimate_fee_rate(ConfirmationTarget::ChannelFunding)
+				.to_sat_per_kwu();
+			let cur_anchor_reserve_sats =
+				total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
+			let now = Instant::now();
+
+			for peer in lsps2_service_handler.counterparties_awaiting_channel() {
+				let peer_channels = self.channel_manager.list_channels_with_counterparty(&peer);
+				let has_non_shutting_down = peer_channels.iter().any(|c| {
+					c.channel_shutdown_state
+						.is_none_or(|state| state == ChannelShutdownState::NotShuttingDown)
+				});
+				let kind = if has_non_shutting_down
+					&& service_config.existing_client_buys != LSPS2ExistingClientBuys::Open
+				{
+					BuyFundingKind::Splice
+				} else {
+					BuyFundingKind::Open {
+						additional_anchor_reserve_sats: self
+							.open_additional_anchor_reserve_sats(&peer, None),
+					}
+				};
+				let is_unestablished = self.is_peer_unestablished(&peer_channels);
+
+				for buy in lsps2_service_handler.buys_awaiting_channel(&peer) {
+					// Unfunded v1 opens are never persisted across restarts, so any listed channel
+					// is already funded and its coins are already spent.
+					if listed_user_channel_ids.contains(&buy.user_channel_id) {
+						continue;
+					}
+					let (snapshot_epoch, live_paid_ids) = self.snapshot_live_paid_buy_ids();
+					let req = BuyAdmissionRequest {
+						user_channel_id: buy.user_channel_id,
+						counterparty_node_id: peer,
+						kind,
+						payment_size_msat: buy.amt_to_forward_msat,
+						base_fee_rate_sat_per_kwu: base_fee_rate,
+						is_unestablished,
+						cur_anchor_reserve_sats,
+					};
+					let outcome = self.wallet.with_buy_reservations_and_snapshot(
+						|buy_res, snapshot, bdk_locked, bdk_spent| {
+							let ctx = ReconcileContext {
+								snapshot,
+								now,
+								live_paid_ids: &live_paid_ids,
+								snapshot_epoch,
+								bdk_locked_outpoints: bdk_locked,
+								bdk_spent_outpoints: bdk_spent,
+								policy,
+							};
+							let out = buy_res.promote_or_insert_paid(ctx, req);
+							if buy_res.get(buy.user_channel_id).is_some() {
+								buy_res.set_wait_for_deadline_if_absent(
+									buy.user_channel_id,
+									now + MAX_WAIT_FOR_PIN_HOLD,
+								);
+							}
+							out
+						},
 					);
+					match outcome {
+						Ok(outcome) => {
+							if let Err(rejection) = outcome.result {
+								log_debug!(
+									self.logger,
+									"LSPS2 startup seeding did not pin buy {} of {}: {:?}",
+									buy.user_channel_id,
+									peer,
+									rejection,
+								);
+							}
+						},
+						Err(e) => {
+							log_error!(
+								self.logger,
+								"LSPS2 startup seeding skipped buy {} of {}: {:?}",
+								buy.user_channel_id,
+								peer,
+								e,
+							);
+						},
+					}
 				}
 			}
 		}
 
 		self.request_all_pending_buys_served();
 		Ok(())
+	}
+
+	fn snapshot_live_paid_buy_ids(&self) -> (u64, HashSet<u128>) {
+		let snapshot_epoch = self.buy_reservations.lock().expect("lock").promotion_epoch();
+		let Some(handler) = self.liquidity_manager.lsps2_service_handler() else {
+			return (snapshot_epoch, HashSet::new());
+		};
+		let snap = handler.live_paid_buy_ids();
+		let ready_user_channel_ids: HashSet<u128> = self
+			.channel_manager
+			.list_channels()
+			.into_iter()
+			.filter(|c| c.is_channel_ready)
+			.map(|c| c.user_channel_id)
+			.collect();
+		let mut live: HashSet<u128> = snap.unnegotiated_splices.into_iter().collect();
+		for id in snap.awaiting_channel {
+			if !ready_user_channel_ids.contains(&id) {
+				live.insert(id);
+			}
+		}
+		(snapshot_epoch, live)
+	}
+
+	fn admission_policy(&self, service_config: &LSPS2ServiceConfig) -> AdmissionPolicy {
+		let established_channels_exist = self.channel_manager.list_channels().iter().any(|c| {
+			c.is_channel_ready
+				&& c.channel_shutdown_state
+					.is_none_or(|state| state == ChannelShutdownState::NotShuttingDown)
+				&& self.sets_splice_settings(c)
+		});
+		AdmissionPolicy {
+			require_token: service_config.require_token.is_some(),
+			established_channels_exist,
+			max_active_reservations_per_established_peer:
+				DEFAULT_MAX_ACTIVE_RESERVATIONS_PER_ESTABLISHED_PEER,
+			channel_over_provisioning_ppm: service_config.channel_over_provisioning_ppm,
+			reservation_ttl: DEFAULT_BUY_RESERVATION_TTL,
+		}
+	}
+
+	fn is_peer_unestablished(&self, channels: &[ChannelDetails]) -> bool {
+		!channels.iter().any(|c| {
+			c.is_channel_ready
+				&& c.channel_shutdown_state
+					.is_none_or(|state| state == ChannelShutdownState::NotShuttingDown)
+		})
+	}
+
+	fn peer_init_features(&self, counterparty_node_id: &PublicKey) -> Option<InitFeatures> {
+		self.peer_manager
+			.read()
+			.expect("lock")
+			.as_ref()
+			.and_then(|weak| weak.upgrade())
+			.and_then(|pm| pm.peer_by_node_id(counterparty_node_id))
+			.map(|peer| peer.init_features)
+	}
+
+	fn open_additional_anchor_reserve_sats(
+		&self, counterparty_node_id: &PublicKey, init_features: Option<&InitFeatures>,
+	) -> u64 {
+		let anchor = init_features.map_or(true, |features| {
+			crate::peer_may_negotiate_anchor_channel_type(&self.config, features)
+		});
+		crate::new_channel_anchor_reserve_sats(&self.config, counterparty_node_id, anchor)
+	}
+
+	fn splice_or_fail_max_payment_msat(
+		client_channels: &[ClientChannel], configured_max_msat: u64,
+	) -> u64 {
+		let mut max_known: Option<u64> = None;
+		for ch in client_channels {
+			if !ch.outbound_splice_min_depth_is_zero {
+				continue;
+			}
+			match ch.state {
+				ClientChannelState::ShuttingDown => {},
+				ClientChannelState::Pending { max_htlc_value_in_flight_msat: None } => {
+					return configured_max_msat;
+				},
+				ClientChannelState::Pending { max_htlc_value_in_flight_msat: Some(limit) }
+				| ClientChannelState::Usable { max_htlc_value_in_flight_msat: limit, .. } => {
+					max_known = Some(max_known.map_or(limit, |prev| prev.max(limit)));
+				},
+			}
+		}
+		max_known.map_or(configured_max_msat, |limit| configured_max_msat.min(limit))
+	}
+
+	async fn fail_back_unestablished(&self, to_fail_back: Vec<(PublicKey, u128)>) {
+		for (peer, buy_id) in to_fail_back {
+			self.fail_channel_open(&peer, buy_id).await;
+		}
+	}
+
+	async fn reconcile_buy_reservations(&self) {
+		if self.buy_reservations.lock().expect("lock").is_empty() {
+			return;
+		}
+		let Some(service_config) = self.lsps2_service.as_ref().map(|s| s.service_config.clone())
+		else {
+			return;
+		};
+		let (snapshot_epoch, live_paid_ids) = self.snapshot_live_paid_buy_ids();
+		let policy = self.admission_policy(&service_config);
+		let now = Instant::now();
+		let outcome = self.wallet.with_buy_reservations_and_snapshot(
+			|buy_res, snapshot, bdk_locked, bdk_spent| {
+				let ctx = ReconcileContext {
+					snapshot,
+					now,
+					live_paid_ids: &live_paid_ids,
+					snapshot_epoch,
+					bdk_locked_outpoints: bdk_locked,
+					bdk_spent_outpoints: bdk_spent,
+					policy,
+				};
+				buy_res.reconcile_mut(ctx)
+			},
+		);
+		if let Ok(reconciled) = outcome {
+			self.fail_back_unestablished(reconciled.to_fail_back).await;
+		}
 	}
 
 	/// Wakes buy-serving for every counterparty with buys awaiting liquidity.
@@ -635,6 +879,7 @@ where
 				lsps2_error_to_replay(&e)?;
 			}
 		}
+		self.reconcile_buy_reservations().await;
 		// The HTLC to the peer failed back, leaving room for a buy waiting on its channel.
 		if let Some(next_node_id) = next_node_id {
 			self.request_buys_served(next_node_id);
@@ -752,6 +997,7 @@ where
 					e
 				);
 				if !matches!(e, LSPS2ServiceError::PersistenceFailed(_)) {
+					self.buy_reservations.lock().expect("lock").release(user_channel_id);
 					self.buy_max_client_to_self_delay
 						.lock()
 						.expect("lock")
@@ -760,6 +1006,7 @@ where
 				return Err(e);
 			}
 		}
+		self.buy_reservations.lock().expect("lock").release(user_channel_id);
 		self.buy_max_client_to_self_delay.lock().expect("lock").remove(&user_channel_id);
 		Ok(())
 	}
@@ -779,8 +1026,8 @@ where
 						return;
 					};
 
-					if let Some(required) = service_config.require_token {
-						if token != Some(required) {
+					if let Some(ref required) = service_config.require_token {
+						if token.as_ref() != Some(required) {
 							log_error!(
 								self.logger,
 								"Rejecting LSPS2 request {:?} from counterparty {} as the client provided an invalid token.",
@@ -801,23 +1048,103 @@ where
 						}
 					}
 
-					let now = SystemTime::now()
-						.duration_since(UNIX_EPOCH)
-						.expect("system clock to be ahead of the unix epoch");
-					let valid_until = LSPSDateTime::new_from_duration_since_epoch(
-						now + LSPS2_GETINFO_REQUEST_EXPIRY,
+					let channels =
+						self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
+					let client_channels: Vec<ClientChannel> =
+						channels.iter().map(client_channel).collect();
+					let init_features = self.peer_init_features(&counterparty_node_id);
+					let client_supports_splicing =
+						init_features.as_ref().is_some_and(|f| f.supports_splicing());
+					let plan = plan_jit_liquidity(
+						client_supports_splicing,
+						service_config.client_trusts_lsp,
+						service_config.existing_client_buys,
+						service_config.min_payment_size_msat,
+						&client_channels,
 					);
-					let opening_fee_params = LSPS2RawOpeningFeeParams {
-						min_fee_msat: service_config.min_channel_opening_fee_msat,
-						proportional: service_config.channel_opening_fee_ppm,
-						valid_until,
-						min_lifetime: service_config.min_channel_lifetime,
-						max_client_to_self_delay: service_config.max_client_to_self_delay,
-						min_payment_size_msat: service_config.min_payment_size_msat,
-						max_payment_size_msat: service_config.max_payment_size_msat,
+					let open_anchor_reserve = self.open_additional_anchor_reserve_sats(
+						&counterparty_node_id,
+						init_features.as_ref(),
+					);
+
+					let quoted_max_msat = if let Some(kind) =
+						BuyFundingKind::from_plan(plan, open_anchor_reserve)
+					{
+						let max_allowed_msat = if service_config.existing_client_buys
+							== LSPS2ExistingClientBuys::SpliceOrFail
+							&& kind == BuyFundingKind::Splice
+						{
+							Self::splice_or_fail_max_payment_msat(
+								&client_channels,
+								service_config.max_payment_size_msat,
+							)
+						} else {
+							service_config.max_payment_size_msat
+						};
+						let (snapshot_epoch, live_paid_ids) = self.snapshot_live_paid_buy_ids();
+						let policy = self.admission_policy(&service_config);
+						let base_fee_rate = self
+							.fee_estimator
+							.estimate_fee_rate(ConfirmationTarget::ChannelFunding)
+							.to_sat_per_kwu();
+						let cur_anchor_reserve_sats =
+							total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
+						let is_unestablished = self.is_peer_unestablished(&channels);
+						let now = Instant::now();
+						self.wallet
+							.with_buy_reservations_and_snapshot(
+								|buy_res, snapshot, bdk_locked, bdk_spent| {
+									let ctx = ReconcileContext {
+										snapshot,
+										now,
+										live_paid_ids: &live_paid_ids,
+										snapshot_epoch,
+										bdk_locked_outpoints: bdk_locked,
+										bdk_spent_outpoints: bdk_spent,
+										policy,
+									};
+									buy_res.compute_quoted_max_payment_msat(
+										ctx,
+										QuoteRequest {
+											counterparty_node_id,
+											kind,
+											min_payment_size_msat: service_config
+												.min_payment_size_msat,
+											max_payment_size_msat: max_allowed_msat,
+											base_fee_rate_sat_per_kwu: base_fee_rate,
+											is_unestablished,
+											cur_anchor_reserve_sats,
+										},
+									)
+								},
+							)
+							.ok()
+							.flatten()
+					} else {
+						None
 					};
 
-					let opening_fee_params_menu = vec![opening_fee_params];
+					let opening_fee_params_menu = if let Some(max_payment_size_msat) =
+						quoted_max_msat
+					{
+						let now = SystemTime::now()
+							.duration_since(UNIX_EPOCH)
+							.expect("system clock to be ahead of the unix epoch");
+						let valid_until = LSPSDateTime::new_from_duration_since_epoch(
+							now + LSPS2_GETINFO_REQUEST_EXPIRY,
+						);
+						vec![LSPS2RawOpeningFeeParams {
+							min_fee_msat: service_config.min_channel_opening_fee_msat,
+							proportional: service_config.channel_opening_fee_ppm,
+							valid_until,
+							min_lifetime: service_config.min_channel_lifetime,
+							max_client_to_self_delay: service_config.max_client_to_self_delay,
+							min_payment_size_msat: service_config.min_payment_size_msat,
+							max_payment_size_msat,
+						}]
+					} else {
+						Vec::new()
+					};
 
 					if let Err(e) = lsps2_service_handler.opening_fee_params_generated(
 						&counterparty_node_id,
@@ -838,7 +1165,7 @@ where
 			LSPS2ServiceEvent::BuyRequest {
 				request_id,
 				counterparty_node_id,
-				opening_fee_params: _,
+				opening_fee_params,
 				payment_size_msat,
 			} => {
 				if let Some(lsps2_service_handler) =
@@ -853,6 +1180,65 @@ where
 						return;
 					};
 
+					let reject = |reason: LSPS2BuyRejectionReason| {
+						if let Err(e) = lsps2_service_handler.reject_buy_request(
+							&counterparty_node_id,
+							request_id.clone(),
+							reason,
+						) {
+							log_error!(
+								self.logger,
+								"Failed to reject LSPS2 buy request {:?} from counterparty {}: {:?}",
+								request_id,
+								counterparty_node_id,
+								e
+							);
+						}
+					};
+
+					let amt_to_forward_for_plan = if let Some(payment_size_msat) = payment_size_msat
+					{
+						match validate_fixed_buy(
+							payment_size_msat,
+							&service_config,
+							&opening_fee_params,
+						) {
+							Ok(amt_to_forward) => amt_to_forward,
+							Err(reason) => {
+								reject(reason);
+								return;
+							},
+						}
+					} else {
+						service_config.min_payment_size_msat
+					};
+
+					let channels =
+						self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
+					let client_channels: Vec<ClientChannel> =
+						channels.iter().map(client_channel).collect();
+					let init_features = self.peer_init_features(&counterparty_node_id);
+					let client_supports_splicing =
+						init_features.as_ref().is_some_and(|f| f.supports_splicing());
+					let plan = plan_jit_liquidity(
+						client_supports_splicing,
+						service_config.client_trusts_lsp,
+						service_config.existing_client_buys,
+						amt_to_forward_for_plan,
+						&client_channels,
+					);
+					let open_anchor_reserve = self.open_additional_anchor_reserve_sats(
+						&counterparty_node_id,
+						init_features.as_ref(),
+					);
+					let Some(kind) = BuyFundingKind::from_plan(plan, open_anchor_reserve) else {
+						reject(LSPS2BuyRejectionReason::ClientRejected {
+							message: "Channel cannot serve JIT liquidity for this request"
+								.to_string(),
+						});
+						return;
+					};
+
 					let user_channel_id: u128 = u128::from_ne_bytes(
 						self.keys_manager.get_secure_random_bytes()[..16]
 							.try_into()
@@ -860,29 +1246,77 @@ where
 					);
 					let intercept_scid = self.channel_manager.get_intercept_scid();
 
-					if let Some(payment_size_msat) = payment_size_msat {
-						// We already check this in `lightning-liquidity`, but better safe than
-						// sorry.
-						//
-						// TODO: We might want to eventually send back an error here, but we
-						// currently can't and have to trust `lightning-liquidity` is doing the
-						// right thing.
-						//
-						// TODO: Eventually we also might want to make sure that we have sufficient
-						// liquidity for the channel opening here.
-						if payment_size_msat > service_config.max_payment_size_msat
-							|| payment_size_msat < service_config.min_payment_size_msat
-						{
+					let effective_payment_size_msat =
+						payment_size_msat.unwrap_or(opening_fee_params.max_payment_size_msat);
+					let (snapshot_epoch, live_paid_ids) = self.snapshot_live_paid_buy_ids();
+					let policy = self.admission_policy(&service_config);
+					let base_fee_rate = self
+						.fee_estimator
+						.estimate_fee_rate(ConfirmationTarget::ChannelFunding)
+						.to_sat_per_kwu();
+					let cur_anchor_reserve_sats =
+						total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
+					let is_unestablished = self.is_peer_unestablished(&channels);
+					let now = Instant::now();
+
+					let admit_outcome = match self.wallet.with_buy_reservations_and_snapshot(
+						|buy_res, snapshot, bdk_locked, bdk_spent| {
+							let ctx = ReconcileContext {
+								snapshot,
+								now,
+								live_paid_ids: &live_paid_ids,
+								snapshot_epoch,
+								bdk_locked_outpoints: bdk_locked,
+								bdk_spent_outpoints: bdk_spent,
+								policy,
+							};
+							buy_res.admit_buy(
+								ctx,
+								BuyAdmissionRequest {
+									user_channel_id,
+									counterparty_node_id,
+									kind,
+									payment_size_msat: effective_payment_size_msat,
+									base_fee_rate_sat_per_kwu: base_fee_rate,
+									is_unestablished,
+									cur_anchor_reserve_sats,
+								},
+							)
+						},
+					) {
+						Ok(outcome) => outcome,
+						Err(e) => {
 							log_error!(
 								self.logger,
-								"Rejecting to handle LSPS2 buy request {:?} from counterparty {} as the client requested an invalid payment size.",
+								"Rejecting LSPS2 buy request {:?} from counterparty {}: wallet snapshot unavailable: {:?}",
 								request_id,
-								counterparty_node_id
+								counterparty_node_id,
+								e
 							);
+							reject(LSPS2BuyRejectionReason::ClientRejected {
+								message: "Funding capacity temporarily unavailable".to_string(),
+							});
 							return;
-						}
+						},
+					};
+					self.fail_back_unestablished(admit_outcome.to_fail_back).await;
+
+					if let Err(rejection) = admit_outcome.result {
+						log_info!(
+							self.logger,
+							"Rejecting LSPS2 buy request {:?} from counterparty {}: {:?}",
+							request_id,
+							counterparty_node_id,
+							rejection
+						);
+						reject(LSPS2BuyRejectionReason::ClientRejected {
+							message: "Insufficient confirmed liquidity available".to_string(),
+						});
+						return;
 					}
 
+					// Retain the Unpaid reservation on persistence error until TTL expires, as
+					// lightning-liquidity enqueues the Buy response before persisting peer state.
 					match lsps2_service_handler
 						.invoice_parameters_generated(
 							&counterparty_node_id,
@@ -1228,6 +1662,13 @@ where
 			return;
 		};
 		for buy in lsps2_service_handler.buys_awaiting_channel(counterparty_node_id) {
+			let still_awaiting = lsps2_service_handler
+				.buys_awaiting_channel(counterparty_node_id)
+				.into_iter()
+				.any(|live| live.user_channel_id == buy.user_channel_id);
+			if !still_awaiting {
+				continue;
+			}
 			let fail_if_offline = fail_if_offline.contains(&buy.user_channel_id);
 			self.serve_buy(counterparty_node_id, buy, &service_config, fail_if_offline).await;
 		}
@@ -1323,6 +1764,82 @@ where
 			their_network_key,
 			plan,
 		);
+		let open_anchor_reserve =
+			self.open_additional_anchor_reserve_sats(their_network_key, Some(&peer.init_features));
+		if let Some(kind) = BuyFundingKind::from_plan(plan, open_anchor_reserve) {
+			let (snapshot_epoch, live_paid_ids) = self.snapshot_live_paid_buy_ids();
+			let policy = self.admission_policy(service_config);
+			let base_fee_rate = self
+				.fee_estimator
+				.estimate_fee_rate(ConfirmationTarget::ChannelFunding)
+				.to_sat_per_kwu();
+			let cur_anchor_reserve_sats =
+				total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
+			let is_unestablished = self.is_peer_unestablished(&channels);
+			let now = Instant::now();
+			let promote_outcome = self.wallet.with_buy_reservations_and_snapshot(
+				|buy_res, snapshot, bdk_locked, bdk_spent| {
+					let ctx = ReconcileContext {
+						snapshot,
+						now,
+						live_paid_ids: &live_paid_ids,
+						snapshot_epoch,
+						bdk_locked_outpoints: bdk_locked,
+						bdk_spent_outpoints: bdk_spent,
+						policy,
+					};
+					buy_res.promote_or_insert_paid(
+						ctx,
+						BuyAdmissionRequest {
+							user_channel_id: buy.user_channel_id,
+							counterparty_node_id: *their_network_key,
+							kind,
+							payment_size_msat: buy.amt_to_forward_msat,
+							base_fee_rate_sat_per_kwu: base_fee_rate,
+							is_unestablished,
+							cur_anchor_reserve_sats,
+						},
+					)
+				},
+			);
+			match promote_outcome {
+				Ok(outcome) => {
+					self.fail_back_unestablished(outcome.to_fail_back).await;
+					match outcome.result {
+						Ok(PromoteResult::Pinned(_) | PromoteResult::AlreadyFunding)
+						| Err(BuyAdmissionRejection::InsufficientConfirmedCoins) => {},
+						Err(
+							rejection @ (BuyAdmissionRejection::PeerPaidCapReached
+							| BuyAdmissionRejection::UnestablishedBudgetExhausted
+							| BuyAdmissionRejection::InsufficientSpendableReserve
+							| BuyAdmissionRejection::PaidShortfall
+							| BuyAdmissionRejection::EstablishedUnpaidPoolCapReached),
+						) => {
+							log_info!(
+								self.logger,
+								"Failing LSPS2 buy {} of {} back on paid promotion: {:?}",
+								buy.user_channel_id,
+								their_network_key,
+								rejection,
+							);
+							self.fail_channel_open(their_network_key, buy.user_channel_id).await;
+							return;
+						},
+					}
+				},
+				Err(e) => {
+					log_error!(
+						self.logger,
+						"Failing LSPS2 buy {} of {} back: wallet snapshot unavailable: {:?}",
+						buy.user_channel_id,
+						their_network_key,
+						e,
+					);
+					self.fail_channel_open(their_network_key, buy.user_channel_id).await;
+					return;
+				},
+			}
+		}
 		match plan {
 			JitLiquidityPlan::FailBack(reason) => {
 				log_info!(
@@ -1952,6 +2469,39 @@ impl From<FundingContributionError> for SpliceStartError {
 			error => Self::Unfunded(error),
 		}
 	}
+}
+
+/// Validates a fixed-amount LSPS2 buy against configured bounds and opening fee params, returning
+/// `amt_to_forward_msat` or the bLIP-52 wire rejection reason (`202` or `203`).
+fn validate_fixed_buy(
+	payment_size_msat: u64, service_config: &LSPS2ServiceConfig,
+	opening_fee_params: &LSPS2OpeningFeeParams,
+) -> Result<u64, LSPS2BuyRejectionReason> {
+	if payment_size_msat < service_config.min_payment_size_msat {
+		return Err(LSPS2BuyRejectionReason::PaymentSizeTooSmall {
+			message: "Payment size is below minimum".to_string(),
+		});
+	}
+	if payment_size_msat > service_config.max_payment_size_msat {
+		return Err(LSPS2BuyRejectionReason::PaymentSizeTooLarge {
+			message: "Payment size exceeds maximum".to_string(),
+		});
+	}
+	let Some(opening_fee) = compute_opening_fee(
+		payment_size_msat,
+		opening_fee_params.min_fee_msat,
+		opening_fee_params.proportional.into(),
+	) else {
+		return Err(LSPS2BuyRejectionReason::PaymentSizeTooLarge {
+			message: "Opening fee calculation overflowed".to_string(),
+		});
+	};
+	if opening_fee >= payment_size_msat {
+		return Err(LSPS2BuyRejectionReason::PaymentSizeTooSmall {
+			message: "Opening fee is not less than payment size".to_string(),
+		});
+	}
+	Ok(payment_size_msat - opening_fee)
 }
 
 /// The liquidity provided for a buy forwarding `amt_to_forward_msat`: the amount plus the
@@ -2774,6 +3324,111 @@ mod tests {
 		assert_eq!(
 			format_buy_failed_for_coins_log(BuyAction::Splice, 10, 400_000, coins, 50_000),
 			"LSPS2 buy 10 failed for coins (splice): needed=400000sats, confirmed_unlocked=350000sats (count=3, largest=200000sats), unconfirmed_change=45000sats, anchor_reserve=50000sats"
+		);
+	}
+
+	#[test]
+	fn validate_fixed_buy_checks_bounds_and_opening_fee() {
+		let cfg = LSPS2ServiceConfig {
+			require_token: None,
+			advertise_service: false,
+			channel_opening_fee_ppm: 10_000,
+			channel_over_provisioning_ppm: 0,
+			min_channel_opening_fee_msat: 5_000_000,
+			min_channel_lifetime: 100,
+			max_client_to_self_delay: 1000,
+			min_payment_size_msat: 10_000_000,
+			max_payment_size_msat: 400_000_000,
+			client_trusts_lsp: false,
+			disable_client_reserve: false,
+			inbound_splice_min_depth: 1,
+			contribute_only_to_own_splices: true,
+			existing_client_buys: LSPS2ExistingClientBuys::SpliceOrOpen,
+		};
+		let valid_until = LSPSDateTime::new_from_duration_since_epoch(Duration::from_secs(3600));
+		let params = |min_fee_msat, proportional| LSPS2OpeningFeeParams {
+			min_fee_msat,
+			proportional,
+			valid_until,
+			min_lifetime: 100,
+			max_client_to_self_delay: 1000,
+			min_payment_size_msat: cfg.min_payment_size_msat,
+			max_payment_size_msat: cfg.max_payment_size_msat,
+			promise: "00".repeat(32),
+		};
+
+		assert!(matches!(
+			validate_fixed_buy(9_999_999, &cfg, &params(0, 10_000)),
+			Err(LSPS2BuyRejectionReason::PaymentSizeTooSmall { .. })
+		));
+		assert!(matches!(
+			validate_fixed_buy(400_000_001, &cfg, &params(0, 10_000)),
+			Err(LSPS2BuyRejectionReason::PaymentSizeTooLarge { .. })
+		));
+		assert!(matches!(
+			validate_fixed_buy(10_000_000, &cfg, &params(10_000_000, 0)),
+			Err(LSPS2BuyRejectionReason::PaymentSizeTooSmall { .. })
+		));
+		assert!(matches!(
+			validate_fixed_buy(100_000_000, &cfg, &params(0, 1_000_000)),
+			Err(LSPS2BuyRejectionReason::PaymentSizeTooSmall { .. })
+		));
+		let overflow_cfg = LSPS2ServiceConfig { max_payment_size_msat: u64::MAX, ..cfg.clone() };
+		assert!(matches!(
+			validate_fixed_buy(u64::MAX, &overflow_cfg, &params(0, u32::MAX)),
+			Err(LSPS2BuyRejectionReason::PaymentSizeTooLarge { .. })
+		));
+		assert_eq!(validate_fixed_buy(100_000_000, &cfg, &params(5_000_000, 10_000)), Ok(95_000_000));
+	}
+
+	#[test]
+	fn splice_or_fail_max_payment_msat_clamps_to_largest_spliceable_channel() {
+		let configured = 500_000_000;
+		assert_eq!(
+			LSPS2ServiceLiquiditySource::<Arc<crate::logger::Logger>>::splice_or_fail_max_payment_msat(
+				&[],
+				configured
+			),
+			configured
+		);
+
+		let usable_small = with_state(
+			1,
+			100_000,
+			ClientChannelState::Usable {
+				max_htlc_value_in_flight_msat: 80_000_000,
+				outbound_htlcs_msat: 50_000_000,
+			},
+		);
+		let pending_larger = with_state(
+			2,
+			200_000,
+			ClientChannelState::Pending { max_htlc_value_in_flight_msat: Some(150_000_000) },
+		);
+		let shutting_down = with_state(3, 400_000, ClientChannelState::ShuttingDown);
+		let non_zero_depth = ClientChannel {
+			outbound_splice_min_depth_is_zero: false,
+			..usable(4, 400_000)
+		};
+		assert_eq!(
+			LSPS2ServiceLiquiditySource::<Arc<crate::logger::Logger>>::splice_or_fail_max_payment_msat(
+				&[usable_small.clone(), pending_larger.clone(), shutting_down.clone(), non_zero_depth],
+				configured
+			),
+			150_000_000
+		);
+
+		let pending_unknown = with_state(
+			5,
+			50_000,
+			ClientChannelState::Pending { max_htlc_value_in_flight_msat: None },
+		);
+		assert_eq!(
+			LSPS2ServiceLiquiditySource::<Arc<crate::logger::Logger>>::splice_or_fail_max_payment_msat(
+				&[usable_small, pending_unknown],
+				configured
+			),
+			configured
 		);
 	}
 }

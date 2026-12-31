@@ -5161,6 +5161,379 @@ pub(crate) mod tests {
 	}
 
 	#[test]
+	fn lsps2_service_b2b_quotes_admission_repin_epoch_guard_and_reaping() {
+		use std::collections::HashSet;
+
+		use bitcoin::hashes::Hash;
+		use bitcoin::secp256k1::{Secp256k1, SecretKey};
+		use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid};
+		use lightning::events::HTLCHandlingFailureType;
+		use lightning_liquidity::lsps0::ser::{LSPSDateTime, LSPSRequestId};
+		use lightning_liquidity::lsps2::event::LSPS2ServiceEvent;
+		use lightning_liquidity::lsps2::msgs::LSPS2OpeningFeeParams;
+
+		use crate::liquidity::service::reservations::{
+			AdmissionPolicy, BuyAdmissionRequest, BuyFundingKind, PromoteResult, ReconcileContext,
+			ReservationStage,
+		};
+		use crate::liquidity::LSPS2ServiceConfig;
+
+		let mut builder = NodeBuilder::from_config(Config::default());
+		builder.set_log_facade_logger();
+		builder.enable_liquidity_provider(LSPS2ServiceConfig {
+			require_token: None,
+			advertise_service: false,
+			channel_opening_fee_ppm: 10_000,
+			channel_over_provisioning_ppm: 0,
+			min_channel_opening_fee_msat: 0,
+			min_channel_lifetime: 100,
+			max_client_to_self_delay: 1000,
+			min_payment_size_msat: 10_000_000,
+			max_payment_size_msat: 400_000_000,
+			client_trusts_lsp: false,
+			disable_client_reserve: false,
+			inbound_splice_min_depth: 1,
+			contribute_only_to_own_splices: true,
+			existing_client_buys: crate::liquidity::LSPS2ExistingClientBuys::SpliceOrOpen,
+		});
+		#[cfg(not(feature = "uniffi"))]
+		let entropy = NodeEntropy::from_seed_bytes([44; 64]);
+		#[cfg(feature = "uniffi")]
+		let entropy = NodeEntropy::from_seed_bytes(vec![44; 64]).unwrap();
+		let node = builder.build_with_store(entropy, InMemoryStore::new()).unwrap();
+
+		let secp = Secp256k1::new();
+		let peer = PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[8u8; 32]).unwrap());
+		let addr_unspliceable = node.onchain_payment().new_address().unwrap();
+		let addr_spliceable = node.onchain_payment().new_address().unwrap();
+
+		let mut op_return_bytes = vec![0x6a, 0x20];
+		op_return_bytes.extend_from_slice(&[0u8; 32]);
+		let op_return_spk = ScriptBuf::from_bytes(op_return_bytes);
+		let oversized_tx = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: bitcoin::absolute::LockTime::ZERO,
+			input: vec![TxIn {
+				previous_output: OutPoint { txid: Txid::from_byte_array([1; 32]), vout: 0 },
+				..Default::default()
+			}],
+			output: std::iter::once(TxOut {
+				value: Amount::from_sat(600_000),
+				script_pubkey: addr_unspliceable.script_pubkey(),
+			})
+			.chain((0..2_000).map(|_| TxOut {
+				value: Amount::from_sat(1_000),
+				script_pubkey: op_return_spk.clone(),
+			}))
+			.collect(),
+		};
+		let op_unspliceable = OutPoint::new(oversized_tx.compute_txid(), 0);
+
+		let normal_tx = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: bitcoin::absolute::LockTime::ZERO,
+			input: vec![TxIn {
+				previous_output: OutPoint { txid: Txid::from_byte_array([2; 32]), vout: 0 },
+				..Default::default()
+			}],
+			output: vec![TxOut {
+				value: Amount::from_sat(300_000),
+				script_pubkey: addr_spliceable.script_pubkey(),
+			}],
+		};
+		let op_spliceable = OutPoint::new(normal_tx.compute_txid(), 0);
+
+		let genesis = bitcoin::constants::genesis_block(bitcoin::Network::Bitcoin).block_hash();
+		let b0 = bdk_chain::BlockId { height: 0, hash: genesis };
+		let b1 = bdk_chain::BlockId {
+			height: 1,
+			hash: bitcoin::BlockHash::from_byte_array([2; 32]),
+		};
+		let chain = bdk_chain::local_chain::CheckPoint::new(b0).insert(b1);
+		let mut tx_update = bdk_chain::TxUpdate::default();
+		tx_update.txs = vec![Arc::new(oversized_tx.clone()), Arc::new(normal_tx.clone())];
+		tx_update.anchors = [
+			(
+				bdk_chain::ConfirmationBlockTime { block_id: b1, confirmation_time: 100 },
+				oversized_tx.compute_txid(),
+			),
+			(
+				bdk_chain::ConfirmationBlockTime { block_id: b1, confirmation_time: 100 },
+				normal_tx.compute_txid(),
+			),
+		]
+		.into();
+		node.runtime
+			.block_on(node.wallet.apply_update(bdk_wallet::Update {
+				tx_update,
+				chain: Some(chain),
+				..Default::default()
+			}))
+			.unwrap();
+
+		let buy_res = node.wallet.buy_reservations();
+		let lsps2 = node.liquidity_source.lsps2_service();
+
+		// Open admission picks the largest coin (600k unspliceable); promoting as Splice re-pins onto 300k spliceable.
+		let now = std::time::Instant::now();
+		let empty_live = HashSet::new();
+		let policy = AdmissionPolicy::default();
+		node.wallet
+			.with_buy_reservations_and_snapshot(|res, snap, locked, spent| {
+				assert_eq!(snap.confirmed_unlocked_desc.len(), 2);
+				assert!(!snap.confirmed_unlocked_desc[0].spliceable);
+				assert!(snap.confirmed_unlocked_desc[1].spliceable);
+				let ctx = ReconcileContext {
+					snapshot: snap,
+					now,
+					live_paid_ids: &empty_live,
+					snapshot_epoch: res.promotion_epoch(),
+					bdk_locked_outpoints: locked,
+					bdk_spent_outpoints: spent,
+					policy,
+				};
+				let admitted = res.admit_buy(
+					ctx,
+					BuyAdmissionRequest {
+						user_channel_id: 501,
+						counterparty_node_id: peer,
+						kind: BuyFundingKind::Open { additional_anchor_reserve_sats: 25_000 },
+						payment_size_msat: 200_000_000,
+						base_fee_rate_sat_per_kwu: 250,
+						is_unestablished: false,
+						cur_anchor_reserve_sats: 0,
+					},
+				);
+				let pinned = admitted.result.unwrap();
+				assert_eq!(pinned.len(), 1);
+				assert_eq!(pinned[0].outpoint, op_unspliceable);
+
+				let live = HashSet::from([501u128]);
+				let ctx_promote = ReconcileContext {
+					snapshot: snap,
+					now,
+					live_paid_ids: &live,
+					snapshot_epoch: res.promotion_epoch(),
+					bdk_locked_outpoints: locked,
+					bdk_spent_outpoints: spent,
+					policy,
+				};
+				let promoted = res.promote_or_insert_paid(
+					ctx_promote,
+					BuyAdmissionRequest {
+						user_channel_id: 501,
+						counterparty_node_id: peer,
+						kind: BuyFundingKind::Splice,
+						payment_size_msat: 200_000_000,
+						base_fee_rate_sat_per_kwu: 250,
+						is_unestablished: false,
+						cur_anchor_reserve_sats: 0,
+					},
+				);
+				let Ok(PromoteResult::Pinned(re_pinned)) = promoted.result else {
+					panic!("expected splice re-pin, got {:?}", promoted.result);
+				};
+				assert_eq!(re_pinned.len(), 1);
+				assert_eq!(re_pinned[0].outpoint, op_spliceable);
+			})
+			.unwrap();
+
+		// GetInfo is read-only and never mutates BuyReservations.
+		let before_get_info = buy_res.lock().unwrap().clone();
+		node.runtime.block_on(lsps2.handle_event(LSPS2ServiceEvent::GetInfo {
+			request_id: LSPSRequestId("gi-1".to_string()),
+			counterparty_node_id: peer,
+			token: None,
+		}));
+		assert_eq!(*buy_res.lock().unwrap(), before_get_info);
+
+		// Epoch guard: reconciling with a stale snapshot_epoch does NOT reap buy 501.
+		let stale_epoch = buy_res.lock().unwrap().promotion_epoch() - 1;
+		node.wallet
+			.with_buy_reservations_and_snapshot(|res, snap, locked, spent| {
+				let ctx = ReconcileContext {
+					snapshot: snap,
+					now,
+					live_paid_ids: &empty_live,
+					snapshot_epoch: stale_epoch,
+					bdk_locked_outpoints: locked,
+					bdk_spent_outpoints: spent,
+					policy,
+				};
+				res.reconcile_mut(ctx);
+				assert!(res.get(501).is_some());
+			})
+			.unwrap();
+
+		// handle_htlc_handling_failed reconciles with fresh snapshot_epoch and reaps non-live buy 501.
+		node.runtime
+			.block_on(lsps2.handle_htlc_handling_failed(
+				HTLCHandlingFailureType::InvalidOnion,
+				&[],
+			))
+			.unwrap();
+		assert!(buy_res.lock().unwrap().get(501).is_none());
+
+		let valid_until = LSPSDateTime::new_from_duration_since_epoch(
+			std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.unwrap()
+				+ std::time::Duration::from_secs(3600),
+		);
+		let make_params = || LSPS2OpeningFeeParams {
+			min_fee_msat: 0,
+			proportional: 10_000,
+			valid_until,
+			min_lifetime: 100,
+			max_client_to_self_delay: 1000,
+			min_payment_size_msat: 10_000_000,
+			max_payment_size_msat: 400_000_000,
+			promise: "00".repeat(32),
+		};
+
+		// Race-window checks: Buy 1 stays pinned with zero false paid_shortfall when GetInfo or
+		// BuyRequest arrives mid-open (between create_channel and FundingGenerationReady),
+		// mid-splice (between splice_initiated and coin selection), across splice_abandoned, and
+		// while Funding awaits persist_new_locks (inputs locked in BDK).
+		let peer2 = PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[9u8; 32]).unwrap());
+		buy_res.lock().unwrap().transition_to_funding(
+			crate::liquidity::service::reservations::FundingTransition {
+				user_channel_id: 601,
+				counterparty_node_id: peer,
+				kind: BuyFundingKind::Open { additional_anchor_reserve_sats: 25_000 },
+				jit_sats: 200_000,
+				buffered_fee_rate_sat_per_kwu:
+					crate::liquidity::service::reservations::buffered_fee_rate_sat_per_kwu(250),
+				is_unestablished: false,
+				inputs: vec![op_unspliceable],
+				inputs_sats: 600_000,
+				user_splice_id: None,
+				opening_channel_id: Some(lightning::ln::types::ChannelId::from_bytes([0x61; 32])),
+			},
+		);
+		let live_601 = HashSet::from([601u128]);
+		node.wallet
+			.with_buy_reservations_and_snapshot(|res, snap, locked, spent| {
+				assert!(res.demote_funding_to_paid_in_flight(
+					601,
+					vec![crate::liquidity::service::reservations::ConfirmedCoin {
+						outpoint: op_unspliceable,
+						value_sats: 600_000,
+						spliceable: false,
+					}],
+				));
+				// Window 1 & 2: PaidInFlight mid-open / mid-splice-init + GetInfo & BuyRequest.
+				let ctx = ReconcileContext {
+					snapshot: snap,
+					now,
+					live_paid_ids: &live_601,
+					snapshot_epoch: res.promotion_epoch(),
+					bdk_locked_outpoints: locked,
+					bdk_spent_outpoints: spent,
+					policy,
+				};
+				assert!(!res.reconcile_view(ctx).paid_shortfall);
+				let buy2 = res.admit_buy(
+					ctx,
+					BuyAdmissionRequest {
+						user_channel_id: 602,
+						counterparty_node_id: peer2,
+						kind: BuyFundingKind::Open { additional_anchor_reserve_sats: 25_000 },
+						payment_size_msat: 100_000_000,
+						base_fee_rate_sat_per_kwu: 250,
+						is_unestablished: false,
+						cur_anchor_reserve_sats: 0,
+					},
+				);
+				assert_eq!(buy2.result.unwrap()[0].outpoint, op_spliceable);
+				assert_eq!(res.get(601).unwrap().allocated_coins[0].outpoint, op_unspliceable);
+				res.release(602);
+			})
+			.unwrap();
+
+		// Window 3 & 4: Funding awaiting persist_new_locks (BDK locked) and across splice_abandoned.
+		node.runtime.block_on(node.wallet.lock_outpoints(vec![op_spliceable])).unwrap();
+		buy_res.lock().unwrap().transition_to_funding(
+			crate::liquidity::service::reservations::FundingTransition {
+				user_channel_id: 603,
+				counterparty_node_id: peer,
+				kind: BuyFundingKind::Splice,
+				jit_sats: 100_000,
+				buffered_fee_rate_sat_per_kwu:
+					crate::liquidity::service::reservations::buffered_fee_rate_sat_per_kwu(250),
+				is_unestablished: false,
+				inputs: vec![op_spliceable],
+				inputs_sats: 300_000,
+				user_splice_id: Some(703),
+				opening_channel_id: None,
+			},
+		);
+		let live_603 = HashSet::from([601u128, 603u128]);
+		node.wallet
+			.with_buy_reservations_and_snapshot(|res, snap, locked, spent| {
+				let ctx = ReconcileContext {
+					snapshot: snap,
+					now,
+					live_paid_ids: &live_603,
+					snapshot_epoch: res.promotion_epoch(),
+					bdk_locked_outpoints: locked,
+					bdk_spent_outpoints: spent,
+					policy,
+				};
+				let view = res.reconcile_view(ctx);
+				assert!(!view.paid_shortfall);
+				assert!(res.other_reserved_outpoints(Some(604)).contains(&op_spliceable));
+			})
+			.unwrap();
+		node.runtime
+			.block_on(node.wallet.release_inputs_and_outputs(vec![op_spliceable], Vec::new()))
+			.unwrap();
+		node.runtime
+			.block_on(lsps2.handle_splice_negotiation_failed(
+				&peer,
+				&lightning::ln::types::ChannelId::from_bytes([0x63; 32]),
+				&lightning::events::NegotiationFailureReason::CannotInitiateRbf,
+				Some(703),
+			))
+			.unwrap();
+		assert_eq!(buy_res.lock().unwrap().get(603).unwrap().stage, ReservationStage::PaidInFlight);
+		assert_eq!(
+			buy_res.lock().unwrap().get(603).unwrap().allocated_coins[0].outpoint,
+			op_spliceable
+		);
+		buy_res.lock().unwrap().release(601);
+		buy_res.lock().unwrap().release(603);
+
+		node.runtime.block_on(lsps2.handle_event(LSPS2ServiceEvent::BuyRequest {
+			request_id: LSPSRequestId("missing-req".to_string()),
+			counterparty_node_id: peer,
+			opening_fee_params: make_params(),
+			payment_size_msat: Some(100_000_000),
+		}));
+		assert!(
+			!buy_res.lock().unwrap().other_reserved_outpoints(None).is_empty(),
+			"Unpaid reservation must be retained until TTL when invoice_parameters_generated errors"
+		);
+
+		// reconcile_on_startup runs cleanly with no channels/pending splices; seed_signed_splice_funding
+		// populates Funding { inputs: [], user_splice_id } + splice_signed_at.
+		node.runtime.block_on(lsps2.reconcile_on_startup()).unwrap();
+		buy_res.lock().unwrap().seed_signed_splice_funding(909, peer, 808, false, now);
+		let guard = buy_res.lock().unwrap();
+		let seeded = guard.get(909).unwrap();
+		assert_eq!(
+			seeded.stage,
+			ReservationStage::Funding {
+				inputs: Vec::new(),
+				inputs_sats: 0,
+				user_splice_id: Some(808),
+			}
+		);
+		assert_eq!(seeded.wait_for_deadline, None);
+		assert_eq!(seeded.splice_signed_at, Some(now));
+	}
+
+	#[test]
 	fn claimable_payment_is_refused_unless_withheld_fee_is_allowed() {
 		const MAX_TOTAL_OPENING_FEE_MSAT: u64 = 2_000;
 		let allowing_metadata = PaymentMetadata {

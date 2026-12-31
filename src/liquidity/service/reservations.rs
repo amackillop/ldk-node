@@ -5,8 +5,6 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
-#![allow(dead_code)]
-
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -278,6 +276,10 @@ impl BuyReservations {
 		Self::default()
 	}
 
+	pub(crate) fn is_empty(&self) -> bool {
+		self.by_buy.is_empty()
+	}
+
 	pub(crate) fn promotion_epoch(&self) -> u64 {
 		self.promotion_epoch
 	}
@@ -321,6 +323,50 @@ impl BuyReservations {
 			Some(ReservationStage::Funding { inputs, .. }) => inputs.clone(),
 			_ => Vec::new(),
 		}
+	}
+
+	pub(crate) fn all_funding_inputs(&self) -> Vec<OutPoint> {
+		self.by_buy
+			.values()
+			.filter_map(|r| match &r.stage {
+				ReservationStage::Funding { inputs, .. } => Some(inputs.iter().copied()),
+				_ => None,
+			})
+			.flatten()
+			.collect()
+	}
+
+	/// Seeds a signed unnegotiated splice recovered at startup (whose inputs are already locked in
+	/// BDK `InputOwners`) so per-peer and unestablished accounting and signing age survive restart.
+	pub(crate) fn seed_signed_splice_funding(
+		&mut self, user_channel_id: u128, counterparty_node_id: PublicKey, user_splice_id: u128,
+		is_unestablished: bool, signed_at: Instant,
+	) {
+		self.next_seq = self.next_seq.saturating_add(1);
+		self.promotion_epoch = self.promotion_epoch.saturating_add(1);
+		self.by_buy.insert(
+			user_channel_id,
+			BuyReservation {
+				seq: self.next_seq,
+				user_channel_id,
+				counterparty_node_id,
+				kind: BuyFundingKind::Splice,
+				jit_sats: 0,
+				buffered_fee_rate_sat_per_kwu: 0,
+				is_unestablished,
+				max_coin_value_sats: None,
+				stage: ReservationStage::Funding {
+					inputs: Vec::new(),
+					inputs_sats: 0,
+					user_splice_id: Some(user_splice_id),
+				},
+				wait_for_deadline: None,
+				splice_signed_at: Some(signed_at),
+				promotion_epoch: self.promotion_epoch,
+				allocated_coins: Vec::new(),
+				opening_channel_id: None,
+			},
+		);
 	}
 
 	pub(crate) fn release(&mut self, user_channel_id: u128) -> Option<BuyReservation> {

@@ -74,7 +74,7 @@ use crate::fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator
 use crate::fee_tiers::MIN_ONCHAIN_FEERATE_SAT_PER_KWU;
 use crate::liquidity::service::reservations::{
 	buffered_fee_rate_sat_per_kwu, BuyFundingKind, BuyReservations, ConfirmedCoin,
-	FundingTransition,
+	FundingCoinsSnapshot, FundingTransition,
 };
 use crate::logger::{log_debug, log_error, log_info, log_trace, log_warn, LdkLogger, Logger};
 use crate::payment::store::{Channel, ConfirmationStatus, PaymentDetailsUpdate};
@@ -2647,6 +2647,90 @@ impl Wallet {
 
 	pub(crate) fn buy_reservations(&self) -> Arc<Mutex<BuyReservations>> {
 		Arc::clone(&self.buy_reservations)
+	}
+
+	/// Runs `f` with `BuyReservations` locked alongside a consistent `FundingCoinsSnapshot` and
+	/// BDK lock/spend sets under lock order `buy_reservations -> open_bump_claims -> inner -> unreported_rounds`.
+	pub(crate) fn with_buy_reservations_and_snapshot<R>(
+		&self,
+		f: impl FnOnce(
+			&mut BuyReservations,
+			&FundingCoinsSnapshot,
+			&HashSet<OutPoint>,
+			&HashSet<OutPoint>,
+		) -> R,
+	) -> Result<R, Error> {
+		let mut buy_res = self.buy_reservations.lock().expect("lock");
+		let open_claims = self.open_bump_claims_for_selection()?;
+		let (snapshot, bdk_locked_outpoints, bdk_spent_outpoints) = {
+			let locked_wallet = self.inner.lock().expect("lock");
+			let reserved = self.reserved_bump_inputs(&open_claims, &locked_wallet);
+			let unreported: HashSet<OutPoint> =
+				self.unreported_round_outputs(&locked_wallet).into_iter().collect();
+			let tip_height = locked_wallet.latest_checkpoint().height();
+			let mut summary = FundingCoinsSummary::default();
+			let mut confirmed_unlocked = Vec::new();
+			for utxo in locked_wallet.list_unspent() {
+				if locked_wallet.is_outpoint_locked(utxo.outpoint)
+					|| reserved.contains(&utxo.outpoint)
+					|| unreported.contains(&utxo.outpoint)
+				{
+					continue;
+				}
+				let value_sats = utxo.txout.value.to_sat();
+				if utxo.chain_position.is_confirmed() {
+					let is_immature = utxo
+						.chain_position
+						.confirmation_height_upper_bound()
+						.is_some_and(|confirmation_height| {
+							locked_wallet.tx_details(utxo.outpoint.txid).is_some_and(|details| {
+								details.tx.is_coinbase()
+									&& tip_height.saturating_sub(confirmation_height) + 1
+										< COINBASE_MATURITY
+							})
+						});
+					if is_immature {
+						continue;
+					}
+					let spliceable = locked_wallet
+						.tx_graph()
+						.get_tx(utxo.outpoint.txid)
+						.is_some_and(|prevtx| fits_tx_add_input(&prevtx));
+					summary.confirmed_unlocked_sats =
+						summary.confirmed_unlocked_sats.saturating_add(value_sats);
+					summary.confirmed_unlocked_count += 1;
+					summary.confirmed_unlocked_largest_sats =
+						summary.confirmed_unlocked_largest_sats.max(value_sats);
+					confirmed_unlocked.push(ConfirmedCoin {
+						outpoint: utxo.outpoint,
+						value_sats,
+						spliceable,
+					});
+				} else if utxo.keychain == KeychainKind::Internal {
+					summary.unconfirmed_change_sats =
+						summary.unconfirmed_change_sats.saturating_add(value_sats);
+				}
+			}
+			let bdk_locked_outpoints: HashSet<OutPoint> =
+				locked_wallet.list_locked_outpoints().collect();
+			let mut bdk_spent_outpoints = HashSet::new();
+			for op in buy_res.all_funding_inputs() {
+				let spent = locked_wallet
+					.tx_graph()
+					.outspends(op)
+					.iter()
+					.any(|sp| locked_wallet.get_tx(*sp).is_some());
+				if spent {
+					bdk_spent_outpoints.insert(op);
+				}
+			}
+			(
+				FundingCoinsSnapshot::new(summary, confirmed_unlocked),
+				bdk_locked_outpoints,
+				bdk_spent_outpoints,
+			)
+		};
+		Ok(f(&mut buy_res, &snapshot, &bdk_locked_outpoints, &bdk_spent_outpoints))
 	}
 
 	pub(super) fn confirmed_coins_for_outpoints(
