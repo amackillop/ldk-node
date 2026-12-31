@@ -96,6 +96,7 @@ mod error;
 mod event;
 mod fail_stop;
 mod fee_estimator;
+mod fee_tiers;
 mod ffi;
 mod gossip;
 pub mod graph;
@@ -153,6 +154,10 @@ pub use fail_stop::{FailStop, FailStopCause, FailStopOperation, FailStopRecord};
 use fee_estimator::{
 	rbf_splice_feerate, splice_bid_feerate, splice_max_feerate, ConfirmationTarget, FeeEstimator,
 	OnchainFeeEstimator,
+};
+use fee_tiers::{min_splice_bump_feerate, monotonic_estimates};
+pub use fee_tiers::{
+	OnchainFeeEstimates, MIN_ONCHAIN_FEERATE_SAT_PER_KWU, MIN_SPLICE_RBF_EXTRA_SAT_PER_KWU,
 };
 #[cfg(feature = "uniffi")]
 use ffi::*;
@@ -2493,6 +2498,16 @@ impl Node {
 		maybe_wrap(self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding))
 	}
 
+	/// Returns our feerate estimates for on-chain payments at three priorities.
+	pub fn onchain_fee_estimates(&self) -> OnchainFeeEstimates {
+		let estimate = |target| self.fee_estimator.estimate_fee_rate(target);
+		monotonic_estimates(
+			estimate(ConfirmationTarget::OnchainPaymentLow),
+			estimate(ConfirmationTarget::OnchainPayment),
+			estimate(ConfirmationTarget::OnchainPaymentHigh),
+		)
+	}
+
 	/// Add funds to an existing channel from a transaction output you control.
 	///
 	/// This provides for increasing a channel's outbound liquidity without re-balancing or closing
@@ -3302,9 +3317,10 @@ impl Node {
 		{
 			return Ok(SpliceBumpOutcome::NotBumpable);
 		}
-		if feerate < min_rbf_feerate {
+		let min_bump_feerate = min_splice_bump_feerate(min_rbf_feerate);
+		if feerate < min_bump_feerate {
 			return Ok(SpliceBumpOutcome::FeeRateTooLow {
-				min_fee_rate_sat_per_kwu: min_rbf_feerate.to_sat_per_kwu(),
+				min_fee_rate_sat_per_kwu: min_bump_feerate.to_sat_per_kwu(),
 			});
 		}
 
@@ -3312,8 +3328,9 @@ impl Node {
 		{
 			Ok(contribution) => contribution,
 			Err(FundingContributionError::FeeRateBelowRbfMinimum { min_rbf_feerate, .. }) => {
+				let min_bump_feerate = min_splice_bump_feerate(min_rbf_feerate);
 				return Ok(SpliceBumpOutcome::FeeRateTooLow {
-					min_fee_rate_sat_per_kwu: min_rbf_feerate.to_sat_per_kwu(),
+					min_fee_rate_sat_per_kwu: min_bump_feerate.to_sat_per_kwu(),
 				});
 			},
 			Err(
@@ -3340,7 +3357,7 @@ impl Node {
 			Err(SpliceHandoverError::Node(e)) => Err(e),
 			Err(SpliceHandoverError::Ldk(err)) => map_splice_bump_contribution_error(
 				err,
-				min_rbf_feerate,
+				min_bump_feerate,
 				|| {
 					self.fee_estimator.estimate_fee_rate(ConfirmationTarget::Lightning(
 						LdkConfirmationTarget::NonAnchorChannelFee,

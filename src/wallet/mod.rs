@@ -36,8 +36,7 @@ use bitcoin::{
 	WPubkeyHash, Weight, WitnessProgram, WitnessVersion,
 };
 use lightning::chain::chaininterface::{
-	ChannelFunding, FundingCandidate, FundingPurpose, FEERATE_FLOOR_SATS_PER_KW,
-	INCREMENTAL_RELAY_FEE_SAT_PER_1000_WEIGHT,
+	ChannelFunding, FundingCandidate, FundingPurpose, INCREMENTAL_RELAY_FEE_SAT_PER_1000_WEIGHT,
 };
 use lightning::chain::channelmonitor::ANTI_REORG_DELAY;
 use lightning::chain::transaction::OutPoint as LdkOutPoint;
@@ -71,6 +70,7 @@ use crate::data_store::{StorableObject, UpdatableObject};
 use crate::event::{Event, EventQueue, OnchainSyncedTx, SpliceDiscardReason};
 use crate::fail_stop::{FailStopCell, FailStopOperation};
 use crate::fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator};
+use crate::fee_tiers::MIN_ONCHAIN_FEERATE_SAT_PER_KWU;
 use crate::logger::{log_debug, log_error, log_info, log_trace, log_warn, LdkLogger, Logger};
 use crate::payment::store::{Channel, ConfirmationStatus, PaymentDetailsUpdate};
 use crate::payment::{
@@ -172,7 +172,7 @@ mod owned_locks;
 mod payment_stores;
 pub(crate) mod payment_tracker;
 pub(crate) mod persist;
-mod prepared_tx;
+pub(crate) mod prepared_tx;
 pub(crate) mod provenance;
 pub(crate) mod ser;
 #[cfg(test)]
@@ -3284,7 +3284,7 @@ impl Wallet {
 		let fee_rate = fee_rate.unwrap_or_else(|| {
 			self.fee_estimator.estimate_fee_rate(ConfirmationTarget::OnchainPayment)
 		});
-		if fee_rate.to_sat_per_kwu() < FEERATE_FLOOR_SATS_PER_KW as u64 {
+		if fee_rate.to_sat_per_kwu() < MIN_ONCHAIN_FEERATE_SAT_PER_KWU {
 			return Err(Error::InvalidFeeRate);
 		}
 		Ok(fee_rate)
@@ -4092,7 +4092,7 @@ impl Wallet {
 		min_confirmations: Option<u32>,
 	) -> Result<PreparedOnchainTx, Error> {
 		self.parse_and_validate_address(address)?;
-		let floor = FEERATE_FLOOR_SATS_PER_KW as u64;
+		let floor = MIN_ONCHAIN_FEERATE_SAT_PER_KWU;
 		if fee_rate.is_some_and(|rate| rate.to_sat_per_kwu() < floor) {
 			return Err(Error::InvalidFeeRate);
 		}
@@ -4297,7 +4297,7 @@ impl Wallet {
 			return Err(Error::InvalidPaymentId);
 		}
 		self.parse_and_validate_address(recipient_address)?;
-		let floor = FEERATE_FLOOR_SATS_PER_KW as u64;
+		let floor = MIN_ONCHAIN_FEERATE_SAT_PER_KWU;
 		if fee_rate.to_sat_per_kwu() < floor {
 			return Ok(DirectBumpOutcome::FeeRateTooLow { min_fee_rate_sat_per_kwu: floor });
 		}
@@ -17347,7 +17347,7 @@ mod tests {
 		let dest = Address::from_script(&dest_script, bitcoin::Network::Regtest).unwrap();
 		let mainnet_dest = Address::from_script(&dest_script, bitcoin::Network::Bitcoin).unwrap();
 		let rate = FeeRate::from_sat_per_vb(2).unwrap();
-		let low_rate = FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64 - 1);
+		let low_rate = FeeRate::from_sat_per_kwu(MIN_ONCHAIN_FEERATE_SAT_PER_KWU - 1);
 
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(store, false).await;
@@ -17435,7 +17435,7 @@ mod tests {
 		let dest = Address::from_script(&dest_script, bitcoin::Network::Regtest).unwrap();
 		let mainnet_dest = Address::from_script(&dest_script, bitcoin::Network::Bitcoin).unwrap();
 		let rate = FeeRate::from_sat_per_vb(2).unwrap();
-		let low_rate = FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64 - 1);
+		let low_rate = FeeRate::from_sat_per_kwu(MIN_ONCHAIN_FEERATE_SAT_PER_KWU - 1);
 
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(store, false).await;
@@ -19795,7 +19795,7 @@ mod tests {
 
 		let op_id = test_op_id(0x14, 0);
 		let dest = external_address(&wallet, 54);
-		let low_rate = FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64 - 1);
+		let low_rate = FeeRate::from_sat_per_kwu(MIN_ONCHAIN_FEERATE_SAT_PER_KWU - 1);
 		assert_eq!(
 			wallet
 				.prepare_send_to_address(op_id, &dest, exact_send(20_000), Some(low_rate), Some(1))
@@ -19871,7 +19871,7 @@ mod tests {
 			&raw_prepared_bytes(&store, valid_op).await,
 		)
 		.unwrap();
-		low_feerate.feerate_sat_per_kwu = 252;
+		low_feerate.feerate_sat_per_kwu = 24;
 		use lightning::util::ser::Writeable;
 		write_raw_prepared_bytes(&store, valid_op, low_feerate.encode()).await;
 		assert_eq!(
@@ -21867,13 +21867,13 @@ mod tests {
 					vec![v0.txid],
 					&dest,
 					20_000,
-					FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64 - 1),
+					FeeRate::from_sat_per_kwu(MIN_ONCHAIN_FEERATE_SAT_PER_KWU - 1),
 					0,
 					None,
 				)
 				.await,
 			Ok(DirectBumpOutcome::FeeRateTooLow {
-				min_fee_rate_sat_per_kwu: FEERATE_FLOOR_SATS_PER_KW as u64,
+				min_fee_rate_sat_per_kwu: MIN_ONCHAIN_FEERATE_SAT_PER_KWU,
 			})
 		);
 		assert_eq!(

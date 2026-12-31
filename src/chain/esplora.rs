@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bdk_esplora::{EsploraAsyncExt, TxSource};
 use bitcoin::transaction::Version;
-use bitcoin::{FeeRate, Network, Script, Txid};
+use bitcoin::{Network, Script, Txid};
 use esplora_client::AsyncClient as EsploraAsyncClient;
 use lightning::chain::{Confirm, Filter, WatchedOutput};
 use lightning::util::ser::Writeable;
@@ -29,6 +29,7 @@ use crate::fee_estimator::{
 	apply_post_estimation_adjustments, get_all_conf_targets, get_num_block_defaults_for_target,
 	OnchainFeeEstimator,
 };
+use crate::fee_tiers::esplora_fee_rate;
 use crate::io::utils::update_and_persist_node_metrics;
 use crate::logger::{log_bytes, log_debug, log_error, log_trace, log_warn, LdkLogger, Logger};
 use crate::payment::NodeOffersMessageHandler;
@@ -418,14 +419,11 @@ impl EsploraChainSource {
 		for target in confirmation_targets {
 			let num_blocks = get_num_block_defaults_for_target(target);
 
-			// Convert the retrieved fee rate and fall back to 1 sat/vb if we fail or it
-			// yields less than that. This is mostly necessary to continue on
-			// `signet`/`regtest` where we might not get estimates (or bogus values).
-			let converted_estimate_sat_vb =
-				esplora_client::convert_fee_rate(num_blocks, estimates.clone())
-					.map_or(1.0, |converted| converted.max(1.0));
-
-			let fee_rate = FeeRate::from_sat_per_kwu((converted_estimate_sat_vb * 250.0) as u64);
+			// Convert the retrieved fee rate and fall back to 1 sat/vb if we fail. This is
+			// mostly necessary to continue on `signet`/`regtest` where we might not get
+			// estimates (or bogus values).
+			let converted = esplora_client::convert_fee_rate(num_blocks, estimates.clone());
+			let fee_rate = esplora_fee_rate(target, converted);
 
 			// LDK 0.0.118 introduced changes to the `ConfirmationTarget` semantics that
 			// require some post-estimation adjustments to the fee rates, which we do here.

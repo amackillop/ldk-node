@@ -91,6 +91,7 @@ interface Node {
 	[Throws=NodeError]
 	UserChannelId open_0reserve_channel_with_all(PublicKey node_id, SocketAddress address, u64? push_to_counterparty_msat, FeeRate? fee_rate, ChannelConfig? channel_config);
 	FeeRate funding_fee_rate();
+	OnchainFeeEstimates onchain_fee_estimates();
 	SpliceTxStatus? splice_tx_status([ByRef]Txid txid);
 	sequence<SpliceOutRound> splice_out_rounds(sequence<UserSpliceId> user_splice_ids);
 	[Throws=NodeError]
@@ -249,6 +250,8 @@ enum NodeError {
 };
 
 typedef dictionary NodeStatus;
+
+typedef dictionary OnchainFeeEstimates;
 
 typedef enum BuildError;
 

@@ -8,11 +8,11 @@
 use std::fmt;
 
 use bitcoin::{FeeRate, ScriptBuf, Transaction, Txid};
-use lightning::chain::chaininterface::FEERATE_FLOOR_SATS_PER_KW;
 use lightning::ln::msgs::DecodeError;
 use lightning::util::ser::Readable;
 use lightning::{impl_writeable_tlv_based, impl_writeable_tlv_based_enum};
 
+use crate::fee_tiers::MIN_ONCHAIN_FEERATE_SAT_PER_KWU;
 use crate::hex_utils;
 use crate::payment::{OnchainOperationId, PreparedOnchainTx};
 
@@ -134,7 +134,7 @@ impl PreparedOnchainTxRecord {
 		if !cursor.is_empty() {
 			return Err(PreparedTxDecodeError::TrailingBytes(cursor.len()));
 		}
-		let floor = FEERATE_FLOOR_SATS_PER_KW as u64;
+		let floor = MIN_ONCHAIN_FEERATE_SAT_PER_KWU;
 		if record.feerate_sat_per_kwu < floor {
 			return Err(PreparedTxDecodeError::FeerateBelowFloor(record.feerate_sat_per_kwu));
 		}
@@ -269,17 +269,17 @@ mod tests {
 		);
 
 		let mut low_resolved = valid.clone();
-		low_resolved.feerate_sat_per_kwu = 252;
+		low_resolved.feerate_sat_per_kwu = 24;
 		assert_eq!(
 			PreparedOnchainTxRecord::decode(&low_resolved.encode()),
-			Err(PreparedTxDecodeError::FeerateBelowFloor(252))
+			Err(PreparedTxDecodeError::FeerateBelowFloor(24))
 		);
 
 		let mut low_requested = valid.clone();
-		low_requested.request.requested_feerate_sat_per_kwu = Some(252);
+		low_requested.request.requested_feerate_sat_per_kwu = Some(24);
 		assert_eq!(
 			PreparedOnchainTxRecord::decode(&low_requested.encode()),
-			Err(PreparedTxDecodeError::RequestedFeerateBelowFloor(252))
+			Err(PreparedTxDecodeError::RequestedFeerateBelowFloor(24))
 		);
 
 		let mut zero_confs = valid.clone();

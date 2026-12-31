@@ -639,7 +639,8 @@ impl BitcoindChainSource {
 						self.api_client.get_fee_estimate_for_target(num_blocks, estimation_mode);
 					get_fee_rate_update!(estimation_fut)
 				},
-				ConfirmationTarget::Lightning(LdkConfirmationTarget::UrgentOnChainSweep) => {
+				ConfirmationTarget::OnchainPaymentHigh
+				| ConfirmationTarget::Lightning(LdkConfirmationTarget::UrgentOnChainSweep) => {
 					let num_blocks = get_num_block_defaults_for_target(target);
 					let estimation_mode = FeeRateEstimationMode::Conservative;
 					let estimation_fut =

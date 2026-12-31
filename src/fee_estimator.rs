@@ -14,6 +14,8 @@ use lightning::chain::chaininterface::{
 	FEERATE_FLOOR_SATS_PER_KW,
 };
 
+use crate::fee_tiers::MIN_ONCHAIN_FEERATE_SAT_PER_KWU;
+
 /// The highest fee rate we use for any confirmation target (2,000 sats/vB), in sats per 1000
 /// weight units.
 ///
@@ -25,6 +27,10 @@ pub(crate) const MAX_FEERATE_SATS_PER_KW: u64 = 2_000 * 250;
 pub(crate) enum ConfirmationTarget {
 	/// The default target for onchain payments.
 	OnchainPayment,
+	/// The economical target for onchain payments.
+	OnchainPaymentLow,
+	/// The priority target for onchain payments.
+	OnchainPaymentHigh,
 	/// The target used for funding transactions.
 	ChannelFunding,
 	/// Targets used by LDK.
@@ -76,14 +82,17 @@ impl FeeEstimator for OnchainFeeEstimator {
 
 		let estimate = *locked_fee_rate_cache.get(&confirmation_target).unwrap_or(&fallback_rate);
 
-		// Every transaction needs to be relayable, so we enforce a lower bound of
-		// `FEERATE_FLOOR_SATS_PER_KW`, and an upper bound to limit what a bad chain source can make
-		// us pay.
-		FeeRate::from_sat_per_kwu(
-			estimate
-				.to_sat_per_kwu()
-				.clamp(FEERATE_FLOOR_SATS_PER_KW as u64, MAX_FEERATE_SATS_PER_KW),
-		)
+		// LDK and peers require `FEERATE_FLOOR_SATS_PER_KW`, our own sends need only relay, and
+		// the upper bound limits what a bad chain source can make us pay.
+		let floor = match confirmation_target {
+			ConfirmationTarget::OnchainPayment
+			| ConfirmationTarget::OnchainPaymentLow
+			| ConfirmationTarget::OnchainPaymentHigh => MIN_ONCHAIN_FEERATE_SAT_PER_KWU,
+			ConfirmationTarget::ChannelFunding | ConfirmationTarget::Lightning(_) => {
+				FEERATE_FLOOR_SATS_PER_KW as u64
+			},
+		};
+		FeeRate::from_sat_per_kwu(estimate.to_sat_per_kwu().clamp(floor, MAX_FEERATE_SATS_PER_KW))
 	}
 }
 
@@ -99,6 +108,8 @@ impl LdkFeeEstimator for OnchainFeeEstimator {
 pub(crate) fn get_num_block_defaults_for_target(target: ConfirmationTarget) -> usize {
 	match target {
 		ConfirmationTarget::OnchainPayment => 6,
+		ConfirmationTarget::OnchainPaymentLow => 144,
+		ConfirmationTarget::OnchainPaymentHigh => 1,
 		ConfirmationTarget::ChannelFunding => 12,
 		ConfirmationTarget::Lightning(ldk_target) => match ldk_target {
 			LdkConfirmationTarget::MaximumFeeEstimate => 1,
@@ -115,7 +126,9 @@ pub(crate) fn get_num_block_defaults_for_target(target: ConfirmationTarget) -> u
 
 pub(crate) fn get_fallback_rate_for_target(target: ConfirmationTarget) -> u32 {
 	match target {
-		ConfirmationTarget::OnchainPayment => 5000,
+		ConfirmationTarget::OnchainPayment => 1000,
+		ConfirmationTarget::OnchainPaymentLow => 250,
+		ConfirmationTarget::OnchainPaymentHigh => 2000,
 		ConfirmationTarget::ChannelFunding => 1000,
 		ConfirmationTarget::Lightning(ldk_target) => get_fallback_rate_for_ldk_target(ldk_target),
 	}
@@ -134,9 +147,11 @@ pub(crate) fn get_fallback_rate_for_ldk_target(target: LdkConfirmationTarget) ->
 	}
 }
 
-pub(crate) fn get_all_conf_targets() -> [ConfirmationTarget; 10] {
+pub(crate) fn get_all_conf_targets() -> [ConfirmationTarget; 12] {
 	[
 		ConfirmationTarget::OnchainPayment,
+		ConfirmationTarget::OnchainPaymentLow,
+		ConfirmationTarget::OnchainPaymentHigh,
 		ConfirmationTarget::ChannelFunding,
 		LdkConfirmationTarget::MaximumFeeEstimate.into(),
 		LdkConfirmationTarget::UrgentOnChainSweep.into(),

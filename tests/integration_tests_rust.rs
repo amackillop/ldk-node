@@ -18278,7 +18278,7 @@ async fn bump_splice_out_fee_channel_only_and_outcomes() {
 				UserSpliceId(5),
 			)
 			.unwrap(),
-		SpliceBumpOutcome::FeeRateTooLow { min_fee_rate_sat_per_kwu: 278 }
+		SpliceBumpOutcome::FeeRateTooLow { min_fee_rate_sat_per_kwu: 280 }
 	);
 
 	assert!(node_b.onchain_payment().list_unspent().iter().any(|u| !u.is_locked));
