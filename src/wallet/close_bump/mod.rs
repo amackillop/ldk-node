@@ -3569,6 +3569,7 @@ mod tests {
 				crate::fee_estimator::ConfirmationTarget::OnchainPayment,
 				LockTime::ZERO,
 				Some(rate),
+				None,
 			));
 			assert_eq!(funding_err, Err(Error::InsufficientFunds));
 			let funding_ok = runtime
@@ -3580,6 +3581,7 @@ mod tests {
 					crate::fee_estimator::ConfirmationTarget::OnchainPayment,
 					LockTime::ZERO,
 					Some(rate),
+					None,
 				))
 				.unwrap();
 			assert_eq!(
@@ -3761,6 +3763,7 @@ mod tests {
 						crate::fee_estimator::ConfirmationTarget::OnchainPayment,
 						LockTime::ZERO,
 						Some(rate),
+						None,
 					)),
 					Err(Error::NotRunning)
 				);

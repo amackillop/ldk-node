@@ -41,9 +41,10 @@ use crate::config::{splice_config_update, SpliceSettings};
 use crate::fee_estimator::{
 	max_funding_feerate, ConfirmationTarget, FeeEstimator, OnchainFeeEstimator,
 };
+use crate::liquidity::service::reservations::BuyReservations;
 use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger};
 use crate::types::{ChannelManager, KeysManager, LiquidityManager, PeerManager, Wallet};
-use crate::wallet::FundingCoinsSummary;
+use crate::wallet::{FundingCoinsSummary, Lsps2BuyCoinSelectionSource, Lsps2SpliceBuy};
 use crate::{total_anchor_channels_reserve_sats, Config, Error};
 
 const LSPS2_GETINFO_REQUEST_EXPIRY: Duration = Duration::from_secs(60 * 60 * 48);
@@ -60,6 +61,7 @@ where
 	L::Target: LdkLogger,
 {
 	pub(crate) lsps2_service: Option<LSPS2Service>,
+	pub(crate) buy_reservations: Arc<Mutex<BuyReservations>>,
 	pub(crate) wallet: Arc<Wallet>,
 	pub(crate) fee_estimator: Arc<OnchainFeeEstimator>,
 	pub(crate) channel_manager: Arc<ChannelManager>,
@@ -379,6 +381,24 @@ where
 		}
 	}
 
+	pub(crate) fn is_lsps2_buy_open(
+		&self, counterparty_node_id: &PublicKey, user_channel_id: u128,
+	) -> bool {
+		if self.buy_reservations.lock().expect("lock").get(user_channel_id).is_some() {
+			return true;
+		}
+		self.liquidity_manager.lsps2_service_handler().is_some_and(|handler| {
+			handler
+				.buys_awaiting_channel(counterparty_node_id)
+				.into_iter()
+				.any(|buy| buy.user_channel_id == user_channel_id)
+		})
+	}
+
+	pub(crate) fn handle_channel_pending(&self, user_channel_id: u128) {
+		self.buy_reservations.lock().expect("lock").release(user_channel_id);
+	}
+
 	pub(crate) async fn handle_channel_open_initiated(
 		&self, counterparty_node_id: &PublicKey, user_channel_id: u128, channel_id: &ChannelId,
 		channel_value_satoshis: u64,
@@ -389,6 +409,10 @@ where
 				.await
 			{
 				Ok(()) => {
+					self.buy_reservations
+						.lock()
+						.expect("lock")
+						.set_opening_channel_id(user_channel_id, *channel_id);
 					log_info!(
 						self.logger,
 						"{}",
@@ -401,6 +425,10 @@ where
 					);
 				},
 				Err(LSPS2ServiceError::InvalidState(e)) => {
+					self.buy_reservations
+						.lock()
+						.expect("lock")
+						.set_opening_channel_id(user_channel_id, *channel_id);
 					log_trace!(
 						self.logger,
 						"LSPS2 service did not record channel_open_initiated for channel {}: {}",
@@ -488,6 +516,7 @@ where
 			}
 		}
 		if let Some(splice_id) = user_splice_id {
+			self.buy_reservations.lock().expect("lock").release_by_splice_id(splice_id);
 			self.expiry_canceled_splices.lock().expect("lock").remove(&splice_id);
 		}
 		Ok(())
@@ -497,6 +526,7 @@ where
 		&self, counterparty_node_id: &PublicKey, channel_id: &ChannelId,
 		reason: &NegotiationFailureReason, user_splice_id: Option<u128>,
 	) -> Result<(), ReplayEvent> {
+		let mut action = None;
 		if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
 			let now = Utc::now();
 			let expired = lsps2_service_handler
@@ -507,7 +537,9 @@ where
 						&& user_splice_id == Some(ps.user_splice_id)
 						&& now >= ps.valid_until.0
 				});
-			let res = match splice_failure_action(reason, expired) {
+			let resolved = splice_failure_action(reason, expired);
+			action = Some(resolved);
+			let res = match resolved {
 				SpliceFailureAction::Abandon => {
 					lsps2_service_handler
 						.splice_abandoned(counterparty_node_id, channel_id, user_splice_id)
@@ -535,6 +567,15 @@ where
 			}
 		}
 		if let Some(splice_id) = user_splice_id {
+			match action {
+				Some(SpliceFailureAction::Abandon) => {
+					self.wallet.demote_funding_by_splice_id(splice_id);
+				},
+				Some(SpliceFailureAction::Fail(_)) => {
+					self.buy_reservations.lock().expect("lock").release_by_splice_id(splice_id);
+				},
+				None => {},
+			}
 			self.expiry_canceled_splices.lock().expect("lock").remove(&splice_id);
 		}
 		// A failed splice may free the channel for buys deferred while it was pending.
@@ -672,6 +713,10 @@ where
 				}
 			}
 		}
+		self.buy_reservations
+			.lock()
+			.expect("lock")
+			.release_if_opening_channel(user_channel_id, channel_id);
 		self.buy_max_client_to_self_delay.lock().expect("lock").remove(&user_channel_id);
 		self.prune_expiry_canceled_splices();
 		Ok(())
@@ -1460,6 +1505,10 @@ where
 
 		match result {
 			Ok(temp_channel_id) => {
+				self.buy_reservations
+					.lock()
+					.expect("lock")
+					.set_opening_channel_id(user_channel_id, temp_channel_id);
 				if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler()
 				{
 					if let Err(e) = lsps2_service_handler
@@ -1532,7 +1581,13 @@ where
 			service_config.channel_over_provisioning_ppm,
 		);
 		if let Err(e) = self
-			.initiate_splice(their_network_key, &channel_id, splice_amount_sats, user_splice_id)
+			.initiate_splice(
+				their_network_key,
+				&channel_id,
+				buy.user_channel_id,
+				splice_amount_sats,
+				user_splice_id,
+			)
 			.await
 		{
 			if e.channel_busy() {
@@ -1600,6 +1655,7 @@ where
 					err,
 				);
 			}
+			self.buy_reservations.lock().expect("lock").release(buy.user_channel_id);
 			return;
 		}
 		log_info!(
@@ -1647,8 +1703,8 @@ where
 	}
 
 	async fn initiate_splice(
-		&self, their_network_key: &PublicKey, channel_id: &ChannelId, splice_amount_sats: u64,
-		user_splice_id: u128,
+		&self, their_network_key: &PublicKey, channel_id: &ChannelId, user_channel_id: u128,
+		splice_amount_sats: u64, user_splice_id: u128,
 	) -> Result<(), SpliceStartError> {
 		// Dropped before LDK takes the contribution, it lets another selection take its inputs.
 		let selection = self
@@ -1684,12 +1740,21 @@ where
 			},
 			_ => min_feerate,
 		};
+		let coin_selection_source = Arc::new(Lsps2BuyCoinSelectionSource::new(
+			Arc::clone(&self.wallet),
+			Lsps2SpliceBuy {
+				user_channel_id,
+				counterparty_node_id: *their_network_key,
+				user_splice_id,
+				splice_amount_sats,
+			},
+		));
 		let contribution = funding_template
 			.splice_in(
 				Amount::from_sat(splice_amount_sats),
 				feerate,
 				max_feerate,
-				Arc::clone(&self.wallet),
+				coin_selection_source,
 			)
 			.await
 			.map_err(SpliceStartError::from)?
@@ -1697,7 +1762,11 @@ where
 		let inputs = contribution.inputs().iter().map(|input| input.outpoint()).collect();
 		if let Err(e) = self.wallet.reserve_inputs(selection.owners(), *channel_id, inputs).await {
 			let outputs = contribution.reserved_outputs().cloned().collect();
-			if let Err(e) = self.wallet.release_selection(&selection, outputs).await {
+			if let Err(e) = self
+				.wallet
+				.release_selection_for_buy(&selection, outputs, Some(user_channel_id))
+				.await
+			{
 				log_error!(self.logger, "Failed to release an unreserved contribution: {}", e);
 			}
 			return Err(SpliceStartError::Reservation(e.into()));
@@ -1713,8 +1782,10 @@ where
 				.map_err(SpliceStartError::from)
 		};
 		if contributed.is_err() {
-			let reconciled =
-				self.wallet.reconcile_reservation(selection.owners(), *channel_id).await;
+			let reconciled = self
+				.wallet
+				.reconcile_reservation_for_buy(selection.owners(), *channel_id, user_channel_id)
+				.await;
 			if let Err(e) = reconciled {
 				log_error!(
 					self.logger,

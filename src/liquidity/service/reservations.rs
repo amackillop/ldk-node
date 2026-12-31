@@ -222,6 +222,7 @@ pub(crate) struct FundingTransition {
 	pub(crate) inputs: Vec<OutPoint>,
 	pub(crate) inputs_sats: u64,
 	pub(crate) user_splice_id: Option<u128>,
+	pub(crate) opening_channel_id: Option<ChannelId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,8 +307,29 @@ impl BuyReservations {
 		reserved
 	}
 
+	pub(crate) fn buy_id_for_splice(&self, user_splice_id: u128) -> Option<u128> {
+		self.by_buy.values().find_map(|r| match &r.stage {
+			ReservationStage::Funding { user_splice_id: Some(id), .. } if *id == user_splice_id => {
+				Some(r.user_channel_id)
+			},
+			_ => None,
+		})
+	}
+
+	pub(crate) fn funding_inputs(&self, user_channel_id: u128) -> Vec<OutPoint> {
+		match self.by_buy.get(&user_channel_id).map(|r| &r.stage) {
+			Some(ReservationStage::Funding { inputs, .. }) => inputs.clone(),
+			_ => Vec::new(),
+		}
+	}
+
 	pub(crate) fn release(&mut self, user_channel_id: u128) -> Option<BuyReservation> {
 		self.by_buy.remove(&user_channel_id)
+	}
+
+	pub(crate) fn release_by_splice_id(&mut self, user_splice_id: u128) -> Option<BuyReservation> {
+		let buy_id = self.buy_id_for_splice(user_splice_id)?;
+		self.by_buy.remove(&buy_id)
 	}
 
 	pub(crate) fn release_if_opening_channel(
@@ -349,11 +371,10 @@ impl BuyReservations {
 	pub(crate) fn transition_to_funding(&mut self, tx: FundingTransition) {
 		if let Some(r) = self.by_buy.get_mut(&tx.user_channel_id) {
 			debug_assert_eq!(r.counterparty_node_id, tx.counterparty_node_id);
-			r.kind = tx.kind;
-			r.jit_sats = tx.jit_sats;
-			r.buffered_fee_rate_sat_per_kwu = tx.buffered_fee_rate_sat_per_kwu;
-			r.is_unestablished = tx.is_unestablished;
 			r.allocated_coins.clear();
+			if let Some(channel_id) = tx.opening_channel_id {
+				r.opening_channel_id = Some(channel_id);
+			}
 			r.stage = ReservationStage::Funding {
 				inputs: tx.inputs,
 				inputs_sats: tx.inputs_sats,
@@ -382,7 +403,7 @@ impl BuyReservations {
 					splice_signed_at: None,
 					promotion_epoch: self.promotion_epoch,
 					allocated_coins: Vec::new(),
-					opening_channel_id: None,
+					opening_channel_id: tx.opening_channel_id,
 				},
 			);
 		}
@@ -1386,6 +1407,7 @@ mod tests {
 			inputs,
 			inputs_sats,
 			user_splice_id,
+			opening_channel_id: None,
 		}
 	}
 

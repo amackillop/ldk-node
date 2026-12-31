@@ -435,6 +435,7 @@ where
 			}),
 			lsps2_service: Arc::new(LSPS2ServiceLiquiditySource {
 				lsps2_service: self.lsps2_service,
+				buy_reservations: self.wallet.buy_reservations(),
 				wallet: self.wallet,
 				fee_estimator: self.fee_estimator,
 				channel_manager: self.channel_manager,

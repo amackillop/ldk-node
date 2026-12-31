@@ -30,6 +30,17 @@ use crate::logger::{log_error, log_info, LdkLogger};
 use crate::tx_broadcaster::BroadcastPackage;
 use crate::Error;
 
+/// How a wallet unlock updates any LSPS2 `BuyReservation` in `ReservationStage::Funding`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReservationUnlockAction {
+	/// Keep `Funding` untouched so `Funding.inputs` stays excluded in `other_reserved`.
+	KeepFunding,
+	/// Atomically demote `Funding -> PaidInFlight` re-pinning unlocked confirmed inputs.
+	DemoteBuy(u128),
+	/// Atomically release the reservation on a terminal open failure.
+	ReleaseBuy(u128),
+}
+
 /// How long a broadcast package waits before it is offered again after its owners could not be
 /// written.
 pub(crate) const HELD_BROADCAST_RETRY: Duration = Duration::from_secs(10);
@@ -324,7 +335,7 @@ impl Wallet {
 	async fn settle_with(
 		&self, _guard: &OwnersGuard<'_>, view: Option<LdkView>, scope: Retirement,
 		change: impl FnOnce(InputOwners, Option<&LdkView>) -> InputOwners,
-		extra_unlock: Vec<OutPoint>,
+		extra_unlock: Vec<OutPoint>, unlock_action: ReservationUnlockAction,
 	) -> Result<(), OwnerError> {
 		self.admit()?;
 		let before = self.owners_copy();
@@ -358,6 +369,12 @@ impl Wallet {
 			self.write_owners(&before, &after).await?;
 		}
 		{
+			let mut buy_res = match unlock_action {
+				ReservationUnlockAction::KeepFunding => None,
+				ReservationUnlockAction::DemoteBuy(_) | ReservationUnlockAction::ReleaseBuy(_) => {
+					Some(self.buy_reservations.lock().expect("lock"))
+				},
+			};
 			let mut locked_wallet = self.inner.lock().expect("lock");
 			let owned = after.owned();
 			for outpoint in &owned {
@@ -365,6 +382,7 @@ impl Wallet {
 					locked_wallet.lock_outpoint(*outpoint);
 				}
 			}
+			let mut unlocked_now = Vec::new();
 			let released = before.owned().into_iter().chain(extra_unlock);
 			for outpoint in released.filter(|outpoint| !owned.contains(outpoint)) {
 				if locked_wallet.is_outpoint_locked(outpoint) {
@@ -374,6 +392,24 @@ impl Wallet {
 						outpoint
 					);
 					locked_wallet.unlock_outpoint(outpoint);
+					unlocked_now.push(outpoint);
+				}
+			}
+			if let Some(ref mut buy_res) = buy_res {
+				match unlock_action {
+					ReservationUnlockAction::KeepFunding => {},
+					ReservationUnlockAction::DemoteBuy(buy_id) => {
+						let mut candidate_inputs = buy_res.funding_inputs(buy_id);
+						if candidate_inputs.is_empty() {
+							candidate_inputs = unlocked_now;
+						}
+						let re_pinned =
+							Self::confirmed_coins_for_outpoints(&locked_wallet, &candidate_inputs);
+						buy_res.demote_funding_to_paid_in_flight(buy_id, re_pinned);
+					},
+					ReservationUnlockAction::ReleaseBuy(buy_id) => {
+						buy_res.release(buy_id);
+					},
 				}
 			}
 			if let Some(staged) = locked_wallet.take_staged() {
@@ -386,10 +422,10 @@ impl Wallet {
 	async fn settle(
 		&self, guard: &OwnersGuard<'_>, scope: Retirement,
 		change: impl FnOnce(InputOwners, Option<&LdkView>) -> InputOwners,
-		extra_unlock: Vec<OutPoint>,
+		extra_unlock: Vec<OutPoint>, unlock_action: ReservationUnlockAction,
 	) -> Result<(), OwnerError> {
 		let view = self.snapshot();
-		self.settle_with(guard, view, scope, change, extra_unlock).await
+		self.settle_with(guard, view, scope, change, extra_unlock, unlock_action).await
 	}
 
 	/// R: records `inputs` as reserved for a splice of `channel_id`, before LDK takes them.
@@ -404,6 +440,7 @@ impl Wallet {
 			Retirement::None,
 			|owners, _| owners.reserve(channel_id, &inputs),
 			Vec::new(),
+			ReservationUnlockAction::KeepFunding,
 		)
 		.await
 	}
@@ -413,6 +450,14 @@ impl Wallet {
 	/// fail-stopped, when an owner write may have committed.
 	pub(crate) async fn release_selection(
 		&self, selection: &SelectionGuard<'_>, outputs: Vec<TxOut>,
+	) -> Result<(), OwnerError> {
+		self.release_selection_for_buy(selection, outputs, None).await
+	}
+
+	/// Like [`Self::release_selection`], atomically demoting `demote_buy_id` from `Funding` to
+	/// `PaidInFlight` inside the same `BuyReservations` + `inner` critical section.
+	pub(crate) async fn release_selection_for_buy(
+		&self, selection: &SelectionGuard<'_>, outputs: Vec<TxOut>, demote_buy_id: Option<u128>,
 	) -> Result<(), OwnerError> {
 		let owned = self.owned_outpoints().ok_or(OwnerError::FailStopped)?;
 		let unlocked: Vec<OutPoint> = {
@@ -424,7 +469,7 @@ impl Wallet {
 				})
 				.collect()
 		};
-		self.release_inputs_and_outputs(unlocked, outputs)
+		self.release_inputs_and_outputs_for_buy(unlocked, outputs, demote_buy_id)
 			.await
 			.map_err(|_| OwnerError::WalletWrite)
 	}
@@ -434,7 +479,29 @@ impl Wallet {
 	pub(crate) async fn reconcile_reservation(
 		&self, guard: &OwnersGuard<'_>, channel_id: ChannelId,
 	) -> Result<(), OwnerError> {
-		self.reconcile_with_extra(guard, channel_id, |owners| owners, Vec::new()).await
+		self.reconcile_with_extra(
+			guard,
+			channel_id,
+			|owners| owners,
+			Vec::new(),
+			ReservationUnlockAction::KeepFunding,
+		)
+		.await
+	}
+
+	/// Like [`Self::reconcile_reservation`], atomically demoting `buy_id` from `Funding` to
+	/// `PaidInFlight` inside the same `BuyReservations` + `inner` critical section.
+	pub(crate) async fn reconcile_reservation_for_buy(
+		&self, guard: &OwnersGuard<'_>, channel_id: ChannelId, buy_id: u128,
+	) -> Result<(), OwnerError> {
+		self.reconcile_with_extra(
+			guard,
+			channel_id,
+			|owners| owners,
+			Vec::new(),
+			ReservationUnlockAction::DemoteBuy(buy_id),
+		)
+		.await
 	}
 
 	/// Reconciles `channel_id` for an event that names no inputs of its own.
@@ -446,6 +513,7 @@ impl Wallet {
 	async fn reconcile_with_extra(
 		&self, guard: &OwnersGuard<'_>, channel_id: ChannelId,
 		change: impl FnOnce(InputOwners) -> InputOwners, extra_unlock: Vec<OutPoint>,
+		unlock_action: ReservationUnlockAction,
 	) -> Result<(), OwnerError> {
 		self.settle(
 			guard,
@@ -458,6 +526,7 @@ impl Wallet {
 				}
 			},
 			extra_unlock,
+			unlock_action,
 		)
 		.await
 	}
@@ -472,6 +541,7 @@ impl Wallet {
 			channel_id,
 			|owners| owners.promote(channel_id, txid),
 			Vec::new(),
+			ReservationUnlockAction::KeepFunding,
 		)
 		.await
 	}
@@ -479,13 +549,27 @@ impl Wallet {
 	/// Retires what every rule allows.
 	pub(crate) async fn retire_owners(&self) -> Result<(), OwnerError> {
 		let guard = self.lock_owners().await;
-		self.settle(&guard, Retirement::All, |owners, _| owners, Vec::new()).await
+		self.settle(
+			&guard,
+			Retirement::All,
+			|owners, _| owners,
+			Vec::new(),
+			ReservationUnlockAction::KeepFunding,
+		)
+		.await
 	}
 
 	/// Retires every open no broadcast was attempted for whose channel LDK no longer lists.
 	pub(crate) async fn retire_absent_opens(&self) -> Result<(), OwnerError> {
 		let guard = self.lock_owners().await;
-		self.settle(&guard, Retirement::AbsentOpens, |owners, _| owners, Vec::new()).await
+		self.settle(
+			&guard,
+			Retirement::AbsentOpens,
+			|owners, _| owners,
+			Vec::new(),
+			ReservationUnlockAction::KeepFunding,
+		)
+		.await
 	}
 
 	/// Wakes [`Self::continuously_retire_owners`] after a sync is persisted.
@@ -544,6 +628,7 @@ impl Wallet {
 				None => owners,
 			},
 			unowned(inputs, &owned_before),
+			ReservationUnlockAction::KeepFunding,
 		)
 		.await?;
 		// An open that may have left the node keeps its outputs' addresses as used.
@@ -634,14 +719,24 @@ impl Wallet {
 			Retirement::None,
 			|owners, _| owners.open(user_channel_id, txid, inputs),
 			Vec::new(),
+			ReservationUnlockAction::KeepFunding,
 		)
 		.await
 	}
 
 	/// Returns what the wallet held for a channel open LDK never took: retires its owner, unlocks
 	/// its inputs and then frees the addresses its outputs pay.
+	#[cfg(test)]
 	pub(crate) async fn release_unused_open(
 		&self, guard: &OwnersGuard<'_>, tx: Transaction,
+	) -> Result<(), OwnerError> {
+		self.release_unused_open_for_buy(guard, tx, ReservationUnlockAction::KeepFunding).await
+	}
+
+	/// Like [`Self::release_unused_open`], applying `unlock_action` atomically inside the same
+	/// `BuyReservations` + `inner` critical section that unlocks the BDK inputs.
+	pub(crate) async fn release_unused_open_for_buy(
+		&self, guard: &OwnersGuard<'_>, tx: Transaction, unlock_action: ReservationUnlockAction,
 	) -> Result<(), OwnerError> {
 		let txid = tx.compute_txid();
 		let inputs: Vec<OutPoint> = tx.input.iter().map(|txin| txin.previous_output).collect();
@@ -650,6 +745,7 @@ impl Wallet {
 			Retirement::None,
 			|owners, _| owners.retire_unbroadcast_open(&txid),
 			inputs,
+			unlock_action,
 		)
 		.await?;
 		self.release_inputs_and_outputs(Vec::new(), tx.output)
@@ -679,6 +775,7 @@ impl Wallet {
 					Retirement::None,
 					|owners, _| owners.mark_broadcast(&txids),
 					Vec::new(),
+					ReservationUnlockAction::KeepFunding,
 				)
 				.await
 			{

@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bdk_chain::spk_client::{FullScanRequest, SyncRequest};
 use bdk_chain::{ChainPosition, Merge, TxUpdate};
+use bdk_wallet::coin_selection::LargestFirstCoinSelection;
 use bdk_wallet::descriptor::ExtendedDescriptor;
 use bdk_wallet::error::{BuildFeeBumpError, CreateTxError};
 use bdk_wallet::signer::SignersContainer;
@@ -71,6 +72,10 @@ use crate::event::{Event, EventQueue, OnchainSyncedTx, SpliceDiscardReason};
 use crate::fail_stop::{FailStopCell, FailStopOperation};
 use crate::fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator};
 use crate::fee_tiers::MIN_ONCHAIN_FEERATE_SAT_PER_KWU;
+use crate::liquidity::service::reservations::{
+	buffered_fee_rate_sat_per_kwu, BuyFundingKind, BuyReservations, ConfirmedCoin,
+	FundingTransition,
+};
 use crate::logger::{log_debug, log_error, log_info, log_trace, log_warn, LdkLogger, Logger};
 use crate::payment::store::{Channel, ConfirmationStatus, PaymentDetailsUpdate};
 use crate::payment::{
@@ -92,9 +97,24 @@ use crate::wallet::provenance::{
 };
 use crate::{ChainSource, Error};
 pub(crate) use owned_locks::{
-	DiscardedFunding, HandOverGuard, OwnerError, OwnersState, SelectionGuard, SignedRoundError,
-	HELD_BROADCAST_RETRY,
+	DiscardedFunding, HandOverGuard, OwnerError, OwnersState, ReservationUnlockAction,
+	SelectionGuard, SignedRoundError, HELD_BROADCAST_RETRY,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Lsps2OpenBuy {
+	pub(crate) user_channel_id: u128,
+	pub(crate) counterparty_node_id: PublicKey,
+	pub(crate) temporary_channel_id: ChannelId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Lsps2SpliceBuy {
+	pub(crate) user_channel_id: u128,
+	pub(crate) counterparty_node_id: PublicKey,
+	pub(crate) user_splice_id: u128,
+	pub(crate) splice_amount_sats: u64,
+}
 
 /// Summary of unlocked confirmed coins (including any reserved for close bumps) and unlocked
 /// unconfirmed internal change.
@@ -304,7 +324,8 @@ pub(crate) struct Wallet {
 	unreported_rounds: Mutex<HashSet<Txid>>,
 	/// Who holds each output lock; see [`input_owners`].
 	input_owners: OwnersState,
-	// Lock order: persister -> channel_liveness -> inner -> pending_bump_syncs / pending_bump_facts / in_flight_bump_inputs.
+	// Lock order: persister -> buy_reservations -> channel_liveness -> inner -> leaf mutexes.
+	buy_reservations: Arc<Mutex<BuyReservations>>,
 	pending_bump_syncs: Mutex<VecDeque<UnfinishedSync>>,
 	pending_bump_facts: Mutex<VecDeque<ChannelTxFacts>>,
 	in_flight_bump_inputs: Mutex<HashMap<OutPoint, usize>>,
@@ -360,6 +381,7 @@ impl Wallet {
 			broadcast_rounds: BroadcastRounds::new(),
 			unreported_rounds,
 			input_owners,
+			buy_reservations: Arc::new(Mutex::new(BuyReservations::new())),
 			pending_bump_syncs: Mutex::new(VecDeque::new()),
 			pending_bump_facts: Mutex::new(VecDeque::new()),
 			in_flight_bump_inputs: Mutex::new(HashMap::new()),
@@ -2623,38 +2645,124 @@ impl Wallet {
 		Ok(())
 	}
 
+	pub(crate) fn buy_reservations(&self) -> Arc<Mutex<BuyReservations>> {
+		Arc::clone(&self.buy_reservations)
+	}
+
+	pub(super) fn confirmed_coins_for_outpoints(
+		wallet: &PersistedWallet<KVStoreWalletPersister>, outpoints: &[OutPoint],
+	) -> Vec<ConfirmedCoin> {
+		let tip_height = wallet.latest_checkpoint().height();
+		outpoints
+			.iter()
+			.filter_map(|&outpoint| {
+				if wallet.is_outpoint_locked(outpoint) {
+					return None;
+				}
+				let utxo = wallet.get_utxo(outpoint)?;
+				if !utxo.chain_position.is_confirmed() {
+					return None;
+				}
+				let is_immature = utxo
+					.chain_position
+					.confirmation_height_upper_bound()
+					.is_some_and(|confirmation_height| {
+						wallet.tx_details(outpoint.txid).is_some_and(|details| {
+							details.tx.is_coinbase()
+								&& tip_height.saturating_sub(confirmation_height) + 1
+									< COINBASE_MATURITY
+						})
+					});
+				if is_immature {
+					return None;
+				}
+				let spliceable = wallet
+					.tx_graph()
+					.get_tx(outpoint.txid)
+					.is_some_and(|prevtx| fits_tx_add_input(&prevtx));
+				Some(ConfirmedCoin { outpoint, value_sats: utxo.txout.value.to_sat(), spliceable })
+			})
+			.collect()
+	}
+
+	/// Atomically demotes the `Funding` reservation for `user_splice_id` back to `PaidInFlight`,
+	/// re-pinning any of its inputs that are now confirmed and unlocked in the wallet.
+	pub(crate) fn demote_funding_by_splice_id(&self, user_splice_id: u128) -> bool {
+		let mut buy_res = self.buy_reservations.lock().expect("lock");
+		let Some(buy_id) = buy_res.buy_id_for_splice(user_splice_id) else {
+			return false;
+		};
+		let inputs = buy_res.funding_inputs(buy_id);
+		let locked_wallet = self.inner.lock().expect("lock");
+		let re_pinned = Self::confirmed_coins_for_outpoints(&locked_wallet, &inputs);
+		buy_res.demote_funding_to_paid_in_flight(buy_id, re_pinned)
+	}
+
 	/// Builds and signs a channel funding transaction and records it as an open of
 	/// `user_channel_id` that owns its inputs' locks, before it is returned.
 	pub(crate) async fn create_funding_transaction(
 		&self, selection: &SelectionGuard<'_>, user_channel_id: u128, output_script: ScriptBuf,
 		amount: Amount, confirmation_target: ConfirmationTarget, locktime: LockTime,
-		fee_rate: Option<FeeRate>,
+		fee_rate: Option<FeeRate>, for_lsps2_buy: Option<Lsps2OpenBuy>,
 	) -> Result<Transaction, Error> {
 		// Use the set fee_rate or default to fee estimation.
 		let fee_rate =
 			fee_rate.unwrap_or_else(|| self.fee_estimator.estimate_fee_rate(confirmation_target));
 		let mut locked_persister = self.persister.lock().await;
-		let open_claims = self.open_bump_claims_for_selection()?;
 		let (tx, change_set) = {
+			let mut buy_res = for_lsps2_buy.map(|_| self.buy_reservations.lock().expect("lock"));
+			let open_claims = self.open_bump_claims_for_selection()?;
 			let mut locked_wallet = self.inner.lock().expect("lock");
 			let reserved = self.reserved_bump_inputs(&open_claims, &locked_wallet);
 			let unreported = self.unreported_round_outputs(&locked_wallet);
-			let mut tx_builder = locked_wallet.build_tx();
-			tx_builder.add_recipient(output_script, amount).fee_rate(fee_rate).nlocktime(locktime);
-			unreported.into_iter().chain(reserved).for_each(|outpoint| {
-				tx_builder.add_unspendable(outpoint);
-			});
 
-			let mut psbt = match tx_builder.finish() {
-				Ok(psbt) => {
-					log_trace!(self.logger, "Created funding PSBT: {:?}", psbt);
-					psbt
-				},
-				Err(err) => {
-					log_error!(self.logger, "Failed to create funding transaction: {}", err);
-					return Err(err.into());
-				},
-			};
+			let mut psbt = if let Some(buy) = for_lsps2_buy {
+				let buy_res = buy_res.as_mut().expect("locked above");
+				buy_res.set_opening_channel_id(buy.user_channel_id, buy.temporary_channel_id);
+				let other_reserved = buy_res.other_reserved_outpoints(Some(buy.user_channel_id));
+				let max_coin_value =
+					buy_res.get(buy.user_channel_id).and_then(|r| r.max_coin_value_sats);
+				let oversized: Vec<OutPoint> = max_coin_value
+					.map(|cap| {
+						locked_wallet
+							.list_unspent()
+							.filter(|u| u.txout.value.to_sat() > cap)
+							.map(|u| u.outpoint)
+							.collect()
+					})
+					.unwrap_or_default();
+
+				let mut tx_builder =
+					locked_wallet.build_tx().coin_selection(LargestFirstCoinSelection);
+				tx_builder
+					.add_recipient(output_script, amount)
+					.fee_rate(fee_rate)
+					.nlocktime(locktime);
+				unreported
+					.into_iter()
+					.chain(reserved)
+					.chain(other_reserved)
+					.chain(oversized)
+					.for_each(|outpoint| {
+						tx_builder.add_unspendable(outpoint);
+					});
+				tx_builder.finish()
+			} else {
+				let mut tx_builder = locked_wallet.build_tx();
+				tx_builder
+					.add_recipient(output_script, amount)
+					.fee_rate(fee_rate)
+					.nlocktime(locktime);
+				unreported.into_iter().chain(reserved).for_each(|outpoint| {
+					tx_builder.add_unspendable(outpoint);
+				});
+				tx_builder.finish()
+			}
+			.map_err(|err| {
+				log_error!(self.logger, "Failed to create funding transaction: {}", err);
+				Error::from(err)
+			})?;
+			log_trace!(self.logger, "Created funding PSBT: {:?}", psbt);
 
 			match locked_wallet.sign_with_signers(
 				&mut psbt,
@@ -2677,21 +2785,47 @@ impl Wallet {
 				e
 			})?;
 
+			let mut inputs = Vec::with_capacity(tx.input.len());
+			let mut inputs_sats = 0u64;
 			for txin in &tx.input {
+				inputs.push(txin.previous_output);
+				if let Some(utxo) = locked_wallet.get_utxo(txin.previous_output) {
+					inputs_sats = inputs_sats.saturating_add(utxo.txout.value.to_sat());
+				}
 				locked_wallet.lock_outpoint(txin.previous_output);
+			}
+
+			if let (Some(buy), Some(buy_res)) = (for_lsps2_buy, buy_res.as_mut()) {
+				buy_res.transition_to_funding(FundingTransition {
+					user_channel_id: buy.user_channel_id,
+					counterparty_node_id: buy.counterparty_node_id,
+					kind: BuyFundingKind::Open { additional_anchor_reserve_sats: 0 },
+					jit_sats: amount.to_sat(),
+					buffered_fee_rate_sat_per_kwu: buffered_fee_rate_sat_per_kwu(
+						fee_rate.to_sat_per_kwu(),
+					),
+					is_unestablished: false,
+					inputs,
+					inputs_sats,
+					user_splice_id: None,
+					opening_channel_id: Some(buy.temporary_channel_id),
+				});
 			}
 
 			(tx, locked_wallet.take_staged().unwrap_or_default())
 		};
 		let locked = tx.input.iter().map(|txin| txin.previous_output);
-		self.persist_new_locks(&mut locked_persister, change_set, locked).await?;
+		let buy_id = for_lsps2_buy.map(|b| b.user_channel_id);
+		self.persist_new_locks(&mut locked_persister, change_set, locked, buy_id).await?;
 		drop(locked_persister);
 
 		let inputs: Vec<OutPoint> = tx.input.iter().map(|txin| txin.previous_output).collect();
 		if let Err(e) =
 			self.record_open(selection.owners(), user_channel_id, tx.compute_txid(), inputs).await
 		{
-			if let Err(e) = self.release_selection(selection, tx.output.clone()).await {
+			if let Err(e) =
+				self.release_selection_for_buy(selection, tx.output.clone(), buy_id).await
+			{
 				log_error!(
 					self.logger,
 					"Failed to release the inputs of an unrecorded open: {}",
@@ -2946,7 +3080,7 @@ impl Wallet {
 			}
 			locked_wallet.take_staged().unwrap_or_default()
 		};
-		self.persist_new_locks(&mut locked_persister, change_set, outpoints.into_iter()).await
+		self.persist_new_locks(&mut locked_persister, change_set, outpoints.into_iter(), None).await
 	}
 
 	/// Locks `outpoints`, skipping any already locked.
@@ -2965,20 +3099,32 @@ impl Wallet {
 			}
 			(newly_locked, locked_wallet.take_staged().unwrap_or_default())
 		};
-		self.persist_new_locks(&mut locked_persister, change_set, newly_locked.into_iter()).await
+		self.persist_new_locks(&mut locked_persister, change_set, newly_locked.into_iter(), None)
+			.await
 	}
 
 	/// Persists a change set that locks `newly_locked`. If that fails the caller does not hand
 	/// out what the locks were taken for, and nothing would ever return them, so they are dropped.
 	async fn persist_new_locks(
 		&self, persister: &mut KVStoreWalletPersister, change_set: bdk_wallet::ChangeSet,
-		newly_locked: impl Iterator<Item = OutPoint>,
+		newly_locked: impl Iterator<Item = OutPoint>, demote_buy_id: Option<u128>,
 	) -> Result<(), Error> {
+		let newly_locked: Vec<OutPoint> = newly_locked.collect();
 		persister.persist_changeset(change_set).await.map_err(|e| {
 			log_error!(self.logger, "Failed to persist wallet: {}", e);
+			let mut buy_res = demote_buy_id.map(|_| self.buy_reservations.lock().expect("lock"));
 			let mut locked_wallet = self.inner.lock().expect("lock");
-			for outpoint in newly_locked {
+			for &outpoint in &newly_locked {
 				locked_wallet.unlock_outpoint(outpoint);
+			}
+			if let (Some(buy_id), Some(buy_res)) = (demote_buy_id, buy_res.as_mut()) {
+				let mut candidate_inputs = buy_res.funding_inputs(buy_id);
+				if candidate_inputs.is_empty() {
+					candidate_inputs = newly_locked;
+				}
+				let re_pinned =
+					Self::confirmed_coins_for_outpoints(&locked_wallet, &candidate_inputs);
+				buy_res.demote_funding_to_paid_in_flight(buy_id, re_pinned);
 			}
 			Error::PersistenceFailed
 		})
@@ -2989,10 +3135,17 @@ impl Wallet {
 	pub(crate) async fn release_inputs_and_outputs(
 		&self, inputs: Vec<OutPoint>, outputs: Vec<TxOut>,
 	) -> Result<(), Error> {
+		self.release_inputs_and_outputs_for_buy(inputs, outputs, None).await
+	}
+
+	pub(super) async fn release_inputs_and_outputs_for_buy(
+		&self, inputs: Vec<OutPoint>, outputs: Vec<TxOut>, demote_buy_id: Option<u128>,
+	) -> Result<(), Error> {
 		let mut locked_persister = self.persister.lock().await;
 		let change_set = {
+			let mut buy_res = demote_buy_id.map(|_| self.buy_reservations.lock().expect("lock"));
 			let mut locked_wallet = self.inner.lock().expect("lock");
-			for outpoint in inputs {
+			for &outpoint in &inputs {
 				locked_wallet.unlock_outpoint(outpoint);
 			}
 			for txout in outputs {
@@ -3002,6 +3155,15 @@ impl Wallet {
 					// This mirrors the removed BDK helper: it only frees superficial usage marks.
 					locked_wallet.unmark_used(keychain, index);
 				}
+			}
+			if let (Some(buy_id), Some(buy_res)) = (demote_buy_id, buy_res.as_mut()) {
+				let mut candidate_inputs = buy_res.funding_inputs(buy_id);
+				if candidate_inputs.is_empty() {
+					candidate_inputs = inputs;
+				}
+				let re_pinned =
+					Self::confirmed_coins_for_outpoints(&locked_wallet, &candidate_inputs);
+				buy_res.demote_funding_to_paid_in_flight(buy_id, re_pinned);
 			}
 			locked_wallet.take_staged().unwrap_or_default()
 		};
@@ -4856,9 +5018,17 @@ impl Wallet {
 	pub(crate) async fn select_confirmed_utxos(
 		&self, must_spend: Vec<Input>, must_pay_to: &[TxOut], fee_rate: FeeRate,
 	) -> Result<CoinSelection, ()> {
+		self.select_confirmed_utxos_for_buy(None, must_spend, must_pay_to, fee_rate).await
+	}
+
+	pub(crate) async fn select_confirmed_utxos_for_buy(
+		&self, for_lsps2_buy: Option<Lsps2SpliceBuy>, must_spend: Vec<Input>,
+		must_pay_to: &[TxOut], fee_rate: FeeRate,
+	) -> Result<CoinSelection, ()> {
 		let mut locked_persister = self.persister.lock().await;
-		let open_claims = self.open_bump_claims_for_selection().map_err(|_| ())?;
 		let (coin_selection, change_set) = {
+			let mut buy_res = for_lsps2_buy.map(|_| self.buy_reservations.lock().expect("lock"));
+			let open_claims = self.open_bump_claims_for_selection().map_err(|_| ())?;
 			let mut locked_wallet = self.inner.lock().expect("lock");
 			let reserved = self.reserved_bump_inputs(&open_claims, &locked_wallet);
 
@@ -4884,35 +5054,72 @@ impl Wallet {
 				.map(|utxo| utxo.outpoint)
 				.collect();
 
-			let mut tx_builder = locked_wallet.build_tx();
-			tx_builder.only_witness_utxo();
-			tx_builder.unspendable(unannounceable);
-			for outpoint in reserved {
-				tx_builder.add_unspendable(outpoint);
+			let unsigned_tx = if let Some(buy) = for_lsps2_buy {
+				let buy_res = buy_res.as_ref().expect("locked above");
+				let other_reserved = buy_res.other_reserved_outpoints(Some(buy.user_channel_id));
+				let max_coin_value =
+					buy_res.get(buy.user_channel_id).and_then(|r| r.max_coin_value_sats);
+				let oversized: Vec<OutPoint> = max_coin_value
+					.map(|cap| {
+						locked_wallet
+							.list_unspent()
+							.filter(|u| u.txout.value.to_sat() > cap)
+							.map(|u| u.outpoint)
+							.collect()
+					})
+					.unwrap_or_default();
+
+				let mut tx_builder =
+					locked_wallet.build_tx().coin_selection(LargestFirstCoinSelection);
+				tx_builder.only_witness_utxo();
+				tx_builder.unspendable(unannounceable);
+				for outpoint in reserved.into_iter().chain(other_reserved).chain(oversized) {
+					tx_builder.add_unspendable(outpoint);
+				}
+				for input in &must_spend {
+					let psbt_input = psbt::Input {
+						witness_utxo: Some(input.previous_utxo.clone()),
+						..Default::default()
+					};
+					let weight = ldk_to_bdk_satisfaction_weight(input.satisfaction_weight);
+					tx_builder
+						.add_foreign_utxo(input.outpoint, psbt_input, weight)
+						.map_err(|_| ())?;
+				}
+				for output in must_pay_to {
+					tx_builder.add_recipient(output.script_pubkey.clone(), output.value);
+				}
+				tx_builder.fee_rate(fee_rate);
+				tx_builder.exclude_unconfirmed();
+				tx_builder.finish()
+			} else {
+				let mut tx_builder = locked_wallet.build_tx();
+				tx_builder.only_witness_utxo();
+				tx_builder.unspendable(unannounceable);
+				for outpoint in reserved {
+					tx_builder.add_unspendable(outpoint);
+				}
+				for input in &must_spend {
+					let psbt_input = psbt::Input {
+						witness_utxo: Some(input.previous_utxo.clone()),
+						..Default::default()
+					};
+					let weight = ldk_to_bdk_satisfaction_weight(input.satisfaction_weight);
+					tx_builder
+						.add_foreign_utxo(input.outpoint, psbt_input, weight)
+						.map_err(|_| ())?;
+				}
+				for output in must_pay_to {
+					tx_builder.add_recipient(output.script_pubkey.clone(), output.value);
+				}
+				tx_builder.fee_rate(fee_rate);
+				tx_builder.exclude_unconfirmed();
+				tx_builder.finish()
 			}
-
-			for input in &must_spend {
-				let psbt_input = psbt::Input {
-					witness_utxo: Some(input.previous_utxo.clone()),
-					..Default::default()
-				};
-				let weight = ldk_to_bdk_satisfaction_weight(input.satisfaction_weight);
-				tx_builder.add_foreign_utxo(input.outpoint, psbt_input, weight).map_err(|_| ())?;
-			}
-
-			for output in must_pay_to {
-				tx_builder.add_recipient(output.script_pubkey.clone(), output.value);
-			}
-
-			tx_builder.fee_rate(fee_rate);
-			tx_builder.exclude_unconfirmed();
-
-			let unsigned_tx = tx_builder
-				.finish()
-				.map_err(|e| {
-					log_error!(self.logger, "Failed to select confirmed UTXOs: {}", e);
-				})?
-				.unsigned_tx;
+			.map_err(|e| {
+				log_error!(self.logger, "Failed to select confirmed UTXOs: {}", e);
+			})?
+			.unsigned_tx;
 
 			let confirmed_utxos = unsigned_tx
 				.input
@@ -4939,8 +5146,32 @@ impl Wallet {
 
 			// Unowned until the caller reserves the contribution built from them (see
 			// `input_owners`); the start sweep releases a selection LDK never took.
+			let mut inputs = Vec::with_capacity(confirmed_utxos.len());
+			let mut inputs_sats = 0u64;
 			for utxo in &confirmed_utxos {
-				locked_wallet.lock_outpoint(utxo.outpoint());
+				let outpoint = utxo.outpoint();
+				inputs.push(outpoint);
+				if let Some(local) = locked_wallet.get_utxo(outpoint) {
+					inputs_sats = inputs_sats.saturating_add(local.txout.value.to_sat());
+				}
+				locked_wallet.lock_outpoint(outpoint);
+			}
+
+			if let (Some(buy), Some(buy_res)) = (for_lsps2_buy, buy_res.as_mut()) {
+				buy_res.transition_to_funding(FundingTransition {
+					user_channel_id: buy.user_channel_id,
+					counterparty_node_id: buy.counterparty_node_id,
+					kind: BuyFundingKind::Splice,
+					jit_sats: buy.splice_amount_sats,
+					buffered_fee_rate_sat_per_kwu: buffered_fee_rate_sat_per_kwu(
+						fee_rate.to_sat_per_kwu(),
+					),
+					is_unestablished: false,
+					inputs,
+					inputs_sats,
+					user_splice_id: Some(buy.user_splice_id),
+					opening_channel_id: None,
+				});
 			}
 
 			let change_output = unsigned_tx
@@ -4955,7 +5186,10 @@ impl Wallet {
 		};
 
 		let locked = coin_selection.confirmed_utxos.iter().map(|utxo| utxo.outpoint());
-		self.persist_new_locks(&mut locked_persister, change_set, locked).await.map_err(|_| ())?;
+		let buy_id = for_lsps2_buy.map(|b| b.user_channel_id);
+		self.persist_new_locks(&mut locked_persister, change_set, locked, buy_id)
+			.await
+			.map_err(|_| ())?;
 
 		Ok(coin_selection)
 	}
@@ -7006,6 +7240,39 @@ impl CoinSelectionSource for Wallet {
 	) -> impl Future<Output = Result<Transaction, ()>> + Send + 'a {
 		debug_assert!(false);
 		async move { self.sign_psbt_inner(psbt) }
+	}
+}
+
+pub(crate) struct Lsps2BuyCoinSelectionSource {
+	wallet: Arc<Wallet>,
+	buy: Lsps2SpliceBuy,
+}
+
+impl Lsps2BuyCoinSelectionSource {
+	pub(crate) fn new(wallet: Arc<Wallet>, buy: Lsps2SpliceBuy) -> Self {
+		Self { wallet, buy }
+	}
+}
+
+impl CoinSelectionSource for Lsps2BuyCoinSelectionSource {
+	fn select_confirmed_utxos<'a>(
+		&'a self, claim_id: Option<ClaimId>, must_spend: Vec<Input>, must_pay_to: &'a [TxOut],
+		target_feerate_sat_per_1000_weight: u32, _max_tx_weight: u64,
+	) -> impl Future<Output = Result<CoinSelection, ()>> + Send + 'a {
+		debug_assert!(claim_id.is_none());
+		let fee_rate = FeeRate::from_sat_per_kwu(target_feerate_sat_per_1000_weight as u64);
+		async move {
+			self.wallet
+				.select_confirmed_utxos_for_buy(Some(self.buy), must_spend, must_pay_to, fee_rate)
+				.await
+		}
+	}
+
+	fn sign_psbt<'a>(
+		&'a self, psbt: Psbt,
+	) -> impl Future<Output = Result<Transaction, ()>> + Send + 'a {
+		debug_assert!(false);
+		async move { self.wallet.sign_psbt_inner(psbt) }
 	}
 }
 
@@ -16453,6 +16720,7 @@ mod tests {
 				ConfirmationTarget::ChannelFunding,
 				LockTime::ZERO,
 				None,
+				None,
 			)
 			.await
 	}
@@ -16966,6 +17234,778 @@ mod tests {
 		assert!(Wallet::select_confirmed_utxos(&wallet, Vec::new(), &[payment], fee_rate)
 			.await
 			.is_ok());
+	}
+
+	fn test_lsps2_peer(seed: u8) -> PublicKey {
+		let secp = Secp256k1::new();
+		let mut key = [0u8; 32];
+		key[31] = seed.max(1);
+		let sk = SecretKey::from_slice(&key).unwrap();
+		PublicKey::from_secret_key(&secp, &sk)
+	}
+
+	fn wallet_paying_tx_sats(wallet: &Wallet, input_byte: u8, value_sats: u64) -> Transaction {
+		let script_pubkey = wallet
+			.inner
+			.lock()
+			.unwrap()
+			.reveal_next_address(KeychainKind::External)
+			.address
+			.script_pubkey();
+		Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![bitcoin::TxIn {
+				previous_output: OutPoint {
+					txid: Txid::from_byte_array([input_byte; 32]),
+					vout: 0,
+				},
+				..Default::default()
+			}],
+			output: vec![TxOut { value: Amount::from_sat(value_sats), script_pubkey }],
+		}
+	}
+
+	fn seed_paid_reservation(
+		wallet: &Wallet, buy_id: u128, peer: PublicKey, kind: BuyFundingKind, jit_sats: u64,
+		pinned: Vec<ConfirmedCoin>, wait_for_deadline: Option<std::time::Instant>,
+	) {
+		let mut res = wallet.buy_reservations.lock().unwrap();
+		let inputs: Vec<OutPoint> = pinned.iter().map(|c| c.outpoint).collect();
+		let inputs_sats: u64 = pinned.iter().map(|c| c.value_sats).sum();
+		res.transition_to_funding(FundingTransition {
+			user_channel_id: buy_id,
+			counterparty_node_id: peer,
+			kind,
+			jit_sats,
+			buffered_fee_rate_sat_per_kwu: buffered_fee_rate_sat_per_kwu(250),
+			is_unestablished: false,
+			inputs,
+			inputs_sats,
+			user_splice_id: None,
+			opening_channel_id: None,
+		});
+		if let Some(deadline) = wait_for_deadline {
+			res.set_wait_for_deadline_if_absent(buy_id, deadline);
+		}
+		assert!(res.demote_funding_to_paid_in_flight(buy_id, pinned));
+	}
+
+	#[tokio::test]
+	async fn lsps2_spend_time_exclusion_reversed_order_500k_100k_open_and_splice() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
+
+		let tx_500k = wallet_paying_tx_sats(&wallet, 1, 500_000);
+		let op_500k = OutPoint::new(tx_500k.compute_txid(), 0);
+		let tx_100k = wallet_paying_tx_sats(&wallet, 2, 100_000);
+		let op_100k = OutPoint::new(tx_100k.compute_txid(), 0);
+		insert_confirmed_tx(&wallet, tx_500k, 1);
+		insert_confirmed_tx(&wallet, tx_100k, 2);
+
+		let coin_500k = ConfirmedCoin { outpoint: op_500k, value_sats: 500_000, spliceable: true };
+		let coin_100k = ConfirmedCoin { outpoint: op_100k, value_sats: 100_000, spliceable: true };
+		let peer1 = test_lsps2_peer(1);
+		let peer2 = test_lsps2_peer(2);
+
+		seed_paid_reservation(
+			&wallet,
+			1,
+			peer1,
+			BuyFundingKind::Open { additional_anchor_reserve_sats: 25_000 },
+			400_000,
+			vec![coin_500k],
+			None,
+		);
+		seed_paid_reservation(
+			&wallet,
+			2,
+			peer2,
+			BuyFundingKind::Open { additional_anchor_reserve_sats: 25_000 },
+			90_000,
+			vec![coin_100k],
+			None,
+		);
+
+		let funding_script = ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::from_byte_array([7; 32]));
+		let sel2 = wallet.begin_selection().await.unwrap();
+		let tx2 = wallet
+			.create_funding_transaction(
+				&sel2,
+				2,
+				funding_script.clone(),
+				Amount::from_sat(90_000),
+				ConfirmationTarget::ChannelFunding,
+				LockTime::ZERO,
+				Some(FeeRate::from_sat_per_kwu(250)),
+				Some(Lsps2OpenBuy {
+					user_channel_id: 2,
+					counterparty_node_id: peer2,
+					temporary_channel_id: ChannelId::from_bytes([2; 32]),
+				}),
+			)
+			.await
+			.unwrap();
+		drop(sel2);
+		assert_eq!(spent_outpoints(&tx2), vec![op_100k]);
+		assert!(matches!(
+			&wallet.buy_reservations.lock().unwrap().get(2).unwrap().stage,
+			crate::liquidity::service::reservations::ReservationStage::Funding {
+				inputs,
+				user_splice_id: None,
+				..
+			} if inputs == &vec![op_100k]
+		));
+
+		let sel1 = wallet.begin_selection().await.unwrap();
+		let tx1 = wallet
+			.create_funding_transaction(
+				&sel1,
+				1,
+				funding_script,
+				Amount::from_sat(400_000),
+				ConfirmationTarget::ChannelFunding,
+				LockTime::ZERO,
+				Some(FeeRate::from_sat_per_kwu(250)),
+				Some(Lsps2OpenBuy {
+					user_channel_id: 1,
+					counterparty_node_id: peer1,
+					temporary_channel_id: ChannelId::from_bytes([1; 32]),
+				}),
+			)
+			.await
+			.unwrap();
+		drop(sel1);
+		assert_eq!(spent_outpoints(&tx1), vec![op_500k]);
+		assert!(matches!(
+			&wallet.buy_reservations.lock().unwrap().get(1).unwrap().stage,
+			crate::liquidity::service::reservations::ReservationStage::Funding {
+				inputs,
+				user_splice_id: None,
+				..
+			} if inputs == &vec![op_500k]
+		));
+
+		let store_s: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet_s = Arc::new(new_test_wallet(store_s, false).await);
+		wallet_s.set_channel_liveness(TestLiveness::empty());
+
+		let s_tx_500k = wallet_paying_tx_sats(&wallet_s, 11, 500_000);
+		let s_op_500k = OutPoint::new(s_tx_500k.compute_txid(), 0);
+		let s_tx_100k = wallet_paying_tx_sats(&wallet_s, 12, 100_000);
+		let s_op_100k = OutPoint::new(s_tx_100k.compute_txid(), 0);
+		insert_confirmed_tx(&wallet_s, s_tx_500k, 1);
+		insert_confirmed_tx(&wallet_s, s_tx_100k, 2);
+
+		seed_paid_reservation(
+			&wallet_s,
+			101,
+			peer1,
+			BuyFundingKind::Splice,
+			400_000,
+			vec![ConfirmedCoin { outpoint: s_op_500k, value_sats: 500_000, spliceable: true }],
+			None,
+		);
+		seed_paid_reservation(
+			&wallet_s,
+			102,
+			peer2,
+			BuyFundingKind::Splice,
+			90_000,
+			vec![ConfirmedCoin { outpoint: s_op_100k, value_sats: 100_000, spliceable: true }],
+			None,
+		);
+
+		let pay_90k = TxOut {
+			value: Amount::from_sat(90_000),
+			script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([2; 20])),
+		};
+		let pay_400k = TxOut {
+			value: Amount::from_sat(400_000),
+			script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([3; 20])),
+		};
+
+		let cs2 = Lsps2BuyCoinSelectionSource::new(
+			Arc::clone(&wallet_s),
+			Lsps2SpliceBuy {
+				user_channel_id: 102,
+				counterparty_node_id: peer2,
+				user_splice_id: 202,
+				splice_amount_sats: 90_000,
+			},
+		);
+		let sel_s2 =
+			cs2.select_confirmed_utxos(None, Vec::new(), &[pay_90k], 250, 100_000).await.unwrap();
+		let ops_s2: Vec<OutPoint> = sel_s2.confirmed_utxos.iter().map(|u| u.outpoint()).collect();
+		assert_eq!(ops_s2, vec![s_op_100k]);
+		assert!(matches!(
+			&wallet_s.buy_reservations.lock().unwrap().get(102).unwrap().stage,
+			crate::liquidity::service::reservations::ReservationStage::Funding {
+				inputs,
+				user_splice_id: Some(202),
+				..
+			} if inputs == &vec![s_op_100k]
+		));
+
+		let cs1 = Lsps2BuyCoinSelectionSource::new(
+			Arc::clone(&wallet_s),
+			Lsps2SpliceBuy {
+				user_channel_id: 101,
+				counterparty_node_id: peer1,
+				user_splice_id: 201,
+				splice_amount_sats: 400_000,
+			},
+		);
+		let sel_s1 =
+			cs1.select_confirmed_utxos(None, Vec::new(), &[pay_400k], 250, 100_000).await.unwrap();
+		let ops_s1: Vec<OutPoint> = sel_s1.confirmed_utxos.iter().map(|u| u.outpoint()).collect();
+		assert_eq!(ops_s1, vec![s_op_500k]);
+		assert!(matches!(
+			&wallet_s.buy_reservations.lock().unwrap().get(101).unwrap().stage,
+			crate::liquidity::service::reservations::ReservationStage::Funding {
+				inputs,
+				user_splice_id: Some(201),
+				..
+			} if inputs == &vec![s_op_500k]
+		));
+	}
+
+	#[tokio::test]
+	async fn lsps2_discard_funding_keeps_funding_inputs_excluded_until_splice_failed_demotes() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = Arc::new(new_test_wallet(store, false).await);
+		wallet.set_channel_liveness(TestLiveness::empty());
+		let _funding_view = stub_funding_view(&wallet, LdkView::default());
+
+		let tx_500k = wallet_paying_tx_sats(&wallet, 21, 500_000);
+		let op_500k = OutPoint::new(tx_500k.compute_txid(), 0);
+		let tx_100k = wallet_paying_tx_sats(&wallet, 22, 100_000);
+		let op_100k = OutPoint::new(tx_100k.compute_txid(), 0);
+		insert_confirmed_tx(&wallet, tx_500k, 1);
+		insert_confirmed_tx(&wallet, tx_100k, 2);
+
+		let peer1 = test_lsps2_peer(1);
+		let peer2 = test_lsps2_peer(2);
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+		seed_paid_reservation(
+			&wallet,
+			1,
+			peer1,
+			BuyFundingKind::Splice,
+			400_000,
+			vec![ConfirmedCoin { outpoint: op_500k, value_sats: 500_000, spliceable: true }],
+			Some(deadline),
+		);
+
+		let ch1 = ChannelId::from_bytes([1; 32]);
+		let pay_400k = TxOut {
+			value: Amount::from_sat(400_000),
+			script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([4; 20])),
+		};
+		let sel_guard = wallet.begin_selection().await.unwrap();
+		let cs1 = Lsps2BuyCoinSelectionSource::new(
+			Arc::clone(&wallet),
+			Lsps2SpliceBuy {
+				user_channel_id: 1,
+				counterparty_node_id: peer1,
+				user_splice_id: 77,
+				splice_amount_sats: 400_000,
+			},
+		);
+		let sel1 =
+			cs1.select_confirmed_utxos(None, Vec::new(), &[pay_400k], 250, 100_000).await.unwrap();
+		let inputs1: Vec<OutPoint> = sel1.confirmed_utxos.iter().map(|u| u.outpoint()).collect();
+		assert_eq!(inputs1, vec![op_500k]);
+		wallet.reserve_inputs(sel_guard.owners(), ch1, inputs1.clone()).await.unwrap();
+		drop(sel_guard);
+
+		wallet
+			.discard_funding(
+				ch1,
+				DiscardedFunding::Contribution { inputs: inputs1.clone(), outputs: Vec::new() },
+			)
+			.await
+			.unwrap();
+		wallet.reconcile_owners(ch1).await.unwrap();
+		assert!(none_locked(&wallet, &[op_500k]));
+		assert!(matches!(
+			&wallet.buy_reservations.lock().unwrap().get(1).unwrap().stage,
+			crate::liquidity::service::reservations::ReservationStage::Funding {
+				inputs,
+				user_splice_id: Some(77),
+				..
+			} if inputs == &vec![op_500k]
+		));
+
+		let pay_90k = TxOut {
+			value: Amount::from_sat(90_000),
+			script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([5; 20])),
+		};
+		let cs2 = Lsps2BuyCoinSelectionSource::new(
+			Arc::clone(&wallet),
+			Lsps2SpliceBuy {
+				user_channel_id: 2,
+				counterparty_node_id: peer2,
+				user_splice_id: 88,
+				splice_amount_sats: 90_000,
+			},
+		);
+		let sel2 =
+			cs2.select_confirmed_utxos(None, Vec::new(), &[pay_90k], 250, 100_000).await.unwrap();
+		let inputs2: Vec<OutPoint> = sel2.confirmed_utxos.iter().map(|u| u.outpoint()).collect();
+		assert_eq!(inputs2, vec![op_100k]);
+
+		let epoch_before = wallet.buy_reservations.lock().unwrap().promotion_epoch();
+		assert!(wallet.demote_funding_by_splice_id(77));
+		let res = wallet.buy_reservations.lock().unwrap();
+		assert!(res.promotion_epoch() > epoch_before);
+		let r1 = res.get(1).unwrap();
+		assert_eq!(
+			r1.stage,
+			crate::liquidity::service::reservations::ReservationStage::PaidInFlight
+		);
+		assert_eq!(r1.wait_for_deadline, Some(deadline));
+		assert_eq!(
+			r1.allocated_coins,
+			vec![ConfirmedCoin { outpoint: op_500k, value_sats: 500_000, spliceable: true }]
+		);
+	}
+
+	#[tokio::test]
+	async fn lsps2_unlock_paths_demote_or_release_atomically() {
+		let fail_store =
+			FailSwitchStore::failing_only(crate::io::BDK_WALLET_LOCKED_OUTPOINTS_PRIMARY_NAMESPACE);
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+		let wallet = Arc::new(new_test_wallet(store, false).await);
+		wallet.set_channel_liveness(TestLiveness::empty());
+		let _funding_view = stub_funding_view(&wallet, LdkView::default());
+
+		let tx_coin = wallet_paying_tx_sats(&wallet, 31, 500_000);
+		let op_coin = OutPoint::new(tx_coin.compute_txid(), 0);
+		let coin = ConfirmedCoin { outpoint: op_coin, value_sats: 500_000, spliceable: true };
+		insert_confirmed_tx(&wallet, tx_coin, 1);
+
+		let peer = test_lsps2_peer(9);
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+		seed_paid_reservation(
+			&wallet,
+			1,
+			peer,
+			BuyFundingKind::Open { additional_anchor_reserve_sats: 25_000 },
+			100_000,
+			vec![coin],
+			Some(deadline),
+		);
+
+		let funding_script = ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::from_byte_array([8; 32]));
+		let temp_ch = ChannelId::from_bytes([0xaa; 32]);
+		let epoch_0 = wallet.buy_reservations.lock().unwrap().promotion_epoch();
+		fail_store.fail_writes.store(true, Ordering::Release);
+		let sel = wallet.begin_selection().await.unwrap();
+		assert!(wallet
+			.create_funding_transaction(
+				&sel,
+				1,
+				funding_script.clone(),
+				Amount::from_sat(100_000),
+				ConfirmationTarget::ChannelFunding,
+				LockTime::ZERO,
+				Some(FeeRate::from_sat_per_kwu(250)),
+				Some(Lsps2OpenBuy {
+					user_channel_id: 1,
+					counterparty_node_id: peer,
+					temporary_channel_id: temp_ch,
+				}),
+			)
+			.await
+			.is_err());
+		drop(sel);
+		fail_store.fail_writes.store(false, Ordering::Release);
+		assert_eq!(locked_outpoint_count(&wallet), 0);
+		{
+			let res = wallet.buy_reservations.lock().unwrap();
+			assert!(res.promotion_epoch() > epoch_0);
+			let r = res.get(1).unwrap();
+			assert_eq!(
+				r.stage,
+				crate::liquidity::service::reservations::ReservationStage::PaidInFlight
+			);
+			assert_eq!(r.wait_for_deadline, Some(deadline));
+			assert_eq!(r.opening_channel_id, Some(temp_ch));
+			assert_eq!(r.allocated_coins, vec![coin]);
+		}
+
+		let epoch_1 = wallet.buy_reservations.lock().unwrap().promotion_epoch();
+		let sel = wallet.begin_selection().await.unwrap();
+		let tx = wallet
+			.create_funding_transaction(
+				&sel,
+				1,
+				funding_script.clone(),
+				Amount::from_sat(100_000),
+				ConfirmationTarget::ChannelFunding,
+				LockTime::ZERO,
+				Some(FeeRate::from_sat_per_kwu(250)),
+				Some(Lsps2OpenBuy {
+					user_channel_id: 1,
+					counterparty_node_id: peer,
+					temporary_channel_id: temp_ch,
+				}),
+			)
+			.await
+			.unwrap();
+		wallet
+			.release_unused_open_for_buy(sel.owners(), tx, ReservationUnlockAction::DemoteBuy(1))
+			.await
+			.unwrap();
+		drop(sel);
+		assert_eq!(locked_outpoint_count(&wallet), 0);
+		{
+			let res = wallet.buy_reservations.lock().unwrap();
+			assert!(res.promotion_epoch() > epoch_1);
+			let r = res.get(1).unwrap();
+			assert_eq!(
+				r.stage,
+				crate::liquidity::service::reservations::ReservationStage::PaidInFlight
+			);
+			assert_eq!(r.wait_for_deadline, Some(deadline));
+			assert_eq!(r.allocated_coins, vec![coin]);
+		}
+
+		let sel = wallet.begin_selection().await.unwrap();
+		let tx = wallet
+			.create_funding_transaction(
+				&sel,
+				1,
+				funding_script,
+				Amount::from_sat(100_000),
+				ConfirmationTarget::ChannelFunding,
+				LockTime::ZERO,
+				Some(FeeRate::from_sat_per_kwu(250)),
+				Some(Lsps2OpenBuy {
+					user_channel_id: 1,
+					counterparty_node_id: peer,
+					temporary_channel_id: temp_ch,
+				}),
+			)
+			.await
+			.unwrap();
+		wallet
+			.release_unused_open_for_buy(sel.owners(), tx, ReservationUnlockAction::ReleaseBuy(1))
+			.await
+			.unwrap();
+		drop(sel);
+		assert_eq!(locked_outpoint_count(&wallet), 0);
+		assert!(wallet.buy_reservations.lock().unwrap().get(1).is_none());
+
+		seed_paid_reservation(
+			&wallet,
+			2,
+			peer,
+			BuyFundingKind::Splice,
+			100_000,
+			vec![coin],
+			Some(deadline),
+		);
+		let pay_100k = TxOut {
+			value: Amount::from_sat(100_000),
+			script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([6; 20])),
+		};
+		let epoch_2a = wallet.buy_reservations.lock().unwrap().promotion_epoch();
+		fail_store.fail_writes.store(true, Ordering::Release);
+		let cs_fail = Lsps2BuyCoinSelectionSource::new(
+			Arc::clone(&wallet),
+			Lsps2SpliceBuy {
+				user_channel_id: 2,
+				counterparty_node_id: peer,
+				user_splice_id: 54,
+				splice_amount_sats: 100_000,
+			},
+		);
+		assert!(cs_fail
+			.select_confirmed_utxos(None, Vec::new(), &[pay_100k.clone()], 250, 100_000)
+			.await
+			.is_err());
+		fail_store.fail_writes.store(false, Ordering::Release);
+		assert_eq!(locked_outpoint_count(&wallet), 0);
+		{
+			let res = wallet.buy_reservations.lock().unwrap();
+			assert!(res.promotion_epoch() > epoch_2a);
+			let r = res.get(2).unwrap();
+			assert_eq!(
+				r.stage,
+				crate::liquidity::service::reservations::ReservationStage::PaidInFlight
+			);
+			assert_eq!(r.wait_for_deadline, Some(deadline));
+			assert_eq!(r.allocated_coins, vec![coin]);
+		}
+		let epoch_2 = wallet.buy_reservations.lock().unwrap().promotion_epoch();
+		let sel = wallet.begin_selection().await.unwrap();
+		let cs = Lsps2BuyCoinSelectionSource::new(
+			Arc::clone(&wallet),
+			Lsps2SpliceBuy {
+				user_channel_id: 2,
+				counterparty_node_id: peer,
+				user_splice_id: 55,
+				splice_amount_sats: 100_000,
+			},
+		);
+		let _ = cs
+			.select_confirmed_utxos(None, Vec::new(), &[pay_100k.clone()], 250, 100_000)
+			.await
+			.unwrap();
+		wallet.release_selection_for_buy(&sel, Vec::new(), Some(2)).await.unwrap();
+		drop(sel);
+		assert_eq!(locked_outpoint_count(&wallet), 0);
+		{
+			let res = wallet.buy_reservations.lock().unwrap();
+			assert!(res.promotion_epoch() > epoch_2);
+			let r = res.get(2).unwrap();
+			assert_eq!(
+				r.stage,
+				crate::liquidity::service::reservations::ReservationStage::PaidInFlight
+			);
+			assert_eq!(r.wait_for_deadline, Some(deadline));
+			assert_eq!(r.allocated_coins, vec![coin]);
+		}
+
+		let ch = ChannelId::from_bytes([2; 32]);
+		let epoch_3 = wallet.buy_reservations.lock().unwrap().promotion_epoch();
+		let sel = wallet.begin_selection().await.unwrap();
+		let picked =
+			cs.select_confirmed_utxos(None, Vec::new(), &[pay_100k], 250, 100_000).await.unwrap();
+		let ops: Vec<OutPoint> = picked.confirmed_utxos.iter().map(|u| u.outpoint()).collect();
+		wallet.reserve_inputs(sel.owners(), ch, ops).await.unwrap();
+		wallet.reconcile_reservation_for_buy(sel.owners(), ch, 2).await.unwrap();
+		drop(sel);
+		assert_eq!(locked_outpoint_count(&wallet), 0);
+		{
+			let res = wallet.buy_reservations.lock().unwrap();
+			assert!(res.promotion_epoch() > epoch_3);
+			let r = res.get(2).unwrap();
+			assert_eq!(
+				r.stage,
+				crate::liquidity::service::reservations::ReservationStage::PaidInFlight
+			);
+			assert_eq!(r.wait_for_deadline, Some(deadline));
+			assert_eq!(r.allocated_coins, vec![coin]);
+		}
+	}
+
+	#[tokio::test]
+	async fn lsps2_spend_time_respects_max_coin_value_sats_cap() {
+		use crate::liquidity::service::reservations::{
+			AdmissionPolicy, BuyAdmissionRequest, FundingCoinsSnapshot, ReconcileContext,
+		};
+
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = Arc::new(new_test_wallet(store, false).await);
+		wallet.set_channel_liveness(TestLiveness::empty());
+
+		// [3M, 100k, 100k, 100k]: S_total/4 = 825k, so unestablished buy gets max_coin_value_sats = 825k
+		// and must NOT grab the 3M coin even under LargestFirstCoinSelection.
+		let tx_big = wallet_paying_tx_sats(&wallet, 41, 3_000_000);
+		let op_big = OutPoint::new(tx_big.compute_txid(), 0);
+		let tx_s1 = wallet_paying_tx_sats(&wallet, 42, 100_000);
+		let op_s1 = OutPoint::new(tx_s1.compute_txid(), 0);
+		let tx_s2 = wallet_paying_tx_sats(&wallet, 43, 100_000);
+		let op_s2 = OutPoint::new(tx_s2.compute_txid(), 0);
+		let tx_s3 = wallet_paying_tx_sats(&wallet, 44, 100_000);
+		let op_s3 = OutPoint::new(tx_s3.compute_txid(), 0);
+		insert_confirmed_tx(&wallet, tx_big, 1);
+		insert_confirmed_tx(&wallet, tx_s1, 2);
+		insert_confirmed_tx(&wallet, tx_s2, 3);
+		insert_confirmed_tx(&wallet, tx_s3, 4);
+
+		let coins = vec![
+			ConfirmedCoin { outpoint: op_big, value_sats: 3_000_000, spliceable: true },
+			ConfirmedCoin { outpoint: op_s1, value_sats: 100_000, spliceable: true },
+			ConfirmedCoin { outpoint: op_s2, value_sats: 100_000, spliceable: true },
+			ConfirmedCoin { outpoint: op_s3, value_sats: 100_000, spliceable: true },
+		];
+		let snap = FundingCoinsSnapshot::new(
+			FundingCoinsSummary {
+				confirmed_unlocked_sats: 3_300_000,
+				confirmed_unlocked_count: 4,
+				confirmed_unlocked_largest_sats: 3_000_000,
+				unconfirmed_change_sats: 0,
+			},
+			coins,
+		);
+		let peer = test_lsps2_peer(40);
+		let empty_u128 = HashSet::new();
+		let empty_ops = HashSet::new();
+		let policy = AdmissionPolicy {
+			require_token: false,
+			established_channels_exist: true,
+			..AdmissionPolicy::default()
+		};
+		{
+			let mut res = wallet.buy_reservations.lock().unwrap();
+			let ctx = ReconcileContext {
+				snapshot: &snap,
+				now: std::time::Instant::now(),
+				live_paid_ids: &empty_u128,
+				snapshot_epoch: res.promotion_epoch(),
+				bdk_locked_outpoints: &empty_ops,
+				bdk_spent_outpoints: &empty_ops,
+				policy,
+			};
+			let admitted = res.admit_buy(
+				ctx,
+				BuyAdmissionRequest {
+					user_channel_id: 901,
+					counterparty_node_id: peer,
+					kind: BuyFundingKind::Open { additional_anchor_reserve_sats: 25_000 },
+					payment_size_msat: 50_000_000,
+					base_fee_rate_sat_per_kwu: 250,
+					is_unestablished: true,
+					cur_anchor_reserve_sats: 0,
+				},
+			);
+			assert!(admitted.result.is_ok());
+			assert_eq!(res.get(901).unwrap().max_coin_value_sats, Some(825_000));
+		}
+
+		let funding_script = ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::from_byte_array([9; 32]));
+		let sel = wallet.begin_selection().await.unwrap();
+		let tx = wallet
+			.create_funding_transaction(
+				&sel,
+				901,
+				funding_script,
+				Amount::from_sat(50_000),
+				ConfirmationTarget::ChannelFunding,
+				LockTime::ZERO,
+				Some(FeeRate::from_sat_per_kwu(250)),
+				Some(Lsps2OpenBuy {
+					user_channel_id: 901,
+					counterparty_node_id: peer,
+					temporary_channel_id: ChannelId::from_bytes([0xbb; 32]),
+				}),
+			)
+			.await
+			.unwrap();
+		drop(sel);
+		assert!(!spent_outpoints(&tx).contains(&op_big));
+		assert_eq!(spent_outpoints(&tx).len(), 1);
+	}
+
+	#[tokio::test]
+	async fn lsps2_opening_channel_id_releases_on_temp_close_and_ignores_stale_replay() {
+		let fail_store =
+			FailSwitchStore::failing_only(crate::io::BDK_WALLET_LOCKED_OUTPOINTS_PRIMARY_NAMESPACE);
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+		let wallet = Arc::new(new_test_wallet(store, false).await);
+		wallet.set_channel_liveness(TestLiveness::empty());
+		let _funding_view = stub_funding_view(&wallet, LdkView::default());
+
+		let tx_coin = wallet_paying_tx_sats(&wallet, 51, 500_000);
+		insert_confirmed_tx(&wallet, tx_coin, 1);
+
+		let peer = test_lsps2_peer(50);
+		let funding_script = ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::from_byte_array([10; 32]));
+		let temp_ch_1 = ChannelId::from_bytes([0x11; 32]);
+		let final_ch_a = ChannelId::from_bytes([0x22; 32]);
+		let temp_ch_2 = ChannelId::from_bytes([0x33; 32]);
+
+		fail_store.fail_writes.store(true, Ordering::Release);
+		let sel = wallet.begin_selection().await.unwrap();
+		assert!(wallet
+			.create_funding_transaction(
+				&sel,
+				701,
+				funding_script.clone(),
+				Amount::from_sat(100_000),
+				ConfirmationTarget::ChannelFunding,
+				LockTime::ZERO,
+				Some(FeeRate::from_sat_per_kwu(250)),
+				Some(Lsps2OpenBuy {
+					user_channel_id: 701,
+					counterparty_node_id: peer,
+					temporary_channel_id: temp_ch_1,
+				}),
+			)
+			.await
+			.is_err());
+		drop(sel);
+		fail_store.fail_writes.store(false, Ordering::Release);
+		assert_eq!(
+			wallet.buy_reservations.lock().unwrap().get(701).unwrap().opening_channel_id,
+			Some(temp_ch_1)
+		);
+		assert!(wallet
+			.buy_reservations
+			.lock()
+			.unwrap()
+			.release_if_opening_channel(701, final_ch_a)
+			.is_none());
+		assert!(wallet
+			.buy_reservations
+			.lock()
+			.unwrap()
+			.release_if_opening_channel(701, temp_ch_1)
+			.is_some());
+
+		let sel = wallet.begin_selection().await.unwrap();
+		let tx = wallet
+			.create_funding_transaction(
+				&sel,
+				702,
+				funding_script.clone(),
+				Amount::from_sat(100_000),
+				ConfirmationTarget::ChannelFunding,
+				LockTime::ZERO,
+				Some(FeeRate::from_sat_per_kwu(250)),
+				Some(Lsps2OpenBuy {
+					user_channel_id: 702,
+					counterparty_node_id: peer,
+					temporary_channel_id: temp_ch_2,
+				}),
+			)
+			.await
+			.unwrap();
+		wallet.buy_reservations.lock().unwrap().set_opening_channel_id(702, final_ch_a);
+		wallet
+			.release_unused_open_for_buy(sel.owners(), tx, ReservationUnlockAction::DemoteBuy(702))
+			.await
+			.unwrap();
+		drop(sel);
+
+		fail_store.fail_writes.store(true, Ordering::Release);
+		let sel = wallet.begin_selection().await.unwrap();
+		assert!(wallet
+			.create_funding_transaction(
+				&sel,
+				702,
+				funding_script,
+				Amount::from_sat(100_000),
+				ConfirmationTarget::ChannelFunding,
+				LockTime::ZERO,
+				Some(FeeRate::from_sat_per_kwu(250)),
+				Some(Lsps2OpenBuy {
+					user_channel_id: 702,
+					counterparty_node_id: peer,
+					temporary_channel_id: temp_ch_2,
+				}),
+			)
+			.await
+			.is_err());
+		drop(sel);
+		fail_store.fail_writes.store(false, Ordering::Release);
+		assert!(wallet
+			.buy_reservations
+			.lock()
+			.unwrap()
+			.release_if_opening_channel(702, final_ch_a)
+			.is_none());
+		assert!(wallet
+			.buy_reservations
+			.lock()
+			.unwrap()
+			.release_if_opening_channel(702, temp_ch_2)
+			.is_some());
 	}
 
 	#[tokio::test]

@@ -1782,6 +1782,15 @@ where
 
 				// Sign the final funding transaction and broadcast it.
 				let channel_amount = Amount::from_sat(channel_value_satoshis);
+				let for_lsps2_buy = self
+					.liquidity_source
+					.lsps2_service()
+					.is_lsps2_buy_open(&counterparty_node_id, user_channel_id)
+					.then_some(crate::wallet::Lsps2OpenBuy {
+						user_channel_id,
+						counterparty_node_id,
+						temporary_channel_id,
+					});
 				let selection = match self.wallet.begin_selection().await {
 					Ok(selection) => selection,
 					Err(e) => {
@@ -1804,6 +1813,7 @@ where
 						confirmation_target,
 						locktime,
 						fee_rate_override,
+						for_lsps2_buy,
 					)
 					.await;
 				match funding_transaction {
@@ -1811,9 +1821,22 @@ where
 						// LDK reports a transaction it took and then lets go, but not one it
 						// never took. For the latter the wallet state held for the transaction
 						// is returned here.
-						let release_unused_funding = |tx: bitcoin::Transaction| async {
-							let released =
-								self.wallet.release_unused_open(selection.owners(), tx).await;
+						let release_unused_funding = |tx: bitcoin::Transaction, retryable: bool| async move {
+							let unlock_action = match for_lsps2_buy {
+								Some(buy) if retryable => {
+									crate::wallet::ReservationUnlockAction::DemoteBuy(
+										buy.user_channel_id,
+									)
+								},
+								Some(buy) => crate::wallet::ReservationUnlockAction::ReleaseBuy(
+									buy.user_channel_id,
+								),
+								None => crate::wallet::ReservationUnlockAction::KeepFunding,
+							};
+							let released = self
+								.wallet
+								.release_unused_open_for_buy(selection.owners(), tx, unlock_action)
+								.await;
 							if let Err(e) = &released {
 								log_error!(
 									self.logger,
@@ -1855,7 +1878,7 @@ where
 								)
 								.await
 							{
-								let _ = release_unused_funding(final_tx).await;
+								let _ = release_unused_funding(final_tx, true).await;
 								return Err(ReplayEvent());
 							}
 							let facts = ChannelTxFacts::new(txid)
@@ -1891,7 +1914,7 @@ where
 										e,
 									);
 									// The replayed event builds another transaction.
-									let _ = release_unused_funding(final_tx).await;
+									let _ = release_unused_funding(final_tx, true).await;
 									return Err(ReplayEvent());
 								},
 							}
@@ -1933,7 +1956,9 @@ where
 						};
 
 						// A failed release stopped the node or left only the addresses marked used.
-						if result.is_err() && release_unused_funding(unused_tx).await.is_err() {
+						if result.is_err()
+							&& release_unused_funding(unused_tx, false).await.is_err()
+						{
 							return Err(ReplayEvent());
 						}
 						match result {
@@ -3416,6 +3441,7 @@ where
 					counterparty_node_id,
 					funding_txo,
 				};
+				self.liquidity_source.lsps2_service().handle_channel_pending(user_channel_id);
 				match self.event_queue.add_event(event).await {
 					Ok(_) => {},
 					Err(e) => {
@@ -4753,6 +4779,385 @@ pub(crate) mod tests {
 			node.background_processor_stop_sender.subscribe(),
 		);
 		(node, event_handler)
+	}
+
+	#[test]
+	fn lsps2_event_handler_funding_lifecycle_demotes_and_releases() {
+		use std::sync::atomic::{AtomicBool, Ordering};
+
+		use bitcoin::hashes::Hash;
+		use bitcoin::secp256k1::{Secp256k1, SecretKey};
+		use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid};
+		use lightning::events::{ClosureReason, NegotiationFailureReason};
+		use lightning::ln::types::ChannelId;
+
+		use crate::io::CHANNEL_TX_FACTS_PERSISTENCE_PRIMARY_NAMESPACE;
+		use crate::liquidity::service::reservations::{
+			buffered_fee_rate_sat_per_kwu, BuyFundingKind, ConfirmedCoin, FundingTransition,
+			ReservationStage,
+		};
+		use crate::liquidity::LSPS2ServiceConfig;
+
+		#[derive(Clone)]
+		struct FailFactsStore {
+			inner: Arc<InMemoryStore>,
+			fail_facts: Arc<AtomicBool>,
+		}
+
+		impl lightning::util::persist::KVStore for FailFactsStore {
+			fn read(
+				&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+			) -> impl std::future::Future<Output = Result<Vec<u8>, lightning::io::Error>> + 'static + Send
+			{
+				self.inner.read(primary_namespace, secondary_namespace, key)
+			}
+
+			fn write(
+				&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+			) -> impl std::future::Future<Output = Result<(), lightning::io::Error>> + 'static + Send
+			{
+				let fail = primary_namespace == CHANNEL_TX_FACTS_PERSISTENCE_PRIMARY_NAMESPACE
+					&& self.fail_facts.load(Ordering::Acquire);
+				let inner = Arc::clone(&self.inner);
+				let p = primary_namespace.to_string();
+				let s = secondary_namespace.to_string();
+				let k = key.to_string();
+				async move {
+					if fail {
+						return Err(lightning::io::Error::new(
+							lightning::io::ErrorKind::Other,
+							"injected facts write failure",
+						));
+					}
+					inner.write(&p, &s, &k, buf).await
+				}
+			}
+
+			fn remove(
+				&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+			) -> impl std::future::Future<Output = Result<(), lightning::io::Error>> + 'static + Send
+			{
+				self.inner.remove(primary_namespace, secondary_namespace, key, lazy)
+			}
+
+			fn list(
+				&self, primary_namespace: &str, secondary_namespace: &str,
+			) -> impl std::future::Future<Output = Result<Vec<String>, lightning::io::Error>> + 'static + Send
+			{
+				self.inner.list(primary_namespace, secondary_namespace)
+			}
+		}
+
+		impl lightning::util::persist::PaginatedKVStore for FailFactsStore {
+			fn list_paginated(
+				&self, primary_namespace: &str, secondary_namespace: &str,
+				page_token: Option<lightning::util::persist::PageToken>,
+			) -> impl std::future::Future<
+				Output = Result<
+					lightning::util::persist::PaginatedListResponse,
+					lightning::io::Error,
+				>,
+			> + 'static
+			       + Send {
+				self.inner.list_paginated(primary_namespace, secondary_namespace, page_token)
+			}
+		}
+
+		let fail_facts = Arc::new(AtomicBool::new(false));
+		let store = FailFactsStore {
+			inner: Arc::new(InMemoryStore::new()),
+			fail_facts: Arc::clone(&fail_facts),
+		};
+
+		let mut builder = NodeBuilder::from_config(Config::default());
+		builder.set_log_facade_logger();
+		builder.enable_liquidity_provider(LSPS2ServiceConfig {
+			require_token: None,
+			advertise_service: false,
+			channel_opening_fee_ppm: 10_000,
+			channel_over_provisioning_ppm: 0,
+			min_channel_opening_fee_msat: 0,
+			min_channel_lifetime: 100,
+			max_client_to_self_delay: 1000,
+			min_payment_size_msat: 10_000_000,
+			max_payment_size_msat: 500_000_000,
+			client_trusts_lsp: false,
+			disable_client_reserve: false,
+			inbound_splice_min_depth: 1,
+			contribute_only_to_own_splices: true,
+			existing_client_buys: crate::liquidity::LSPS2ExistingClientBuys::SpliceOrOpen,
+		});
+		#[cfg(not(feature = "uniffi"))]
+		let entropy = NodeEntropy::from_seed_bytes([43; 64]);
+		#[cfg(feature = "uniffi")]
+		let entropy = NodeEntropy::from_seed_bytes(vec![43; 64]).unwrap();
+		let node = builder.build_with_store(entropy, store).unwrap();
+
+		let event_handler = EventHandler::new(
+			Arc::clone(&node.event_queue),
+			Arc::clone(&node.wallet),
+			Arc::clone(&node.close_bump_executor),
+			Arc::clone(&node.channel_manager),
+			Arc::clone(&node.chain_monitor),
+			Arc::clone(&node.connection_manager),
+			Arc::clone(&node.output_sweeper),
+			Arc::clone(&node.splice_watch),
+			Arc::clone(&node.network_graph),
+			Arc::clone(&node.liquidity_source),
+			Arc::clone(&node.payment_store),
+			Arc::clone(&node.tombstones),
+			Arc::clone(&node.reservations),
+			Arc::clone(&node.inbound_payment_hash_index),
+			Arc::clone(&node.forwarding_store),
+			Arc::clone(&node.peer_store),
+			Arc::clone(&node.keys_manager),
+			None,
+			Arc::clone(&node.onion_messenger),
+			node.om_mailbox.clone(),
+			node.prober.clone(),
+			Arc::clone(&node.runtime),
+			Arc::clone(&node.logger),
+			Arc::clone(&node.config),
+			Arc::clone(&node.pending_funding_fee_rates),
+			Arc::clone(&node.fail_stop),
+			node.background_processor_stop_sender.subscribe(),
+		);
+
+		let secp = Secp256k1::new();
+		let peer = PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[7u8; 32]).unwrap());
+		let addr = node.onchain_payment().new_address().unwrap();
+		let coin_tx = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: bitcoin::absolute::LockTime::ZERO,
+			input: vec![TxIn {
+				previous_output: OutPoint { txid: Txid::from_byte_array([9; 32]), vout: 0 },
+				..Default::default()
+			}],
+			output: vec![TxOut { value: Amount::from_sat(500_000), script_pubkey: addr.script_pubkey() }],
+		};
+		let coin_op = OutPoint::new(coin_tx.compute_txid(), 0);
+		let coin = ConfirmedCoin { outpoint: coin_op, value_sats: 500_000, spliceable: true };
+		let genesis = bitcoin::constants::genesis_block(bitcoin::Network::Bitcoin).block_hash();
+		let b0 = bdk_chain::BlockId { height: 0, hash: genesis };
+		let b1 = bdk_chain::BlockId {
+			height: 1,
+			hash: bitcoin::BlockHash::from_byte_array([1; 32]),
+		};
+		let chain = bdk_chain::local_chain::CheckPoint::new(b0).insert(b1);
+		let mut tx_update = bdk_chain::TxUpdate::default();
+		tx_update.txs = vec![Arc::new(coin_tx.clone())];
+		tx_update.anchors = [(
+			bdk_chain::ConfirmationBlockTime { block_id: b1, confirmation_time: 100 },
+			coin_tx.compute_txid(),
+		)]
+		.into();
+		node.runtime
+			.block_on(
+				node.wallet.apply_update(bdk_wallet::Update {
+					tx_update,
+					chain: Some(chain),
+					..Default::default()
+				}),
+			)
+			.unwrap();
+
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+		let ch = ChannelId::from_bytes([0x10; 32]);
+		let buy_res = node.wallet.buy_reservations();
+		let lsps2 = node.liquidity_source.lsps2_service();
+
+		for (buy_id, splice_id, reason) in [
+			(10u128, 100u128, NegotiationFailureReason::CannotInitiateRbf),
+			(11u128, 101u128, NegotiationFailureReason::FeeRateTooLow),
+		] {
+			{
+				let mut res = buy_res.lock().unwrap();
+				res.transition_to_funding(FundingTransition {
+					user_channel_id: buy_id,
+					counterparty_node_id: peer,
+					kind: BuyFundingKind::Splice,
+					jit_sats: 100_000,
+					buffered_fee_rate_sat_per_kwu: buffered_fee_rate_sat_per_kwu(250),
+					is_unestablished: false,
+					inputs: vec![coin_op],
+					inputs_sats: 500_000,
+					user_splice_id: Some(splice_id),
+					opening_channel_id: None,
+				});
+				res.set_wait_for_deadline_if_absent(buy_id, deadline);
+			}
+			let epoch_before = buy_res.lock().unwrap().promotion_epoch();
+			node.runtime
+				.block_on(lsps2.handle_splice_negotiation_failed(&peer, &ch, &reason, Some(splice_id)))
+				.unwrap();
+			let res = buy_res.lock().unwrap();
+			assert!(res.promotion_epoch() > epoch_before);
+			let r = res.get(buy_id).unwrap();
+			assert_eq!(r.stage, ReservationStage::PaidInFlight);
+			assert_eq!(r.wait_for_deadline, Some(deadline));
+			assert_eq!(r.allocated_coins, vec![coin]);
+		}
+		buy_res.lock().unwrap().release(10);
+		buy_res.lock().unwrap().release(11);
+
+		buy_res.lock().unwrap().transition_to_funding(FundingTransition {
+			user_channel_id: 12,
+			counterparty_node_id: peer,
+			kind: BuyFundingKind::Splice,
+			jit_sats: 100_000,
+			buffered_fee_rate_sat_per_kwu: buffered_fee_rate_sat_per_kwu(250),
+			is_unestablished: false,
+			inputs: vec![coin_op],
+			inputs_sats: 500_000,
+			user_splice_id: Some(102),
+			opening_channel_id: None,
+		});
+		node.runtime
+			.block_on(lsps2.handle_splice_negotiation_failed(
+				&peer,
+				&ch,
+				&NegotiationFailureReason::CounterpartyAborted {
+					msg: lightning_types::string::UntrustedString("aborted".to_string()),
+				},
+				Some(102),
+			))
+			.unwrap();
+		assert!(buy_res.lock().unwrap().get(12).is_none());
+
+		buy_res.lock().unwrap().transition_to_funding(FundingTransition {
+			user_channel_id: 13,
+			counterparty_node_id: peer,
+			kind: BuyFundingKind::Splice,
+			jit_sats: 100_000,
+			buffered_fee_rate_sat_per_kwu: buffered_fee_rate_sat_per_kwu(250),
+			is_unestablished: false,
+			inputs: vec![coin_op],
+			inputs_sats: 500_000,
+			user_splice_id: Some(103),
+			opening_channel_id: None,
+		});
+		node.runtime
+			.block_on(lsps2.handle_splice_negotiated(&peer, &ch, Some(103)))
+			.unwrap();
+		assert!(buy_res.lock().unwrap().get(13).is_none());
+
+		let pending_ch = ChannelId::from_bytes([0x20; 32]);
+		let temp_ch = ChannelId::from_bytes([0x21; 32]);
+		buy_res.lock().unwrap().transition_to_funding(FundingTransition {
+			user_channel_id: 14,
+			counterparty_node_id: peer,
+			kind: BuyFundingKind::Open { additional_anchor_reserve_sats: 25_000 },
+			jit_sats: 100_000,
+			buffered_fee_rate_sat_per_kwu: buffered_fee_rate_sat_per_kwu(250),
+			is_unestablished: false,
+			inputs: vec![coin_op],
+			inputs_sats: 500_000,
+			user_splice_id: None,
+			opening_channel_id: Some(pending_ch),
+		});
+		node.runtime
+			.block_on(event_handler.handle_event(LdkEvent::ChannelPending {
+				channel_id: pending_ch,
+				user_channel_id: 14,
+				former_temporary_channel_id: Some(temp_ch),
+				counterparty_node_id: peer,
+				funding_txo: coin_op,
+				funding_redeem_script: None,
+				channel_type: None,
+			}))
+			.unwrap();
+		assert!(buy_res.lock().unwrap().get(14).is_none());
+
+		let old_ch = ChannelId::from_bytes([0x30; 32]);
+		let live_ch = ChannelId::from_bytes([0x31; 32]);
+		buy_res.lock().unwrap().transition_to_funding(FundingTransition {
+			user_channel_id: 15,
+			counterparty_node_id: peer,
+			kind: BuyFundingKind::Open { additional_anchor_reserve_sats: 25_000 },
+			jit_sats: 100_000,
+			buffered_fee_rate_sat_per_kwu: buffered_fee_rate_sat_per_kwu(250),
+			is_unestablished: false,
+			inputs: vec![coin_op],
+			inputs_sats: 500_000,
+			user_splice_id: None,
+			opening_channel_id: Some(live_ch),
+		});
+		node.runtime
+			.block_on(event_handler.handle_event(LdkEvent::ChannelClosed {
+				channel_id: old_ch,
+				user_channel_id: 15,
+				reason: ClosureReason::CounterpartyCoopClosedUnfundedChannel,
+				counterparty_node_id: Some(peer),
+				channel_capacity_sats: Some(100_000),
+				channel_funding_txo: None,
+				last_local_balance_msat: None,
+			}))
+			.unwrap();
+		assert!(buy_res.lock().unwrap().get(15).is_some());
+		node.runtime
+			.block_on(event_handler.handle_event(LdkEvent::ChannelClosed {
+				channel_id: live_ch,
+				user_channel_id: 15,
+				reason: ClosureReason::CounterpartyCoopClosedUnfundedChannel,
+				counterparty_node_id: Some(peer),
+				channel_capacity_sats: Some(100_000),
+				channel_funding_txo: None,
+				last_local_balance_msat: None,
+			}))
+			.unwrap();
+		assert!(buy_res.lock().unwrap().get(15).is_none());
+
+		let funding_script = ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::from_byte_array([11; 32]));
+		let fgr_temp = ChannelId::from_bytes([0x40; 32]);
+		{
+			let mut res = buy_res.lock().unwrap();
+			res.transition_to_funding(FundingTransition {
+				user_channel_id: 16,
+				counterparty_node_id: peer,
+				kind: BuyFundingKind::Open { additional_anchor_reserve_sats: 25_000 },
+				jit_sats: 100_000,
+				buffered_fee_rate_sat_per_kwu: buffered_fee_rate_sat_per_kwu(250),
+				is_unestablished: false,
+				inputs: vec![coin_op],
+				inputs_sats: 500_000,
+				user_splice_id: None,
+				opening_channel_id: Some(fgr_temp),
+			});
+			res.set_wait_for_deadline_if_absent(16, deadline);
+			assert!(res.demote_funding_to_paid_in_flight(16, vec![coin]));
+		}
+		let epoch_fgr = buy_res.lock().unwrap().promotion_epoch();
+		fail_facts.store(true, Ordering::Release);
+		let replay = node.runtime.block_on(event_handler.handle_event(
+			LdkEvent::FundingGenerationReady {
+				temporary_channel_id: fgr_temp,
+				counterparty_node_id: peer,
+				channel_value_satoshis: 100_000,
+				output_script: funding_script.clone(),
+				user_channel_id: 16,
+			},
+		));
+		fail_facts.store(false, Ordering::Release);
+		assert!(replay.is_err());
+		{
+			let res = buy_res.lock().unwrap();
+			assert!(res.promotion_epoch() > epoch_fgr);
+			let r = res.get(16).unwrap();
+			assert_eq!(r.stage, ReservationStage::PaidInFlight);
+			assert_eq!(r.wait_for_deadline, Some(deadline));
+			assert_eq!(r.allocated_coins, vec![coin]);
+		}
+
+		node.runtime
+			.block_on(event_handler.handle_event(LdkEvent::FundingGenerationReady {
+				temporary_channel_id: fgr_temp,
+				counterparty_node_id: peer,
+				channel_value_satoshis: 100_000,
+				output_script: funding_script,
+				user_channel_id: 16,
+			}))
+			.unwrap();
+		assert!(buy_res.lock().unwrap().get(16).is_none());
 	}
 
 	#[test]
