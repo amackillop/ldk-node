@@ -18,7 +18,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::panic::{catch_unwind, AssertUnwindSafe, RefUnwindSafe, UnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use lightning::io;
 use lightning::util::persist::{
@@ -254,9 +254,9 @@ impl SqliteStore {
 		drop(lazy_removals);
 
 		if is_idle {
-			let inner = Arc::clone(&self.inner);
+			let worker = self.inner.lazy_removal_worker();
 			let logger = Arc::clone(&self.logger);
-			self.internal_runtime.handle().spawn_blocking(move || inner.run_lazy_removals(logger));
+			self.internal_runtime.handle().spawn_blocking(move || worker.run_lazy_removals(logger));
 		}
 		Ok(())
 	}
@@ -264,6 +264,11 @@ impl SqliteStore {
 	/// Returns the data directory.
 	pub fn get_data_dir(&self) -> PathBuf {
 		self.inner.data_dir.clone()
+	}
+
+	#[cfg(test)]
+	pub(crate) fn keep_data_dir_on_drop(&self) {
+		self.inner.keep_dir_on_drop.store(true, Ordering::Relaxed);
 	}
 }
 
@@ -273,9 +278,10 @@ impl UnwindSafe for SqliteStore {}
 
 impl Drop for SqliteStore {
 	fn drop(&mut self) {
-		// A store opened next on the same file has versions of its own, so a removal of ours that ran after its
-		// writes could delete them. Once we had the connection, a batch has either ended or sees the flag.
-		self.inner.is_closed.store(true, Ordering::Relaxed);
+		// Next store has its own versions, so late batches must not run; waiting on the gate also
+		// drains any batch's upgraded `Arc<Mutex<Connection>>` before `self.inner` drops.
+		self.inner.is_closed.store(true, Ordering::Release);
+		drop(self.inner.lazy_connection_gate.lock());
 		drop(self.inner.connection.lock());
 	}
 }
@@ -448,12 +454,25 @@ struct SqliteStoreInner {
 	connection: Arc<Mutex<Connection>>,
 	data_dir: PathBuf,
 	kv_table_name: String,
-	write_version_locks: Mutex<HashMap<String, Arc<Mutex<u64>>>>,
+	write_version_locks: Arc<Mutex<HashMap<String, Arc<Mutex<u64>>>>>,
 	next_sort_order: AtomicI64,
 	// The removals waiting for the next batch by their locking key, or `None` if no task is there to run one.
-	lazy_removals: Mutex<Option<HashMap<String, LazyRemoval>>>,
-	// Set when the store is dropped. Read with the connection locked, as a batch must not start after that.
-	is_closed: AtomicBool,
+	lazy_removals: Arc<Mutex<Option<HashMap<String, LazyRemoval>>>>,
+	// Set when the store is dropped. Checked under `lazy_connection_gate` before upgrading `connection`.
+	is_closed: Arc<AtomicBool>,
+	// Serializes a lazy batch's upgrade, transaction, and drop of `connection` against `SqliteStore::drop`.
+	lazy_connection_gate: Arc<Mutex<()>>,
+	#[cfg(test)]
+	keep_dir_on_drop: AtomicBool,
+}
+
+struct LazyRemovalWorker {
+	connection: Weak<Mutex<Connection>>,
+	kv_table_name: String,
+	write_version_locks: Arc<Mutex<HashMap<String, Arc<Mutex<u64>>>>>,
+	lazy_removals: Arc<Mutex<Option<HashMap<String, LazyRemoval>>>>,
+	is_closed: Arc<AtomicBool>,
+	lazy_connection_gate: Arc<Mutex<()>>,
 }
 
 impl SqliteStoreInner {
@@ -569,16 +588,30 @@ impl SqliteStoreInner {
 		let next_sort_order = AtomicI64::new(max_sort_order + 1);
 
 		let connection = Arc::new(Mutex::new(connection));
-		let write_version_locks = Mutex::new(HashMap::new());
+		let write_version_locks = Arc::new(Mutex::new(HashMap::new()));
 		Ok(Self {
 			connection,
 			data_dir,
 			kv_table_name,
 			write_version_locks,
 			next_sort_order,
-			lazy_removals: Mutex::new(None),
-			is_closed: AtomicBool::new(false),
+			lazy_removals: Arc::new(Mutex::new(None)),
+			is_closed: Arc::new(AtomicBool::new(false)),
+			lazy_connection_gate: Arc::new(Mutex::new(())),
+			#[cfg(test)]
+			keep_dir_on_drop: AtomicBool::new(false),
 		})
+	}
+
+	fn lazy_removal_worker(&self) -> LazyRemovalWorker {
+		LazyRemovalWorker {
+			connection: Arc::downgrade(&self.connection),
+			kv_table_name: self.kv_table_name.clone(),
+			write_version_locks: Arc::clone(&self.write_version_locks),
+			lazy_removals: Arc::clone(&self.lazy_removals),
+			is_closed: Arc::clone(&self.is_closed),
+			lazy_connection_gate: Arc::clone(&self.lazy_connection_gate),
+		}
 	}
 
 	fn get_inner_lock_ref(&self, locking_key: String) -> Arc<Mutex<u64>> {
@@ -699,142 +732,14 @@ impl SqliteStoreInner {
 
 		self.execute_locked_write(inner_lock_ref, locking_key, version, || {
 			let locked_conn = self.connection.lock().expect("lock");
-			self.delete_key(&locked_conn, primary_namespace, secondary_namespace, key)
+			delete_key(
+				&locked_conn,
+				&self.kv_table_name,
+				primary_namespace,
+				secondary_namespace,
+				key,
+			)
 		})
-	}
-
-	/// Runs the waiting lazy removals as one batch, and starts another task if more came in since.
-	fn run_lazy_removals(self: Arc<Self>, logger: Arc<Logger>) {
-		let batch = self.lazy_removals.lock().expect("lock").as_mut().map(std::mem::take);
-		let batch = batch.unwrap_or_default();
-		let batch_len = batch.len();
-		// A panic poisons the locks that were held, so whatever they guard is not used again.
-		let res = catch_unwind(AssertUnwindSafe(|| self.remove_batch(batch)));
-
-		let is_idle = {
-			let mut lazy_removals = self.lazy_removals.lock().expect("lock");
-			if lazy_removals.as_ref().is_some_and(HashMap::is_empty) {
-				*lazy_removals = None;
-			}
-			lazy_removals.is_none()
-		};
-		if !is_idle {
-			// A new task rather than a loop, so that it queues behind the operations waiting for a thread.
-			let next_logger = Arc::clone(&logger);
-			tokio::task::spawn_blocking(move || self.run_lazy_removals(next_logger));
-		}
-
-		match res {
-			Ok(Ok(())) => {},
-			Ok(Err(BatchError::Failed(e))) => {
-				log_error!(
-					logger,
-					"Gave up on {} lazy removals, their keys stay: {}",
-					batch_len,
-					e
-				);
-			},
-			Ok(Err(BatchError::StoreDropped)) => {
-				log_debug!(logger, "Dropped {} lazy removals with the store", batch_len);
-			},
-			Err(panic) => {
-				let message = panic
-					.downcast_ref::<String>()
-					.map(String::as_str)
-					.or_else(|| panic.downcast_ref::<&str>().copied())
-					.unwrap_or("no message");
-				log_error!(logger, "A batch of {} lazy removals panicked: {}", batch_len, message);
-			},
-		}
-	}
-
-	/// Deletes the keys that were not written or removed since, all of them or none.
-	///
-	/// Must not run twice at once: it waits for a key's lock while it holds others. All other operations hold
-	/// one at most, and never wait for one while they hold the connection, so they cannot deadlock with it.
-	fn remove_batch(&self, batch: HashMap<String, LazyRemoval>) -> Result<(), BatchError> {
-		let res = {
-			let mut current = batch
-				.values()
-				.map(|removal| (removal, removal.inner_lock_ref.lock().expect("lock")))
-				.filter(|(removal, last_written_version)| removal.version > **last_written_version)
-				.collect::<Vec<_>>();
-			self.delete_in_transaction(current.iter().map(|(removal, _)| *removal)).map(|()| {
-				for (removal, last_written_version) in current.iter_mut() {
-					**last_written_version = removal.version;
-				}
-			})
-		};
-
-		for (locking_key, removal) in batch {
-			self.clean_locks(removal.inner_lock_ref, locking_key);
-		}
-
-		res
-	}
-
-	fn delete_in_transaction<'a>(
-		&self, removals: impl Iterator<Item = &'a LazyRemoval>,
-	) -> Result<(), BatchError> {
-		let mut locked_conn = self.connection.lock().expect("lock");
-		if self.is_closed.load(Ordering::Relaxed) {
-			return Err(BatchError::StoreDropped);
-		}
-		let res = self.delete_and_commit(&mut locked_conn, removals);
-		// A transaction left open would swallow every later write, each reported as done and none durable. The
-		// panic poisons the connection's lock, so they fail instead.
-		assert!(locked_conn.is_autocommit(), "Transaction left open after {:?}", res);
-		res.map_err(BatchError::Failed)
-	}
-
-	fn delete_and_commit<'a>(
-		&self, connection: &mut Connection, removals: impl Iterator<Item = &'a LazyRemoval>,
-	) -> io::Result<()> {
-		let transaction = connection.transaction().map_err(|e| {
-			let msg = format!("Failed to start transaction: {}", e);
-			io::Error::new(io::ErrorKind::Other, msg)
-		})?;
-		for removal in removals {
-			self.delete_key(
-				&transaction,
-				&removal.primary_namespace,
-				&removal.secondary_namespace,
-				&removal.key,
-			)?;
-		}
-		transaction.commit().map_err(|e| {
-			let msg = format!("Failed to commit transaction: {}", e);
-			io::Error::new(io::ErrorKind::Other, msg)
-		})
-	}
-
-	fn delete_key(
-		&self, connection: &Connection, primary_namespace: &str, secondary_namespace: &str,
-		key: &str,
-	) -> io::Result<()> {
-		let sql = format!("DELETE FROM {} WHERE primary_namespace=:primary_namespace AND secondary_namespace=:secondary_namespace AND key=:key;", self.kv_table_name);
-
-		let mut stmt = connection.prepare_cached(&sql).map_err(|e| {
-			let msg = format!("Failed to prepare statement: {}", e);
-			io::Error::new(io::ErrorKind::Other, msg)
-		})?;
-
-		stmt.execute(named_params! {
-			":primary_namespace": primary_namespace,
-			":secondary_namespace": secondary_namespace,
-			":key": key,
-		})
-		.map_err(|e| {
-			let msg = format!(
-				"Failed to delete key {}/{}/{}: {}",
-				PrintableString(primary_namespace),
-				PrintableString(secondary_namespace),
-				PrintableString(key),
-				e
-			);
-			io::Error::new(io::ErrorKind::Other, msg)
-		})?;
-		Ok(())
 	}
 
 	fn list_internal(
@@ -1049,20 +954,183 @@ impl SqliteStoreInner {
 	}
 
 	fn clean_locks(&self, inner_lock_ref: Arc<Mutex<u64>>, locking_key: String) {
-		// If there no arcs in use elsewhere, this means that there are no in-flight writes. We can remove the map entry
-		// to prevent leaking memory. The outer lock is obtained first, to avoid a new arc being cloned after we've already
-		// counted. Our own arc is dropped before counting, so two operations finishing at the same time can't each count
-		// the other's arc and both keep the entry.
-		let mut outer_lock = self.write_version_locks.lock().expect("lock");
-		debug_assert!(
-			Arc::strong_count(&inner_lock_ref) >= 2,
-			"Unexpected SqliteStore strong count"
-		);
-		drop(inner_lock_ref);
+		clean_locks(&self.write_version_locks, inner_lock_ref, locking_key);
+	}
+}
 
-		if outer_lock.get(&locking_key).is_some_and(|lock| Arc::strong_count(lock) == 1) {
-			outer_lock.remove(&locking_key);
+impl LazyRemovalWorker {
+	/// Runs the waiting lazy removals as one batch, and starts another task if more came in since.
+	fn run_lazy_removals(self, logger: Arc<Logger>) {
+		let batch = self.lazy_removals.lock().expect("lock").as_mut().map(std::mem::take);
+		let batch = batch.unwrap_or_default();
+		let batch_len = batch.len();
+		// A panic poisons the locks that were held, so whatever they guard is not used again.
+		let res = catch_unwind(AssertUnwindSafe(|| self.remove_batch(batch)));
+
+		let is_idle = {
+			let mut lazy_removals = self.lazy_removals.lock().expect("lock");
+			if lazy_removals.as_ref().is_some_and(HashMap::is_empty) {
+				*lazy_removals = None;
+			}
+			lazy_removals.is_none()
+		};
+		if !is_idle {
+			// A new task rather than a loop, so that it queues behind the operations waiting for a thread.
+			let next_logger = Arc::clone(&logger);
+			tokio::task::spawn_blocking(move || self.run_lazy_removals(next_logger));
 		}
+
+		match res {
+			Ok(Ok(())) => {},
+			Ok(Err(BatchError::Failed(e))) => {
+				log_error!(
+					logger,
+					"Gave up on {} lazy removals, their keys stay: {}",
+					batch_len,
+					e
+				);
+			},
+			Ok(Err(BatchError::StoreDropped)) => {
+				log_debug!(logger, "Dropped {} lazy removals with the store", batch_len);
+			},
+			Err(panic) => {
+				let message = panic
+					.downcast_ref::<String>()
+					.map(String::as_str)
+					.or_else(|| panic.downcast_ref::<&str>().copied())
+					.unwrap_or("no message");
+				log_error!(logger, "A batch of {} lazy removals panicked: {}", batch_len, message);
+			},
+		}
+	}
+
+	/// Deletes the keys that were not written or removed since, all of them or none.
+	///
+	/// Must not run twice at once: it waits for a key's lock while it holds others. All other operations hold
+	/// one at most, and never wait for one while they hold the connection, so they cannot deadlock with it.
+	fn remove_batch(&self, batch: HashMap<String, LazyRemoval>) -> Result<(), BatchError> {
+		let res = {
+			let mut current = batch
+				.values()
+				.map(|removal| (removal, removal.inner_lock_ref.lock().expect("lock")))
+				.filter(|(removal, last_written_version)| removal.version > **last_written_version)
+				.collect::<Vec<_>>();
+			self.delete_in_transaction(current.iter().map(|(removal, _)| *removal)).map(|()| {
+				for (removal, last_written_version) in current.iter_mut() {
+					**last_written_version = removal.version;
+				}
+			})
+		};
+
+		for (locking_key, removal) in batch {
+			clean_locks(&self.write_version_locks, removal.inner_lock_ref, locking_key);
+		}
+
+		res
+	}
+
+	fn delete_in_transaction<'a>(
+		&self, removals: impl Iterator<Item = &'a LazyRemoval>,
+	) -> Result<(), BatchError> {
+		// `_gate` must outlive `connection` so `SqliteStore::drop` cannot observe an unlocked gate
+		// while this task still holds a strong `Arc<Mutex<Connection>>`.
+		let _gate = self.lazy_connection_gate.lock().expect("lock");
+		if self.is_closed.load(Ordering::Acquire) {
+			return Err(BatchError::StoreDropped);
+		}
+		let Some(connection) = self.connection.upgrade() else {
+			return Err(BatchError::StoreDropped);
+		};
+		let mut locked_conn = connection.lock().expect("lock");
+		if self.is_closed.load(Ordering::Acquire) {
+			return Err(BatchError::StoreDropped);
+		}
+		let res = self.delete_and_commit(&mut locked_conn, removals);
+		// A transaction left open would swallow every later write, each reported as done and none durable. The
+		// panic poisons the connection's lock, so they fail instead.
+		assert!(locked_conn.is_autocommit(), "Transaction left open after {:?}", res);
+		res.map_err(BatchError::Failed)
+	}
+
+	fn delete_and_commit<'a>(
+		&self, connection: &mut Connection, removals: impl Iterator<Item = &'a LazyRemoval>,
+	) -> io::Result<()> {
+		let transaction = connection.transaction().map_err(|e| {
+			let msg = format!("Failed to start transaction: {}", e);
+			io::Error::new(io::ErrorKind::Other, msg)
+		})?;
+		for removal in removals {
+			delete_key(
+				&transaction,
+				&self.kv_table_name,
+				&removal.primary_namespace,
+				&removal.secondary_namespace,
+				&removal.key,
+			)?;
+		}
+		transaction.commit().map_err(|e| {
+			let msg = format!("Failed to commit transaction: {}", e);
+			io::Error::new(io::ErrorKind::Other, msg)
+		})
+	}
+}
+
+fn delete_key(
+	connection: &Connection, kv_table_name: &str, primary_namespace: &str,
+	secondary_namespace: &str, key: &str,
+) -> io::Result<()> {
+	let sql = format!(
+		"DELETE FROM {} WHERE primary_namespace=:primary_namespace AND secondary_namespace=:secondary_namespace AND key=:key;",
+		kv_table_name
+	);
+
+	let mut stmt = connection.prepare_cached(&sql).map_err(|e| {
+		let msg = format!("Failed to prepare statement: {}", e);
+		io::Error::new(io::ErrorKind::Other, msg)
+	})?;
+
+	stmt.execute(named_params! {
+		":primary_namespace": primary_namespace,
+		":secondary_namespace": secondary_namespace,
+		":key": key,
+	})
+	.map_err(|e| {
+		let msg = format!(
+			"Failed to delete key {}/{}/{}: {}",
+			PrintableString(primary_namespace),
+			PrintableString(secondary_namespace),
+			PrintableString(key),
+			e
+		);
+		io::Error::new(io::ErrorKind::Other, msg)
+	})?;
+	Ok(())
+}
+
+fn clean_locks(
+	write_version_locks: &Mutex<HashMap<String, Arc<Mutex<u64>>>>, inner_lock_ref: Arc<Mutex<u64>>,
+	locking_key: String,
+) {
+	// If there no arcs in use elsewhere, this means that there are no in-flight writes. We can remove the map entry
+	// to prevent leaking memory. The outer lock is obtained first, to avoid a new arc being cloned after we've already
+	// counted. Our own arc is dropped before counting, so two operations finishing at the same time can't each count
+	// the other's arc and both keep the entry.
+	let mut outer_lock = write_version_locks.lock().expect("lock");
+	debug_assert!(Arc::strong_count(&inner_lock_ref) >= 2, "Unexpected SqliteStore strong count");
+	drop(inner_lock_ref);
+
+	if outer_lock.get(&locking_key).is_some_and(|lock| Arc::strong_count(lock) == 1) {
+		outer_lock.remove(&locking_key);
+	}
+}
+
+#[cfg(test)]
+pub(crate) struct TempDirGuard(pub(crate) PathBuf);
+
+#[cfg(test)]
+impl Drop for TempDirGuard {
+	fn drop(&mut self) {
+		let _ = fs::remove_dir_all(&self.0);
 	}
 }
 
@@ -1075,6 +1143,9 @@ mod tests {
 
 	impl Drop for SqliteStoreInner {
 		fn drop(&mut self) {
+			if self.keep_dir_on_drop.load(Ordering::Relaxed) {
+				return;
+			}
 			match fs::remove_dir_all(&self.data_dir) {
 				Err(e) => println!("Failed to remove test store directory: {}", e),
 				_ => {},
@@ -2488,6 +2559,79 @@ mod lazy_removal_tests {
 		);
 		drop(connection);
 		dropped_rx.recv_timeout(DEADLINE).unwrap();
+	}
+
+	#[tokio::test]
+	async fn dropping_the_store_checkpoints_wal_while_a_lazy_batch_is_in_flight() {
+		let store = new_store();
+		store.keep_data_dir_on_drop();
+		let data_dir = store.get_data_dir();
+		let _cleanup = TempDirGuard(data_dir.clone());
+		write(&store, "key", 1).await;
+
+		let db_path = data_dir.join(DEFAULT_SQLITE_DB_FILE_NAME);
+		let wal_path = data_dir.join(format!("{DEFAULT_SQLITE_DB_FILE_NAME}-wal"));
+		let shm_path = data_dir.join(format!("{DEFAULT_SQLITE_DB_FILE_NAME}-shm"));
+		assert!(db_path.exists());
+		assert!(wal_path.exists());
+		assert!(shm_path.exists());
+
+		let batch = start_stuck_batch(&store, &["key"]).await;
+		let lazy_removals = Arc::clone(&store.inner.lazy_removals);
+		let conn_weak = Arc::downgrade(&store.inner.connection);
+		drop(store);
+
+		assert_eq!(conn_weak.strong_count(), 0);
+		assert!(db_path.exists());
+		assert!(!wal_path.exists());
+		assert!(!shm_path.exists());
+
+		drop(batch);
+		wait_until("the stuck batch exits", || lazy_removals.lock().unwrap().is_none());
+	}
+
+	#[tokio::test]
+	async fn dropping_the_store_waits_for_lazy_batch_in_transaction_before_closing_wal() {
+		let store = new_store();
+		store.keep_data_dir_on_drop();
+		let data_dir = store.get_data_dir();
+		let _cleanup = TempDirGuard(data_dir.clone());
+		write(&store, "key", 1).await;
+
+		let db_path = data_dir.join(DEFAULT_SQLITE_DB_FILE_NAME);
+		let wal_path = data_dir.join(format!("{DEFAULT_SQLITE_DB_FILE_NAME}-wal"));
+		let shm_path = data_dir.join(format!("{DEFAULT_SQLITE_DB_FILE_NAME}-shm"));
+		assert!(wal_path.exists());
+		assert!(shm_path.exists());
+
+		let competing_connection = Connection::open(&db_path).unwrap();
+		competing_connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+		remove_lazily(&store, "key").await;
+		wait_until("the lazy batch holds the gate and connection", || {
+			store.inner.lazy_connection_gate.try_lock().is_err()
+				&& store.inner.connection.try_lock().is_err()
+		});
+		assert_eq!(Arc::strong_count(&store.inner.connection), 2);
+
+		let conn_weak = Arc::downgrade(&store.inner.connection);
+		let (dropped_tx, dropped_rx) = mpsc::channel();
+		std::thread::spawn(move || {
+			drop(store);
+			dropped_tx.send(()).unwrap();
+		});
+		assert_eq!(
+			dropped_rx.recv_timeout(Duration::from_millis(100)),
+			Err(mpsc::RecvTimeoutError::Timeout)
+		);
+
+		drop(competing_connection);
+		dropped_rx.recv_timeout(DEADLINE).unwrap();
+
+		assert_eq!(conn_weak.strong_count(), 0);
+		assert!(db_path.exists());
+		assert!(!wal_path.exists());
+		assert!(!shm_path.exists());
 	}
 
 	/// Lets LDK's synchronous persister use the store.

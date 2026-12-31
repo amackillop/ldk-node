@@ -190,6 +190,7 @@ pub(crate) enum StopTaskWake {
 pub(crate) struct FailStopCell {
 	cause: OnceLock<FailStop>,
 	handler: Option<FailStopHandler>,
+	wake_decision: OnceLock<StopTaskWake>,
 	wake: SyncSender<StopTaskWake>,
 	#[cfg(test)]
 	pub(crate) hooks: TestHooks,
@@ -242,6 +243,7 @@ impl FailStopCell {
 		let cell = Self {
 			cause: OnceLock::new(),
 			handler,
+			wake_decision: OnceLock::new(),
 			wake,
 			#[cfg(test)]
 			hooks: TestHooks::default(),
@@ -249,10 +251,14 @@ impl FailStopCell {
 		(Arc::new(cell), woken)
 	}
 
-	/// Lets the stop task exit unless the cause is already set, so that a healthy node's drop
-	/// releases what the task holds. A wake already sent is kept, as the channel holds one.
-	pub(crate) fn retire(&self) {
+	/// Retires the stop task if no fail-stop wake claimed the single wake slot. Returns `true`
+	/// when retirement won the slot, so the task will exit without running the stop sequence.
+	pub(crate) fn retire(&self) -> bool {
+		if self.wake_decision.set(StopTaskWake::Retired).is_err() {
+			return false;
+		}
 		let _ = self.wake.try_send(StopTaskWake::Retired);
+		true
 	}
 
 	pub(crate) fn get(&self) -> Option<&FailStop> {
@@ -304,8 +310,10 @@ impl FailStopCell {
 		if let (Some(handler), Some(stop)) = (&self.handler, self.cause.get()) {
 			let _ = catch_unwind(AssertUnwindSafe(|| (handler.0)(stop)));
 		}
-		match self.wake.try_send(StopTaskWake::FailStopped) {
-			Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {},
+		if self.wake_decision.set(StopTaskWake::FailStopped).is_ok() {
+			match self.wake.try_send(StopTaskWake::FailStopped) {
+				Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {},
+			}
 		}
 	}
 }
@@ -458,5 +466,22 @@ mod tests {
 		};
 		let source = std::error::Error::source(&stop).map(|s| s.to_string());
 		assert_eq!(source, Some(FailStopCause::Cancelled.to_string()));
+	}
+
+	#[test]
+	fn retire_and_set_arbitrate_the_single_wake_slot() {
+		let (cell, woken) = FailStopCell::new(None);
+		assert!(cell.retire());
+		assert_eq!(woken.try_recv(), Ok(StopTaskWake::Retired));
+		assert!(!cell.retire());
+		drop(cell.arm(FailStopOperation::PaymentFailedWrite, ID));
+		assert!(woken.try_recv().is_err());
+
+		let (cell, woken) = FailStopCell::new(None);
+		drop(cell.arm(FailStopOperation::PaymentFailedWrite, ID));
+		assert_eq!(woken.try_recv(), Ok(StopTaskWake::FailStopped));
+		// Even after the receiver drained the one-slot channel, retirement must not claim it.
+		assert!(!cell.retire());
+		assert!(woken.try_recv().is_err());
 	}
 }

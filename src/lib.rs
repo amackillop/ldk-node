@@ -334,6 +334,7 @@ pub struct Node {
 	lnurl_auth: Arc<LnurlAuth>,
 	is_running: Arc<RwLock<bool>>,
 	fail_stop: Arc<FailStopCell>,
+	fail_stop_task: Option<std::thread::JoinHandle<()>>,
 	run_state: Arc<RunStateCell>,
 	node_metrics: Arc<PersistedNodeMetrics>,
 	om_mailbox: Option<Arc<OnionMessageMailbox>>,
@@ -4130,7 +4131,13 @@ impl Drop for Node {
 		if self.fail_stop.is_set() {
 			return;
 		}
-		self.fail_stop.retire();
+		if self.fail_stop.retire() {
+			if let Some(handle) = self.fail_stop_task.take() {
+				if handle.thread().id() != std::thread::current().id() {
+					let _ = handle.join();
+				}
+			}
+		}
 	}
 }
 
@@ -4190,7 +4197,7 @@ impl StopSequence {
 pub(crate) fn spawn_fail_stop_task(
 	woken: std::sync::mpsc::Receiver<fail_stop::StopTaskWake>, cell: std::sync::Weak<FailStopCell>,
 	is_running: Arc<RwLock<bool>>, run_state: Arc<RunStateCell>, sequence: StopSequence,
-) -> std::io::Result<()> {
+) -> std::io::Result<std::thread::JoinHandle<()>> {
 	std::thread::Builder::new().name("ldk-node-fail-stop".to_string()).spawn(move || {
 		if woken.recv() != Ok(fail_stop::StopTaskWake::FailStopped) {
 			return;
@@ -4228,8 +4235,7 @@ pub(crate) fn spawn_fail_stop_task(
 		{
 			let _ = stopped.send(());
 		}
-	})?;
-	Ok(())
+	})
 }
 
 /// The best known block as identified by its hash and height.
@@ -4991,8 +4997,60 @@ pub(crate) mod fail_stop_tests {
 		// An owner of the cell besides the node, so only the retirement ends the task's wait.
 		let cell = Arc::clone(&node.fail_stop);
 		drop(node);
-		wait_until("the stop task releases the peer manager", || peer_manager.strong_count() == 0);
+		assert_eq!(peer_manager.strong_count(), 0);
 		drop(cell);
+	}
+
+	#[cfg(feature = "storage-sqlite")]
+	#[test]
+	fn a_clean_stop_and_drop_checkpoints_sqlite_wal_before_returning() {
+		let data_dir = crate::io::test_utils::random_storage_path();
+		let _cleanup = crate::io::sqlite_store::TempDirGuard(data_dir.clone());
+		let db_name = crate::io::sqlite_store::SQLITE_DB_FILE_NAME;
+		let table_name = crate::io::sqlite_store::KV_TABLE_NAME;
+		let store = crate::io::sqlite_store::SqliteStore::new(
+			data_dir.clone(),
+			Some(db_name.to_string()),
+			Some(table_name.to_string()),
+		)
+		.unwrap();
+		store.keep_data_dir_on_drop();
+
+		let mut config = Config::default();
+		config.network = bitcoin::Network::Testnet;
+		config.listening_addresses = None;
+		let mut builder = NodeBuilder::from_config(config);
+		builder.set_chain_source_esplora(fake_esplora(), None);
+		builder.set_log_facade_logger();
+		let entropy = NodeEntropy::from_seed_bytes([166; 64]);
+		let node = builder.build_with_store(entropy, store).unwrap();
+
+		node.start().unwrap();
+		let _ = invoice_from(&node);
+
+		let db_path = data_dir.join(db_name);
+		let wal_path = data_dir.join(format!("{db_name}-wal"));
+		let shm_path = data_dir.join(format!("{db_name}-shm"));
+		assert!(db_path.exists());
+		assert!(wal_path.exists());
+		assert!(shm_path.exists());
+
+		node.stop().unwrap();
+		let peer_manager: Weak<PeerManager> = Arc::downgrade(&node.peer_manager);
+		let kv_store: Weak<DynStore> = Arc::downgrade(&node.kv_store);
+		drop(node);
+
+		assert_eq!(peer_manager.strong_count(), 0);
+		assert_eq!(kv_store.strong_count(), 0);
+		assert!(db_path.exists());
+		assert!(!wal_path.exists());
+		assert!(!shm_path.exists());
+
+		let conn = sqlite_thin::Connection::open(&db_path).unwrap();
+		let row_count: i64 = conn
+			.query_row(&format!("SELECT COUNT(*) FROM {table_name}"), [], |r| r.get(0))
+			.unwrap();
+		assert!(row_count > 0);
 	}
 
 	#[test]
