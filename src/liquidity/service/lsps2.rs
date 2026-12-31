@@ -1885,7 +1885,7 @@ impl From<FundingContributionError> for SpliceStartError {
 
 /// The liquidity provided for a buy forwarding `amt_to_forward_msat`: the amount plus the
 /// over-provisioning, in satoshis.
-fn jit_liquidity_sats(amt_to_forward_msat: u64, over_provisioning_ppm: u32) -> u64 {
+pub(super) fn jit_liquidity_sats(amt_to_forward_msat: u64, over_provisioning_ppm: u32) -> u64 {
 	let over_provisioning_msat =
 		amt_to_forward_msat.saturating_mul(over_provisioning_ppm as u64) / 1_000_000;
 	amt_to_forward_msat.saturating_add(over_provisioning_msat) / 1000
