@@ -24,7 +24,7 @@ pub use planner::{CloseBumpConfig, CloseBumpFundingNeeded};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bdk_wallet::KeychainKind;
@@ -172,16 +172,16 @@ fn is_wallet_outpoint(wallet: &bdk_wallet::Wallet, outpoint: OutPoint) -> bool {
 pub(crate) struct BumpBroadcaster<B = Arc<Broadcaster>> {
 	inner: B,
 	wallet: Arc<Wallet>,
-	bump_broadcasts: AtomicU64,
+	bump_broadcasts: AtomicUsize,
 }
 
 impl<B> BumpBroadcaster<B> {
 	pub(crate) fn new(inner: B, wallet: Arc<Wallet>) -> Self {
-		Self { inner, wallet, bump_broadcasts: AtomicU64::new(0) }
+		Self { inner, wallet, bump_broadcasts: AtomicUsize::new(0) }
 	}
 
 	/// Number of broadcast calls carrying an `AnchorBump` or `Claim` transaction.
-	pub(crate) fn bump_broadcast_count(&self) -> u64 {
+	pub(crate) fn bump_broadcast_count(&self) -> usize {
 		self.bump_broadcasts.load(Ordering::SeqCst)
 	}
 }
