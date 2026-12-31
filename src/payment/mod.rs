@@ -40,7 +40,10 @@ pub use inbound_hash_index::{InboundPaymentBatchItem, InboundPaymentLookup};
 pub(crate) use metadata::PaymentMetadata;
 pub use onchain::{
 	DirectBumpOutcome, OnchainOperationId, OnchainPayment, OnchainSendEstimate, OnchainTxStatus,
-	PreparedBroadcastOutcome, PreparedOnchainTx, SpliceBumpOutcome, UnspentOutput, WalletTxDelta,
+	PreparedBroadcastOutcome, PreparedOnchainTx, SpliceBumpOutcome, SplitSkipReason,
+	SplitUtxosOutcome, SplitUtxosPolicy, UnspentOutput, WalletTxDelta,
+	MAX_ALLOWED_SPLIT_FEE_RATE_SAT_PER_VB, MAX_SPLIT_OUTPUT_COUNT, MIN_SPLIT_OUTPUT_COUNT,
+	MIN_SPLIT_OUTPUT_SATS,
 };
 pub use spontaneous::SpontaneousPayment;
 pub use store::{

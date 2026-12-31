@@ -17,6 +17,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock};
 
+use bitcoin::Txid;
 use lightning::io;
 use lightning::ln::channelmanager::PaymentId;
 
@@ -54,6 +55,10 @@ pub enum FailStopOperation {
 	ReserveWrite,
 	/// The write that records as failed an attempt LDK refused at its hand-off.
 	RollbackWrite,
+	/// The write of the wallet's tracked self-split state before persisting the split transaction.
+	SelfSplitRecordWrite,
+	/// The write of the wallet's BDK change set for a self-split transaction.
+	SelfSplitWalletWrite,
 	/// A removal's write of a send's tombstone.
 	TombstoneWrite,
 	/// The write of the wallet's pending changes before an owner change reads the depths they
@@ -68,6 +73,8 @@ pub enum FailStopRecord {
 	InputOwners,
 	/// The record of the payment with this ID.
 	Payment(PaymentId),
+	/// The tracked self-split transaction with this ID.
+	SelfSplit(Txid),
 	/// The on-chain wallet's persisted state, its output locks included.
 	Wallet,
 }
@@ -113,6 +120,8 @@ impl fmt::Display for FailStopOperation {
 			Self::RepairWrite => "payment repair write",
 			Self::ReserveWrite => "reservation write",
 			Self::RollbackWrite => "rollback write",
+			Self::SelfSplitRecordWrite => "self-split record write",
+			Self::SelfSplitWalletWrite => "self-split wallet write",
 			Self::TombstoneWrite => "tombstone write",
 			Self::WalletFlush => "wallet flush",
 		};
@@ -125,6 +134,7 @@ impl fmt::Display for FailStopRecord {
 		match self {
 			Self::InputOwners => f.write_str("the wallet's input owners"),
 			Self::Payment(payment_id) => write!(f, "payment {}", payment_id),
+			Self::SelfSplit(txid) => write!(f, "self-split transaction {}", txid),
 			Self::Wallet => f.write_str("the on-chain wallet"),
 		}
 	}

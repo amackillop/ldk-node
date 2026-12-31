@@ -10,7 +10,7 @@ use std::future::Future;
 use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bdk_chain::spk_client::{FullScanRequest, SyncRequest};
 use bdk_chain::{ChainPosition, Merge, TxUpdate};
@@ -69,12 +69,12 @@ use crate::data_store::DataStoreReadError;
 use crate::data_store::{KeepAllEntries, KeepLeastRecentlyUsed};
 use crate::data_store::{StorableObject, UpdatableObject};
 use crate::event::{Event, EventQueue, OnchainSyncedTx, SpliceDiscardReason};
-use crate::fail_stop::{FailStopCell, FailStopOperation};
+use crate::fail_stop::{FailStopCell, FailStopOperation, FailStopRecord};
 use crate::fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator};
 use crate::fee_tiers::MIN_ONCHAIN_FEERATE_SAT_PER_KWU;
 use crate::liquidity::service::reservations::{
-	buffered_fee_rate_sat_per_kwu, BuyFundingKind, BuyReservations, ConfirmedCoin,
-	FundingCoinsSnapshot, FundingTransition,
+	buffered_fee_rate_sat_per_kwu, AdmissionPolicy, BuyFundingKind, BuyReservations, ConfirmedCoin,
+	FundingCoinsSnapshot, FundingTransition, ReconcileContext,
 };
 use crate::logger::{log_debug, log_error, log_info, log_trace, log_warn, LdkLogger, Logger};
 use crate::payment::store::{Channel, ConfirmationStatus, PaymentDetailsUpdate};
@@ -204,6 +204,7 @@ pub(crate) mod payment_tracker;
 pub(crate) mod persist;
 pub(crate) mod prepared_tx;
 pub(crate) mod provenance;
+pub(crate) mod self_split;
 pub(crate) mod ser;
 #[cfg(feature = "chain-esplora")]
 pub(crate) mod static_remote_sweep;
@@ -271,6 +272,13 @@ impl AddressPool {
 	}
 }
 
+enum PendingSelfSplitStatus {
+	Confirmed,
+	ConfirmedConflict,
+	AbsentFromGraph,
+	UnconfirmedInGraph(Transaction),
+}
+
 enum PreparedTxApplyPlan<'a> {
 	AlreadyResolved,
 	ApplyUnconfirmed {
@@ -326,6 +334,7 @@ pub(crate) struct Wallet {
 	input_owners: OwnersState,
 	// Lock order: persister -> buy_reservations -> channel_liveness -> inner -> leaf mutexes.
 	buy_reservations: Arc<Mutex<BuyReservations>>,
+	self_split_state: Mutex<self_split::SelfSplitState>,
 	pending_bump_syncs: Mutex<VecDeque<UnfinishedSync>>,
 	pending_bump_facts: Mutex<VecDeque<ChannelTxFacts>>,
 	in_flight_bump_inputs: Mutex<HashMap<OutPoint, usize>>,
@@ -354,7 +363,7 @@ impl Wallet {
 		payment_store: Arc<PaymentStore>, runtime: Arc<Runtime>, config: Arc<Config>,
 		logger: Arc<Logger>, payment_tracker: Arc<OnchainPaymentTracker>,
 		channel_tx_facts_store: Arc<ChannelTxFactsStore>, unreported_rounds: HashSet<Txid>,
-		input_owners: OwnersState,
+		input_owners: OwnersState, self_split_state: self_split::SelfSplitState,
 	) -> Self {
 		let address_pool = Mutex::new(AddressPool::new(persisted_pool_indices, &wallet, &logger));
 		let unreported_rounds = Mutex::new(unreported_rounds);
@@ -382,6 +391,7 @@ impl Wallet {
 			unreported_rounds,
 			input_owners,
 			buy_reservations: Arc::new(Mutex::new(BuyReservations::new())),
+			self_split_state: Mutex::new(self_split_state),
 			pending_bump_syncs: Mutex::new(VecDeque::new()),
 			pending_bump_facts: Mutex::new(VecDeque::new()),
 			in_flight_bump_inputs: Mutex::new(HashMap::new()),
@@ -1071,6 +1081,13 @@ impl Wallet {
 			})?;
 			self.wake_retirement();
 		}
+		if self.self_split_state.lock().expect("lock").pending.is_some()
+			&& self.input_owners.fail_stop().admit().is_ok()
+		{
+			if let Err(e) = self.reconcile_self_split_with_persister(locked_persister).await {
+				log_error!(self.logger, "Failed to reconcile pending self-split after sync: {}", e);
+			}
+		}
 		Ok(())
 	}
 
@@ -1127,6 +1144,13 @@ impl Wallet {
 					}
 				}
 				sends.push((txid, pending.conflicting_txids.clone()));
+			}
+		}
+		if let Some(split_txid) =
+			self.self_split_state.lock().expect("lock").pending.as_ref().map(|p| p.txid)
+		{
+			if !sends.iter().any(|(txid, _)| *txid == split_txid) {
+				sends.push((split_txid, Vec::new()));
 			}
 		}
 		Ok(sends)
@@ -2667,68 +2691,17 @@ impl Wallet {
 			let reserved = self.reserved_bump_inputs(&open_claims, &locked_wallet);
 			let unreported: HashSet<OutPoint> =
 				self.unreported_round_outputs(&locked_wallet).into_iter().collect();
-			let tip_height = locked_wallet.latest_checkpoint().height();
-			let mut summary = FundingCoinsSummary::default();
-			let mut confirmed_unlocked = Vec::new();
-			for utxo in locked_wallet.list_unspent() {
-				if locked_wallet.is_outpoint_locked(utxo.outpoint)
-					|| reserved.contains(&utxo.outpoint)
-					|| unreported.contains(&utxo.outpoint)
-				{
-					continue;
-				}
-				let value_sats = utxo.txout.value.to_sat();
-				if utxo.chain_position.is_confirmed() {
-					let is_immature = utxo
-						.chain_position
-						.confirmation_height_upper_bound()
-						.is_some_and(|confirmation_height| {
-							locked_wallet.tx_details(utxo.outpoint.txid).is_some_and(|details| {
-								details.tx.is_coinbase()
-									&& tip_height.saturating_sub(confirmation_height) + 1
-										< COINBASE_MATURITY
-							})
-						});
-					if is_immature {
-						continue;
-					}
-					let spliceable = locked_wallet
-						.tx_graph()
-						.get_tx(utxo.outpoint.txid)
-						.is_some_and(|prevtx| fits_tx_add_input(&prevtx));
-					summary.confirmed_unlocked_sats =
-						summary.confirmed_unlocked_sats.saturating_add(value_sats);
-					summary.confirmed_unlocked_count += 1;
-					summary.confirmed_unlocked_largest_sats =
-						summary.confirmed_unlocked_largest_sats.max(value_sats);
-					confirmed_unlocked.push(ConfirmedCoin {
-						outpoint: utxo.outpoint,
-						value_sats,
-						spliceable,
-					});
-				} else if utxo.keychain == KeychainKind::Internal {
-					summary.unconfirmed_change_sats =
-						summary.unconfirmed_change_sats.saturating_add(value_sats);
-				}
-			}
+			let pending_split_inputs = self.pending_self_split_inputs();
+			let snapshot = Self::collect_funding_coins_snapshot(
+				&locked_wallet,
+				&reserved,
+				&unreported,
+				&pending_split_inputs,
+			);
 			let bdk_locked_outpoints: HashSet<OutPoint> =
 				locked_wallet.list_locked_outpoints().collect();
-			let mut bdk_spent_outpoints = HashSet::new();
-			for op in buy_res.all_funding_inputs() {
-				let spent = locked_wallet
-					.tx_graph()
-					.outspends(op)
-					.iter()
-					.any(|sp| locked_wallet.get_tx(*sp).is_some());
-				if spent {
-					bdk_spent_outpoints.insert(op);
-				}
-			}
-			(
-				FundingCoinsSnapshot::new(summary, confirmed_unlocked),
-				bdk_locked_outpoints,
-				bdk_spent_outpoints,
-			)
+			let bdk_spent_outpoints = Self::bdk_funding_spent_outpoints(&locked_wallet, &buy_res);
+			(snapshot, bdk_locked_outpoints, bdk_spent_outpoints)
 		};
 		Ok(f(&mut buy_res, &snapshot, &bdk_locked_outpoints, &bdk_spent_outpoints))
 	}
@@ -2799,6 +2772,7 @@ impl Wallet {
 			let mut locked_wallet = self.inner.lock().expect("lock");
 			let reserved = self.reserved_bump_inputs(&open_claims, &locked_wallet);
 			let unreported = self.unreported_round_outputs(&locked_wallet);
+			let pending_split_inputs = self.pending_self_split_inputs();
 
 			let mut psbt = if let Some(buy) = for_lsps2_buy {
 				let buy_res = buy_res.as_mut().expect("locked above");
@@ -2825,6 +2799,7 @@ impl Wallet {
 				unreported
 					.into_iter()
 					.chain(reserved)
+					.chain(pending_split_inputs)
 					.chain(other_reserved)
 					.chain(oversized)
 					.for_each(|outpoint| {
@@ -2837,9 +2812,11 @@ impl Wallet {
 					.add_recipient(output_script, amount)
 					.fee_rate(fee_rate)
 					.nlocktime(locktime);
-				unreported.into_iter().chain(reserved).for_each(|outpoint| {
-					tx_builder.add_unspendable(outpoint);
-				});
+				unreported.into_iter().chain(reserved).chain(pending_split_inputs).for_each(
+					|outpoint| {
+						tx_builder.add_unspendable(outpoint);
+					},
+				);
 				tx_builder.finish()
 			}
 			.map_err(|err| {
@@ -3337,10 +3314,13 @@ impl Wallet {
 	/// coins reserved for close bumps) and unlocked unconfirmed internal change.
 	pub(crate) fn funding_coins_summary(&self) -> FundingCoinsSummary {
 		let locked_wallet = self.inner.lock().expect("lock");
+		let pending_split_inputs = self.pending_self_split_inputs();
 		let tip_height = locked_wallet.latest_checkpoint().height();
 		let mut summary = FundingCoinsSummary::default();
 		for utxo in locked_wallet.list_unspent() {
-			if locked_wallet.is_outpoint_locked(utxo.outpoint) {
+			if locked_wallet.is_outpoint_locked(utxo.outpoint)
+				|| pending_split_inputs.contains(&utxo.outpoint)
+			{
 				continue;
 			}
 			let value_sats = utxo.txout.value.to_sat();
@@ -3369,6 +3349,895 @@ impl Wallet {
 			}
 		}
 		summary
+	}
+
+	fn collect_funding_coins_snapshot(
+		locked_wallet: &bdk_wallet::Wallet, reserved: &HashSet<OutPoint>,
+		unreported: &HashSet<OutPoint>, pending_split_inputs: &HashSet<OutPoint>,
+	) -> FundingCoinsSnapshot {
+		let tip_height = locked_wallet.latest_checkpoint().height();
+		let mut summary = FundingCoinsSummary::default();
+		let mut confirmed_unlocked = Vec::new();
+		for utxo in locked_wallet.list_unspent() {
+			if locked_wallet.is_outpoint_locked(utxo.outpoint)
+				|| reserved.contains(&utxo.outpoint)
+				|| unreported.contains(&utxo.outpoint)
+				|| pending_split_inputs.contains(&utxo.outpoint)
+			{
+				continue;
+			}
+			let value_sats = utxo.txout.value.to_sat();
+			if utxo.chain_position.is_confirmed() {
+				let is_immature = utxo
+					.chain_position
+					.confirmation_height_upper_bound()
+					.is_some_and(|confirmation_height| {
+						locked_wallet.tx_details(utxo.outpoint.txid).is_some_and(|details| {
+							details.tx.is_coinbase()
+								&& tip_height.saturating_sub(confirmation_height) + 1
+									< COINBASE_MATURITY
+						})
+					});
+				if is_immature {
+					continue;
+				}
+				let spliceable = locked_wallet
+					.tx_graph()
+					.get_tx(utxo.outpoint.txid)
+					.is_some_and(|prevtx| fits_tx_add_input(&prevtx));
+				summary.confirmed_unlocked_sats =
+					summary.confirmed_unlocked_sats.saturating_add(value_sats);
+				summary.confirmed_unlocked_count += 1;
+				summary.confirmed_unlocked_largest_sats =
+					summary.confirmed_unlocked_largest_sats.max(value_sats);
+				confirmed_unlocked.push(ConfirmedCoin {
+					outpoint: utxo.outpoint,
+					value_sats,
+					spliceable,
+				});
+			} else if utxo.keychain == KeychainKind::Internal {
+				summary.unconfirmed_change_sats =
+					summary.unconfirmed_change_sats.saturating_add(value_sats);
+			}
+		}
+		FundingCoinsSnapshot::new(summary, confirmed_unlocked)
+	}
+
+	fn bdk_funding_spent_outpoints(
+		locked_wallet: &bdk_wallet::Wallet, buy_res: &BuyReservations,
+	) -> HashSet<OutPoint> {
+		let mut bdk_spent = HashSet::new();
+		for op in buy_res.all_funding_inputs() {
+			let spent = locked_wallet
+				.tx_graph()
+				.outspends(op)
+				.iter()
+				.any(|sp| locked_wallet.get_tx(*sp).is_some());
+			if spent {
+				bdk_spent.insert(op);
+			}
+		}
+		bdk_spent
+	}
+
+	fn pending_self_split_inputs(&self) -> HashSet<OutPoint> {
+		self.self_split_state
+			.lock()
+			.expect("lock")
+			.pending
+			.as_ref()
+			.map(|p| p.inputs.iter().copied().collect())
+			.unwrap_or_default()
+	}
+
+	fn inspect_pending_self_split(
+		wallet: &bdk_wallet::Wallet, pending: &self_split::TrackedSelfSplit,
+	) -> PendingSelfSplitStatus {
+		if let Some(tx_node) = wallet.get_tx(pending.txid) {
+			if tx_node.chain_position.is_confirmed() {
+				return PendingSelfSplitStatus::Confirmed;
+			}
+		}
+		let confirmed_conflict = pending.inputs.iter().any(|op| {
+			wallet.tx_graph().outspends(*op).iter().any(|spender| {
+				*spender != pending.txid
+					&& wallet.get_tx(*spender).is_some_and(|t| t.chain_position.is_confirmed())
+			})
+		});
+		if confirmed_conflict {
+			return PendingSelfSplitStatus::ConfirmedConflict;
+		}
+		match wallet.tx_graph().get_tx(pending.txid) {
+			Some(tx) => PendingSelfSplitStatus::UnconfirmedInGraph(tx.as_ref().clone()),
+			None => PendingSelfSplitStatus::AbsentFromGraph,
+		}
+	}
+
+	pub(crate) async fn reconcile_self_split(&self) -> Result<(), Error> {
+		let mut locked_persister = self.persister.lock().await;
+		self.input_owners.fail_stop().admit()?;
+		self.reconcile_self_split_with_persister(&mut locked_persister).await
+	}
+
+	async fn reconcile_self_split_with_persister(
+		&self, locked_persister: &mut KVStoreWalletPersister,
+	) -> Result<(), Error> {
+		let now_unix_secs =
+			SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+		enum ReconcileAction {
+			None,
+			PersistCleared(self_split::SelfSplitState),
+			CheckPaymentAndRebroadcast {
+				txid: Txid,
+				tx: Transaction,
+				restored_change_set: Option<bdk_wallet::ChangeSet>,
+				rebroadcast_restored: bool,
+			},
+		}
+
+		let action = {
+			let mut locked_wallet = self.inner.lock().expect("lock");
+			let state = self.self_split_state.lock().expect("lock").clone();
+			match state.pending.as_ref() {
+				None => ReconcileAction::None,
+				Some(pending) => match Self::inspect_pending_self_split(&locked_wallet, pending) {
+					PendingSelfSplitStatus::Confirmed
+					| PendingSelfSplitStatus::ConfirmedConflict => {
+						let mut next = state;
+						next.clear_pending(false);
+						next.prune_recent_fees(now_unix_secs);
+						ReconcileAction::PersistCleared(next)
+					},
+					PendingSelfSplitStatus::AbsentFromGraph => {
+						let mut next = state;
+						next.clear_pending(true);
+						next.prune_recent_fees(now_unix_secs);
+						ReconcileAction::PersistCleared(next)
+					},
+					PendingSelfSplitStatus::UnconfirmedInGraph(tx) => {
+						let was_non_canonical = locked_wallet.get_tx(pending.txid).is_none();
+						let (restored_change_set, rebroadcast_restored) = if was_non_canonical {
+							Self::restore_evicted_sends(
+								&mut locked_wallet,
+								&[(pending.txid, Vec::new())],
+							);
+							let is_canonical = locked_wallet.get_tx(pending.txid).is_some();
+							let cs = locked_wallet.take_staged().filter(|cs| !cs.is_empty());
+							(cs, is_canonical)
+						} else {
+							(None, false)
+						};
+						ReconcileAction::CheckPaymentAndRebroadcast {
+							txid: pending.txid,
+							tx,
+							restored_change_set,
+							rebroadcast_restored,
+						}
+					},
+				},
+			}
+		};
+
+		match action {
+			ReconcileAction::None => Ok(()),
+			ReconcileAction::PersistCleared(next_state) => {
+				locked_persister.write_self_split_state(&next_state).await.map_err(|e| {
+					log_error!(self.logger, "Failed to persist cleared self-split state: {}", e);
+					Error::PersistenceFailed
+				})?;
+				*self.self_split_state.lock().expect("lock") = next_state;
+				Ok(())
+			},
+			ReconcileAction::CheckPaymentAndRebroadcast {
+				txid,
+				tx,
+				restored_change_set,
+				rebroadcast_restored,
+			} => {
+				if let Some(change_set) = restored_change_set {
+					locked_persister.persist_changeset(change_set).await.map_err(|e| {
+						log_error!(
+							self.logger,
+							"Failed to persist restored self-split {}: {}",
+							txid,
+							e
+						);
+						Error::PersistenceFailed
+					})?;
+				}
+				let payment_id = PaymentId(txid.to_byte_array());
+				let (has_payment, payment_corrupt) =
+					match self.payment_stores.payment_classified(&payment_id).await {
+						Ok(Some(_)) => (true, false),
+						Ok(None) => (false, false),
+						Err(DataStoreReadError::Corrupt) => {
+							log_error!(
+								self.logger,
+								"Corrupt payment record for pending self-split {}; skipping record rewrite",
+								txid
+							);
+							(true, true)
+						},
+						Err(DataStoreReadError::PersistenceFailed) => {
+							return Err(Error::PersistenceFailed);
+						},
+					};
+				let has_tracker = self.payment_stores.tracked_payment(&payment_id).await?.is_some();
+				let missing_records = !has_payment || !has_tracker;
+				if missing_records && !payment_corrupt {
+					self.record_wallet_tx(
+						txid,
+						&tx,
+						PaymentStatus::Pending,
+						ConfirmationStatus::Unconfirmed,
+					)
+					.await?;
+				}
+				if missing_records || rebroadcast_restored {
+					self.broadcaster.broadcast(tx);
+					log_info!(
+						self.logger,
+						"Reconciled and rebroadcast pending self-split {}",
+						txid
+					);
+				}
+				Ok(())
+			},
+		}
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn funding_coins_details(
+		&self, min_utxo_sats: Option<u64>, cur_anchor_reserve_sats: u64,
+		onchain_payment_fee_rate_sat_per_kwu: u64, now: Instant, now_unix_secs: u64,
+		live_paid_ids: &HashSet<u128>, snapshot_epoch: u64, policy: AdmissionPolicy,
+	) -> Result<self_split::FundingCoinsDetails, Error> {
+		let buy_res = self.buy_reservations.lock().expect("lock");
+		let open_claims = self.open_bump_claims_for_selection()?;
+		let (snapshot, bdk_locked, bdk_spent, tip_height, split_state_view) = {
+			let locked_wallet = self.inner.lock().expect("lock");
+			let reserved = self.reserved_bump_inputs(&open_claims, &locked_wallet);
+			let unreported: HashSet<OutPoint> =
+				self.unreported_round_outputs(&locked_wallet).into_iter().collect();
+			let split_state = self.self_split_state.lock().expect("lock").clone();
+			let (active_pending, absent_pending_txid) = match split_state.pending.as_ref() {
+				Some(p) => match Self::inspect_pending_self_split(&locked_wallet, p) {
+					PendingSelfSplitStatus::UnconfirmedInGraph(_) => (Some(p.clone()), None),
+					PendingSelfSplitStatus::AbsentFromGraph => (None, Some(p.txid)),
+					PendingSelfSplitStatus::Confirmed
+					| PendingSelfSplitStatus::ConfirmedConflict => (None, None),
+				},
+				None => (None, None),
+			};
+			let pending_split_inputs: HashSet<OutPoint> = active_pending
+				.as_ref()
+				.map(|p| p.inputs.iter().copied().collect())
+				.unwrap_or_default();
+
+			let tip_height = locked_wallet.latest_checkpoint().height();
+			let snapshot = Self::collect_funding_coins_snapshot(
+				&locked_wallet,
+				&reserved,
+				&unreported,
+				&pending_split_inputs,
+			);
+			let bdk_locked: HashSet<OutPoint> = locked_wallet.list_locked_outpoints().collect();
+			let bdk_spent = Self::bdk_funding_spent_outpoints(&locked_wallet, &buy_res);
+			let mut rolling_24h_fees = split_state.rolling_24h_fees_sats(now_unix_secs);
+			if let Some(absent_txid) = absent_pending_txid {
+				let mut adjusted = split_state;
+				adjusted.recent_24h_fees.retain(|e| e.txid != absent_txid);
+				rolling_24h_fees = adjusted.rolling_24h_fees_sats(now_unix_secs);
+			}
+			(snapshot, bdk_locked, bdk_spent, tip_height, (active_pending, rolling_24h_fees))
+		};
+
+		let view = buy_res.reconcile_view(ReconcileContext {
+			snapshot: &snapshot,
+			now,
+			live_paid_ids,
+			snapshot_epoch,
+			bdk_locked_outpoints: &bdk_locked,
+			bdk_spent_outpoints: &bdk_spent,
+			policy,
+		});
+		drop(buy_res);
+
+		let confirmed_unlocked_count_at_least_min = min_utxo_sats.map(|min| {
+			snapshot.confirmed_unlocked_desc.iter().filter(|c| c.value_sats >= min).count() as u32
+		});
+		let splittable_oversized_count = min_utxo_sats.map(|min| {
+			snapshot.confirmed_unlocked_desc.iter().filter(|c| c.value_sats > min).count() as u32
+		});
+		let (active_pending, rolling_24h_split_fees_sats) = split_state_view;
+		let (pending_self_split_txid, pending_self_split_age_blocks, pending_self_split_age_secs) =
+			match active_pending {
+				Some(p) => (
+					Some(p.txid),
+					Some(tip_height.saturating_sub(p.created_at_height)),
+					Some(now_unix_secs.saturating_sub(p.created_at_unix_secs)),
+				),
+				None => (None, None, None),
+			};
+
+		Ok(self_split::FundingCoinsDetails {
+			confirmed_unlocked_sats: snapshot.summary.confirmed_unlocked_sats,
+			confirmed_unlocked_count: snapshot.summary.confirmed_unlocked_count as u32,
+			confirmed_unlocked_largest_sats: snapshot.summary.confirmed_unlocked_largest_sats,
+			confirmed_unlocked_count_at_least_min,
+			splittable_oversized_count,
+			unconfirmed_change_sats: snapshot.summary.unconfirmed_change_sats,
+			total_anchor_channels_reserve_sats: cur_anchor_reserve_sats,
+			active_lsps2_buy_reservations_count: view.active_reservations.active_count(),
+			active_lsps2_buy_reservations_sats: view.active_reservations.active_outflow_sats(),
+			onchain_payment_fee_rate_sat_per_kwu,
+			pending_self_split_txid,
+			pending_self_split_age_blocks,
+			pending_self_split_age_secs,
+			rolling_24h_split_fees_sats,
+			oldest_signed_unnegotiated_splice_age_secs: view
+				.active_reservations
+				.oldest_signed_unnegotiated_splice_age_secs(now),
+		})
+	}
+
+	pub(crate) async fn split_utxos(
+		&self, policy: self_split::SplitUtxosPolicy, cur_anchor_reserve_sats: u64,
+		live_paid_ids: &HashSet<u128>, snapshot_epoch: u64, admission_policy: AdmissionPolicy,
+	) -> self_split::SplitUtxosCallResult {
+		if let Err(e) = self_split::validate_split_policy(&policy) {
+			return self_split::SplitUtxosCallResult::err(e);
+		}
+		if let Err(e) = self.input_owners.fail_stop().admit() {
+			return self_split::SplitUtxosCallResult::err(e);
+		}
+
+		let split_rate = self.fee_estimator.estimate_fee_rate(ConfirmationTarget::OnchainPayment);
+		let max_rate_kwu = policy.max_fee_rate_sat_per_vb.saturating_mul(250);
+		if split_rate.to_sat_per_kwu() > max_rate_kwu {
+			let confirmed_utxos_before =
+				self.funding_coins_summary().confirmed_unlocked_count as u32;
+			return self_split::SplitUtxosCallResult {
+				result: Ok(self_split::SplitUtxosOutcome::Skipped {
+					reason: self_split::SplitSkipReason::FeeRateExceedsCap,
+					confirmed_utxos_before,
+					detail: format!(
+						"onchain payment fee rate {} sat/kWu exceeds max_fee_rate_sat_per_vb {} ({} sat/kWu)",
+						split_rate.to_sat_per_kwu(),
+						policy.max_fee_rate_sat_per_vb,
+						max_rate_kwu
+					),
+				}),
+				to_fail_back: Vec::new(),
+			};
+		}
+
+		let urgent_rate = self.fee_estimator.estimate_fee_rate(ConfirmationTarget::Lightning(
+			lightning::chain::chaininterface::ConfirmationTarget::UrgentOnChainSweep,
+		));
+		let bump_rate = std::cmp::max(split_rate, urgent_rate);
+		let now = Instant::now();
+		let now_unix_secs =
+			SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+
+		let mut locked_persister = self.persister.lock().await;
+		if let Err(e) = self.input_owners.fail_stop().admit() {
+			return self_split::SplitUtxosCallResult::err(e);
+		}
+
+		struct ReadySplitTx {
+			tx: Transaction,
+			txid: Txid,
+			seen_at: u64,
+			events: Vec<WalletEvent>,
+			tip_height: u32,
+			change_set: bdk_wallet::ChangeSet,
+			previous_split_state: self_split::SelfSplitState,
+			next_split_state: self_split::SelfSplitState,
+			outputs_created: u32,
+			eligible_outputs_created: u32,
+			inputs_consumed: u32,
+			fee_sats: u64,
+			confirmed_utxos_before: u32,
+			used_last_coin_opt_in: bool,
+			to_fail_back: Vec<(PublicKey, u128)>,
+		}
+
+		enum SplitBuildStep {
+			EarlyReturn {
+				outcome: Result<self_split::SplitUtxosOutcome, Error>,
+				to_fail_back: Vec<(PublicKey, u128)>,
+				cleared_state: Option<self_split::SelfSplitState>,
+			},
+			ReadyToPersist(Box<ReadySplitTx>),
+		}
+
+		let step: SplitBuildStep = {
+			let mut buy_res = self.buy_reservations.lock().expect("lock");
+			let open_claims = match self.open_bump_claims_for_selection() {
+				Ok(claims) => claims,
+				Err(e) => return self_split::SplitUtxosCallResult::err(e),
+			};
+			let mut locked_wallet = self.inner.lock().expect("lock");
+			let reserved = self.reserved_bump_inputs(&open_claims, &locked_wallet);
+			let unreported: HashSet<OutPoint> =
+				self.unreported_round_outputs(&locked_wallet).into_iter().collect();
+
+			let previous_split_state = self.self_split_state.lock().expect("lock").clone();
+			let mut working_split_state = previous_split_state.clone();
+			let mut cleared_old_pending = false;
+			if let Some(pending) = working_split_state.pending.clone() {
+				match Self::inspect_pending_self_split(&locked_wallet, &pending) {
+					PendingSelfSplitStatus::Confirmed
+					| PendingSelfSplitStatus::ConfirmedConflict => {
+						working_split_state.clear_pending(false);
+						cleared_old_pending = true;
+					},
+					PendingSelfSplitStatus::AbsentFromGraph => {
+						working_split_state.clear_pending(true);
+						cleared_old_pending = true;
+					},
+					PendingSelfSplitStatus::UnconfirmedInGraph(_) => {
+						let pending_inputs: HashSet<OutPoint> =
+							pending.inputs.iter().copied().collect();
+						let snapshot = Self::collect_funding_coins_snapshot(
+							&locked_wallet,
+							&reserved,
+							&unreported,
+							&pending_inputs,
+						);
+						return self_split::SplitUtxosCallResult {
+							result: Ok(self_split::SplitUtxosOutcome::Skipped {
+								reason: self_split::SplitSkipReason::PendingSplitInFlight,
+								confirmed_utxos_before: snapshot.summary.confirmed_unlocked_count
+									as u32,
+								detail: format!("self-split {} is still unconfirmed", pending.txid),
+							}),
+							to_fail_back: Vec::new(),
+						};
+					},
+				}
+			}
+			working_split_state.prune_recent_fees(now_unix_secs);
+			let rolling_24h_used = working_split_state.rolling_24h_fees_sats(now_unix_secs);
+
+			let tip_height = locked_wallet.latest_checkpoint().height();
+			let empty_excluded = HashSet::new();
+			let snapshot = Self::collect_funding_coins_snapshot(
+				&locked_wallet,
+				&reserved,
+				&unreported,
+				&empty_excluded,
+			);
+			let confirmed_utxos_before = snapshot.summary.confirmed_unlocked_count as u32;
+
+			let bdk_locked: HashSet<OutPoint> = locked_wallet.list_locked_outpoints().collect();
+			let bdk_spent = Self::bdk_funding_spent_outpoints(&locked_wallet, &buy_res);
+
+			let ctx = ReconcileContext {
+				snapshot: &snapshot,
+				now,
+				live_paid_ids,
+				snapshot_epoch,
+				bdk_locked_outpoints: &bdk_locked,
+				bdk_spent_outpoints: &bdk_spent,
+				policy: admission_policy,
+			};
+			let (remaining_pool, funding_inputs, to_fail_back) = if policy.dry_run {
+				let view = buy_res.reconcile_view(ctx);
+				let funding_inputs: HashSet<OutPoint> =
+					view.active_reservations.all_funding_inputs().into_iter().collect();
+				(view.remaining_pool, funding_inputs, Vec::new())
+			} else {
+				let reconciled = buy_res.reconcile_mut(ctx);
+				let funding_inputs: HashSet<OutPoint> =
+					buy_res.all_funding_inputs().into_iter().collect();
+				(reconciled.remaining_pool, funding_inputs, reconciled.to_fail_back)
+			};
+			let unreserved: Vec<ConfirmedCoin> = remaining_pool
+				.into_iter()
+				.filter(|c| !funding_inputs.contains(&c.outpoint))
+				.collect();
+			let cleared_state_if_early =
+				(!policy.dry_run && cleared_old_pending).then(|| working_split_state.clone());
+
+			match self_split::plan_split_utxos(
+				&policy,
+				&unreserved,
+				cur_anchor_reserve_sats,
+				split_rate,
+				bump_rate,
+				rolling_24h_used,
+			) {
+				self_split::SplitPlanOutcome::Skipped { reason, detail } => {
+					SplitBuildStep::EarlyReturn {
+						outcome: Ok(self_split::SplitUtxosOutcome::Skipped {
+							reason,
+							confirmed_utxos_before,
+							detail,
+						}),
+						to_fail_back,
+						cleared_state: cleared_state_if_early,
+					}
+				},
+				self_split::SplitPlanOutcome::Plan(plan) if policy.dry_run => {
+					SplitBuildStep::EarlyReturn {
+						outcome: Ok(self_split::SplitUtxosOutcome::DryRunWouldBroadcast {
+							outputs_to_create: plan.outputs_to_create,
+							eligible_outputs_to_create: plan.eligible_outputs_to_create,
+							inputs_to_consume: plan.inputs.len() as u32,
+							estimated_fee_sats: plan.estimated_fee_sats,
+							fee_rate_sat_per_kwu: split_rate.to_sat_per_kwu(),
+							confirmed_utxos_before,
+							used_last_coin_opt_in: plan.used_last_coin_opt_in,
+						}),
+						to_fail_back,
+						cleared_state: None,
+					}
+				},
+				self_split::SplitPlanOutcome::Plan(plan) => {
+					let rollback_indices =
+						|wallet: &mut PersistedWallet<KVStoreWalletPersister>,
+						 recipient_indices: &[u32],
+						 change_indices: &[u32]| {
+							for &idx in recipient_indices.iter().chain(change_indices.iter()) {
+								wallet.unmark_used(KeychainKind::Internal, idx);
+							}
+						};
+
+					let mut recipient_indices = Vec::with_capacity(plan.actual_outputs as usize);
+					let mut recipient_scripts = Vec::with_capacity(plan.actual_outputs as usize);
+					for _ in 0..plan.actual_outputs {
+						let info = locked_wallet.next_unused_address(KeychainKind::Internal);
+						locked_wallet.mark_used(KeychainKind::Internal, info.index);
+						recipient_indices.push(info.index);
+						recipient_scripts.push(info.address.script_pubkey());
+					}
+
+					let selected_outpoints: Vec<OutPoint> =
+						plan.inputs.iter().map(|c| c.outpoint).collect();
+					let mut tx_builder = locked_wallet.build_tx();
+					tx_builder.manually_selected_only();
+					if let Err(err) = tx_builder.add_utxos(&selected_outpoints) {
+						rollback_indices(&mut locked_wallet, &recipient_indices, &[]);
+						log_error!(self.logger, "Failed to select split inputs: {}", err);
+						return self_split::SplitUtxosCallResult {
+							result: Err(Error::OnchainTxCreationFailed),
+							to_fail_back,
+						};
+					}
+					tx_builder.exclude_unconfirmed();
+					for spk in &recipient_scripts {
+						tx_builder
+							.add_recipient(spk.clone(), Amount::from_sat(policy.target_utxo_sats));
+					}
+					tx_builder
+						.fee_rate(split_rate)
+						.nlocktime(LockTime::from_height(tip_height).unwrap_or(LockTime::ZERO));
+
+					let mut psbt = match tx_builder.finish() {
+						Ok(psbt) => psbt,
+						Err(err) => {
+							rollback_indices(&mut locked_wallet, &recipient_indices, &[]);
+							log_error!(self.logger, "Failed to build self-split PSBT: {}", err);
+							return self_split::SplitUtxosCallResult {
+								result: Err(Error::from(err)),
+								to_fail_back,
+							};
+						},
+					};
+
+					let change_indices: Vec<u32> = psbt
+						.unsigned_tx
+						.output
+						.iter()
+						.filter_map(|txout| {
+							match locked_wallet.derivation_of_spk(txout.script_pubkey.clone()) {
+								Some((KeychainKind::Internal, idx))
+									if !recipient_indices.contains(&idx) =>
+								{
+									Some(idx)
+								},
+								_ => None,
+							}
+						})
+						.collect();
+
+					let actual_fee_sats = match locked_wallet.calculate_fee(&psbt.unsigned_tx) {
+						Ok(fee) => fee.to_sat(),
+						Err(err) => {
+							rollback_indices(
+								&mut locked_wallet,
+								&recipient_indices,
+								&change_indices,
+							);
+							log_error!(
+								self.logger,
+								"Failed to calculate self-split transaction fee: {}",
+								err
+							);
+							return self_split::SplitUtxosCallResult {
+								result: Err(Error::from(err)),
+								to_fail_back,
+							};
+						},
+					};
+
+					if actual_fee_sats > policy.max_total_fee_sats {
+						rollback_indices(&mut locked_wallet, &recipient_indices, &change_indices);
+						SplitBuildStep::EarlyReturn {
+							outcome: Ok(self_split::SplitUtxosOutcome::Skipped {
+								reason: self_split::SplitSkipReason::TotalFeeExceedsCap,
+								confirmed_utxos_before,
+								detail: format!(
+									"actual split fee {} sat exceeds max_total_fee_sats {} sat",
+									actual_fee_sats, policy.max_total_fee_sats
+								),
+							}),
+							to_fail_back,
+							cleared_state: cleared_state_if_early,
+						}
+					} else if rolling_24h_used.saturating_add(actual_fee_sats)
+						> policy.max_daily_fee_sats
+					{
+						rollback_indices(&mut locked_wallet, &recipient_indices, &change_indices);
+						SplitBuildStep::EarlyReturn {
+							outcome: Ok(self_split::SplitUtxosOutcome::Skipped {
+								reason: self_split::SplitSkipReason::DailyFeeBudgetExceeded,
+								confirmed_utxos_before,
+								detail: format!(
+									"rolling 24h split fees {} sat + actual fee {} sat exceed max_daily_fee_sats {} sat",
+									rolling_24h_used, actual_fee_sats, policy.max_daily_fee_sats
+								),
+							}),
+							to_fail_back,
+							cleared_state: cleared_state_if_early,
+						}
+					} else {
+						let actual_eligible_outputs = psbt
+							.unsigned_tx
+							.output
+							.iter()
+							.filter(|o| o.value.to_sat() >= policy.target_utxo_sats)
+							.count() as u32;
+						if actual_eligible_outputs <= selected_outpoints.len() as u32 {
+							rollback_indices(
+								&mut locked_wallet,
+								&recipient_indices,
+								&change_indices,
+							);
+							SplitBuildStep::EarlyReturn {
+								outcome: Ok(self_split::SplitUtxosOutcome::Skipped {
+									reason: self_split::SplitSkipReason::InsufficientOversizedCoins,
+									confirmed_utxos_before,
+									detail: format!(
+										"built split creates {} eligible outputs from {} inputs (no net expansion)",
+										actual_eligible_outputs,
+										selected_outpoints.len()
+									),
+								}),
+								to_fail_back,
+								cleared_state: cleared_state_if_early,
+							}
+						} else {
+							match locked_wallet.sign_with_signers(
+								&mut psbt,
+								&self.signers.each_ref(),
+								SignOptions::default(),
+							) {
+								Ok(true) => {},
+								Ok(false) => {
+									rollback_indices(
+										&mut locked_wallet,
+										&recipient_indices,
+										&change_indices,
+									);
+									return self_split::SplitUtxosCallResult {
+										result: Err(Error::OnchainTxSigningFailed),
+										to_fail_back,
+									};
+								},
+								Err(err) => {
+									rollback_indices(
+										&mut locked_wallet,
+										&recipient_indices,
+										&change_indices,
+									);
+									log_error!(
+										self.logger,
+										"Failed to sign self-split PSBT: {}",
+										err
+									);
+									return self_split::SplitUtxosCallResult {
+										result: Err(Error::from(err)),
+										to_fail_back,
+									};
+								},
+							}
+							let tx = match psbt.extract_tx() {
+								Ok(tx) => tx,
+								Err(err) => {
+									rollback_indices(
+										&mut locked_wallet,
+										&recipient_indices,
+										&change_indices,
+									);
+									log_error!(
+										self.logger,
+										"Failed to extract self-split transaction: {}",
+										err
+									);
+									return self_split::SplitUtxosCallResult {
+										result: Err(Error::from(err)),
+										to_fail_back,
+									};
+								},
+							};
+
+							let txid = tx.compute_txid();
+							let outputs_created = tx.output.len() as u32;
+							let seen_at = Self::next_seen_at(&locked_wallet, &tx);
+							let events =
+								locked_wallet.apply_unconfirmed_txs_events([(tx.clone(), seen_at)]);
+							let change_set = locked_wallet.take_staged().unwrap_or_default();
+							let tracked = self_split::TrackedSelfSplit {
+								txid,
+								inputs: selected_outpoints.clone(),
+								created_at_height: tip_height,
+								created_at_unix_secs: now_unix_secs,
+								output_count: outputs_created,
+								output_amount_sats: policy.target_utxo_sats,
+								fee_sats: actual_fee_sats,
+							};
+							working_split_state.record_pending(tracked, now_unix_secs);
+							*self.self_split_state.lock().expect("lock") =
+								working_split_state.clone();
+
+							if plan.used_last_coin_opt_in {
+								log_warn!(
+									self.logger,
+									"Self-split {} used allow_split_last_confirmed_coin; confirmed anchor reserve has a 1-block gap until confirmation",
+									txid
+								);
+							}
+
+							SplitBuildStep::ReadyToPersist(Box::new(ReadySplitTx {
+								tx,
+								txid,
+								seen_at,
+								events,
+								tip_height,
+								change_set,
+								previous_split_state,
+								next_split_state: working_split_state,
+								outputs_created,
+								eligible_outputs_created: actual_eligible_outputs,
+								inputs_consumed: selected_outpoints.len() as u32,
+								fee_sats: actual_fee_sats,
+								confirmed_utxos_before,
+								used_last_coin_opt_in: plan.used_last_coin_opt_in,
+								to_fail_back,
+							}))
+						}
+					}
+				},
+			}
+		};
+
+		match step {
+			SplitBuildStep::EarlyReturn { outcome, to_fail_back, cleared_state } => {
+				if let Some(next_state) = cleared_state {
+					if let Err(e) = locked_persister.write_self_split_state(&next_state).await {
+						log_error!(
+							self.logger,
+							"Failed to persist cleared self-split state: {}",
+							e
+						);
+					} else {
+						*self.self_split_state.lock().expect("lock") = next_state;
+					}
+				}
+				self_split::SplitUtxosCallResult { result: outcome, to_fail_back }
+			},
+			SplitBuildStep::ReadyToPersist(ready) => {
+				let ReadySplitTx {
+					tx,
+					txid,
+					seen_at,
+					events,
+					tip_height,
+					change_set,
+					previous_split_state,
+					next_split_state,
+					outputs_created,
+					eligible_outputs_created,
+					inputs_consumed,
+					fee_sats,
+					confirmed_utxos_before,
+					used_last_coin_opt_in,
+					to_fail_back,
+				} = *ready;
+				let armed = self.input_owners.fail_stop().arm_on(
+					FailStopOperation::SelfSplitRecordWrite,
+					FailStopRecord::SelfSplit(txid),
+				);
+				if let Err(e) =
+					armed.observe(locked_persister.write_self_split_state(&next_split_state).await)
+				{
+					log_error!(
+						self.logger,
+						"Failed to persist self-split state for {}: {}",
+						txid,
+						e
+					);
+					{
+						let mut locked_wallet = self.inner.lock().expect("lock");
+						locked_wallet.apply_evicted_txs([(txid, seen_at)]);
+						*self.self_split_state.lock().expect("lock") = previous_split_state;
+					}
+					return self_split::SplitUtxosCallResult {
+						result: Err(Error::FailStopped),
+						to_fail_back,
+					};
+				}
+
+				locked_persister.stage(change_set);
+				if let Err(e) = self
+					.persist_guarded(&mut locked_persister, FailStopOperation::SelfSplitWalletWrite)
+					.await
+				{
+					return self_split::SplitUtxosCallResult {
+						result: Err(Error::from(e)),
+						to_fail_back,
+					};
+				}
+
+				let (_, settled_ids) = match self.update_payment_store(events, tip_height).await {
+					Ok(res) => res,
+					Err(e) => {
+						log_error!(
+							self.logger,
+							"Failed to update payment store for persisted self-split {} (startup or next tip will recover and rebroadcast): {}",
+							txid,
+							e
+						);
+						return self_split::SplitUtxosCallResult {
+							result: Err(Error::PersistenceFailed),
+							to_fail_back,
+						};
+					},
+				};
+				for id in settled_ids {
+					self.remove_entry_of_settled_payment(id).await;
+				}
+				drop(locked_persister);
+
+				self.broadcaster.broadcast(tx);
+				log_info!(
+					self.logger,
+					"Broadcast self-split {} ({} inputs -> {} outputs, {} eligible, fee {} sat)",
+					txid,
+					inputs_consumed,
+					outputs_created,
+					eligible_outputs_created,
+					fee_sats
+				);
+
+				self_split::SplitUtxosCallResult {
+					result: Ok(self_split::SplitUtxosOutcome::Broadcast {
+						txid,
+						outputs_created,
+						eligible_outputs_created,
+						inputs_consumed,
+						fee_sats,
+						fee_rate_sat_per_kwu: split_rate.to_sat_per_kwu(),
+						confirmed_utxos_before,
+						used_last_coin_opt_in,
+					}),
+					to_fail_back,
+				}
+			},
+		}
 	}
 
 	fn build_drain_psbt(
@@ -4499,6 +5368,21 @@ impl Wallet {
 			Some(id) => format!("payment {} ({})", id, txid),
 			None => format!("transaction {}", txid),
 		};
+		if self
+			.self_split_state
+			.lock()
+			.expect("lock")
+			.pending
+			.as_ref()
+			.is_some_and(|p| p.txid == txid)
+		{
+			log_error!(
+				self.logger,
+				"Cannot RBF {}: tracked self-split transactions cannot be fee-bumped",
+				target_label,
+			);
+			return Err(Error::InvalidPaymentId);
+		}
 		// The transaction and whether the wallet owns every input it spends, read before the
 		// persister lock so what this node recorded about the transaction can be consulted
 		// without holding it. `list_output` rather than `get_utxo`, so an output this very
@@ -5115,6 +5999,7 @@ impl Wallet {
 			let open_claims = self.open_bump_claims_for_selection().map_err(|_| ())?;
 			let mut locked_wallet = self.inner.lock().expect("lock");
 			let reserved = self.reserved_bump_inputs(&open_claims, &locked_wallet);
+			let pending_split_inputs = self.pending_self_split_inputs();
 
 			debug_assert!(matches!(
 				locked_wallet.public_descriptor(KeychainKind::External),
@@ -5157,7 +6042,12 @@ impl Wallet {
 					locked_wallet.build_tx().coin_selection(LargestFirstCoinSelection);
 				tx_builder.only_witness_utxo();
 				tx_builder.unspendable(unannounceable);
-				for outpoint in reserved.into_iter().chain(other_reserved).chain(oversized) {
+				for outpoint in reserved
+					.into_iter()
+					.chain(pending_split_inputs)
+					.chain(other_reserved)
+					.chain(oversized)
+				{
 					tx_builder.add_unspendable(outpoint);
 				}
 				for input in &must_spend {
@@ -5180,7 +6070,7 @@ impl Wallet {
 				let mut tx_builder = locked_wallet.build_tx();
 				tx_builder.only_witness_utxo();
 				tx_builder.unspendable(unannounceable);
-				for outpoint in reserved {
+				for outpoint in reserved.into_iter().chain(pending_split_inputs) {
 					tx_builder.add_unspendable(outpoint);
 				}
 				for input in &must_spend {
@@ -7978,6 +8868,7 @@ mod tests {
 		let owners_store = input_owners::InputOwnersStore::new(Arc::clone(&store));
 		let locked: Vec<OutPoint> = bdk_wallet.list_locked_outpoints().collect();
 		let owners = owners_store.read(locked).await.unwrap();
+		let self_split_state = persist::read_self_split_state(&*store, &*logger).await.unwrap();
 
 		Arc::new(Wallet::new(
 			bdk_wallet,
@@ -7995,6 +8886,7 @@ mod tests {
 			channel_tx_facts_store,
 			unreported_rounds,
 			OwnersState::new(owners_store, owners, fail_stop),
+			self_split_state,
 		))
 	}
 
@@ -24198,6 +25090,1022 @@ mod tests {
 					.any(|utxo| utxo.outpoint.txid == prepared_txid),
 				"reloaded wallet lost change output of prepared tx {prepared_txid} (is_rbf={is_rbf})"
 			);
+		}
+	}
+
+	async fn fund_confirmed_coins(wallet: &Wallet, amounts: &[(u8, u64)]) -> Vec<OutPoint> {
+		let mut outpoints = Vec::with_capacity(amounts.len());
+		for (i, &(tag, value_sats)) in amounts.iter().enumerate() {
+			let addr =
+				wallet.inner.lock().unwrap().reveal_next_address(KeychainKind::External).address;
+			let tx = Transaction {
+				version: bitcoin::transaction::Version::TWO,
+				lock_time: LockTime::ZERO,
+				input: vec![bitcoin::TxIn {
+					previous_output: OutPoint::new(Txid::from_byte_array([tag; 32]), 0),
+					script_sig: ScriptBuf::new(),
+					sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+					witness: bitcoin::Witness::new(),
+				}],
+				output: vec![TxOut {
+					value: Amount::from_sat(value_sats),
+					script_pubkey: addr.script_pubkey(),
+				}],
+			};
+			let txid = tx.compute_txid();
+			insert_confirmed_tx(wallet, tx, 10 + i as u32);
+			outpoints.push(OutPoint::new(txid, 0));
+		}
+		let change_set = wallet.inner.lock().unwrap().take_staged().unwrap_or_default();
+		wallet.persister.lock().await.persist_changeset(change_set).await.unwrap();
+		outpoints
+	}
+
+	fn default_test_split_policy() -> self_split::SplitUtxosPolicy {
+		self_split::SplitUtxosPolicy {
+			min_utxo_count: 4,
+			target_utxo_count: 8,
+			target_utxo_sats: 500_000,
+			max_outputs: 8,
+			max_fee_rate_sat_per_vb: 25,
+			max_total_fee_sats: 50_000,
+			max_daily_fee_sats: 250_000,
+			allow_split_last_confirmed_coin: false,
+			dry_run: false,
+		}
+	}
+
+	#[tokio::test]
+	async fn split_utxos_uses_distinct_internal_addresses_refuses_rbf_and_records_untyped_payment()
+	{
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
+		let ops = fund_confirmed_coins(&wallet, &[(0xa1, 5_000_000), (0xa2, 100_000)]).await;
+
+		let split = wallet
+			.split_utxos(
+				default_test_split_policy(),
+				25_000,
+				&HashSet::new(),
+				0,
+				AdmissionPolicy::default(),
+			)
+			.await;
+		let outcome = split.result.unwrap();
+		assert!(split.to_fail_back.is_empty());
+
+		let (txid, fee_sats) = match outcome {
+			self_split::SplitUtxosOutcome::Broadcast {
+				txid,
+				outputs_created,
+				eligible_outputs_created,
+				inputs_consumed,
+				fee_sats,
+				used_last_coin_opt_in,
+				..
+			} => {
+				assert_eq!(inputs_consumed, 1);
+				assert!(eligible_outputs_created > inputs_consumed);
+				assert!(outputs_created >= eligible_outputs_created);
+				assert!(!used_last_coin_opt_in);
+				(txid, fee_sats)
+			},
+			other => panic!("expected Broadcast, got {:?}", other),
+		};
+
+		assert_eq!(next_broadcast_txid(&wallet).await, txid);
+
+		{
+			let locked = wallet.inner.lock().unwrap();
+			let tx = locked.tx_graph().get_tx(txid).expect("split tx in graph");
+			assert_eq!(tx.input.len(), 1);
+			assert_eq!(tx.input[0].previous_output, ops[0]);
+			let mut seen_scripts = HashSet::new();
+			let mut seen_indices = HashSet::new();
+			for txout in &tx.output {
+				assert!(
+					seen_scripts.insert(txout.script_pubkey.clone()),
+					"duplicate output script in self-split"
+				);
+				let (keychain, idx) = locked
+					.derivation_of_spk(txout.script_pubkey.clone())
+					.expect("split output must belong to wallet");
+				assert_eq!(keychain, KeychainKind::Internal);
+				assert!(seen_indices.insert(idx), "duplicate internal derivation index");
+			}
+			assert!(locked.get_utxo(ops[1]).is_some());
+		}
+
+		let payment_id = PaymentId(txid.to_byte_array());
+		let payment = wallet.payment_stores.payment(&payment_id).await.unwrap().unwrap();
+		assert!(matches!(
+			payment.kind,
+			PaymentKind::Onchain { txid: t, tx_type: None, .. } if t == txid
+		));
+		assert!(wallet.payment_stores.tracked_payment(&payment_id).await.unwrap().is_some());
+
+		assert_eq!(
+			wallet.validate_rbf_target(txid, Some(payment_id)).await,
+			Err(Error::InvalidPaymentId)
+		);
+
+		let second = wallet
+			.split_utxos(
+				default_test_split_policy(),
+				25_000,
+				&HashSet::new(),
+				0,
+				AdmissionPolicy::default(),
+			)
+			.await
+			.result
+			.unwrap();
+		assert!(matches!(
+			second,
+			self_split::SplitUtxosOutcome::Skipped {
+				reason: self_split::SplitSkipReason::PendingSplitInFlight,
+				..
+			}
+		));
+
+		let details = wallet
+			.funding_coins_details(
+				Some(500_000),
+				25_000,
+				1_000,
+				Instant::now(),
+				SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
+				&HashSet::new(),
+				0,
+				AdmissionPolicy::default(),
+			)
+			.unwrap();
+		assert_eq!(details.pending_self_split_txid, Some(txid));
+		assert_eq!(details.pending_self_split_age_blocks, Some(0));
+		assert_eq!(details.rolling_24h_split_fees_sats, fee_sats);
+		assert_eq!(details.confirmed_unlocked_count, 1);
+		assert_eq!(details.confirmed_unlocked_sats, 100_000);
+	}
+
+	#[tokio::test]
+	async fn split_utxos_rollback_unmarks_used_indices_and_keeps_staged_changeset() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
+		let _ops = fund_confirmed_coins(&wallet, &[(0xb3, 5_000_000), (0xb4, 100_000)]).await;
+
+		// Empty signers make PSBT build succeed and signing fail after marking indices used.
+		let (
+			bdk_wallet,
+			wallet_persister,
+			config,
+			logger,
+			broadcaster,
+			fee_estimator,
+			chain_source,
+			payment_store,
+			runtime,
+			payment_tracker,
+			channel_tx_facts_store,
+			owners_store,
+			owners,
+			fail_stop,
+		) = {
+			let logger = Arc::clone(&wallet.logger);
+			let config = Arc::clone(&wallet.config);
+			let mut persister =
+				KVStoreWalletPersister::new(Arc::clone(&store), Arc::clone(&logger));
+			let bdk_wallet = bdk_wallet::Wallet::load()
+				.check_network(config.network)
+				.load_wallet_async(&mut persister)
+				.await
+				.unwrap()
+				.unwrap();
+			let owners_store = input_owners::InputOwnersStore::new(Arc::clone(&store));
+			let owners = owners_store.read(Vec::new()).await.unwrap();
+			let payment_store = Arc::new(PaymentStore::new(
+				Vec::new(),
+				KeepLeastRecentlyUsed::new(std::num::NonZeroUsize::new(16).unwrap()),
+				crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+				crate::io::PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+				Arc::clone(&store),
+				Arc::clone(&logger),
+			));
+			let payment_tracker = Arc::new(OnchainPaymentTracker::new(
+				Vec::new(),
+				KeepAllEntries,
+				crate::io::ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+				crate::io::ONCHAIN_PAYMENT_TRACKER_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+				Arc::clone(&store),
+				Arc::clone(&logger),
+			));
+			(
+				bdk_wallet,
+				persister,
+				config,
+				logger,
+				Arc::clone(&wallet.broadcaster),
+				Arc::clone(&wallet.fee_estimator),
+				Arc::clone(&wallet.chain_source),
+				payment_store,
+				Arc::clone(&wallet.runtime),
+				payment_tracker,
+				Arc::clone(&wallet.channel_tx_facts_store),
+				owners_store,
+				owners,
+				FailStopCell::new(None).0,
+			)
+		};
+		let unsigned_wallet = Arc::new(Wallet::new(
+			bdk_wallet,
+			[SignersContainer::new(), SignersContainer::new()],
+			wallet_persister,
+			Vec::new(),
+			broadcaster,
+			fee_estimator,
+			chain_source,
+			payment_store,
+			runtime,
+			config,
+			logger,
+			payment_tracker,
+			channel_tx_facts_store,
+			HashSet::new(),
+			OwnersState::new(owners_store, owners, fail_stop),
+			self_split::SelfSplitState::default(),
+		));
+		unsigned_wallet.set_channel_liveness(TestLiveness::empty());
+
+		let internal_idx_before = {
+			let mut locked = unsigned_wallet.inner.lock().unwrap();
+			let _ = locked.reveal_next_address(KeychainKind::External);
+			assert!(locked.staged().is_some(), "expected staged changeset before split");
+			locked.next_unused_address(KeychainKind::Internal).index
+		};
+
+		let err = unsigned_wallet
+			.split_utxos(
+				default_test_split_policy(),
+				25_000,
+				&HashSet::new(),
+				0,
+				AdmissionPolicy::default(),
+			)
+			.await
+			.result
+			.unwrap_err();
+		assert_eq!(err, Error::OnchainTxSigningFailed);
+
+		let mut locked = unsigned_wallet.inner.lock().unwrap();
+		assert_eq!(
+			locked.next_unused_address(KeychainKind::Internal).index,
+			internal_idx_before,
+			"error rollback must unmark all allocated internal indices"
+		);
+		assert!(
+			locked.staged().is_some(),
+			"error rollback must not discard BDK's staged changeset"
+		);
+	}
+
+	#[tokio::test]
+	async fn split_utxos_excludes_buy_reservations_and_refuses_non_expanding_two_600k_coins() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
+		let ops = fund_confirmed_coins(&wallet, &[(0xc1, 5_000_000), (0xc2, 100_000)]).await;
+
+		let peer = PublicKey::from_secret_key(
+			&Secp256k1::new(),
+			&SecretKey::from_slice(&[7; 32]).unwrap(),
+		);
+		wallet
+			.with_buy_reservations_and_snapshot(|buy_res, snap, locked, spent| {
+				let ctx = ReconcileContext {
+					snapshot: snap,
+					now: Instant::now(),
+					live_paid_ids: &HashSet::new(),
+					snapshot_epoch: buy_res.promotion_epoch(),
+					bdk_locked_outpoints: locked,
+					bdk_spent_outpoints: spent,
+					policy: AdmissionPolicy::default(),
+				};
+				let admitted = buy_res.admit_buy(
+					ctx,
+					crate::liquidity::service::reservations::BuyAdmissionRequest {
+						user_channel_id: 42,
+						counterparty_node_id: peer,
+						kind: BuyFundingKind::Open { additional_anchor_reserve_sats: 25_000 },
+						payment_size_msat: 1_000_000_000,
+						base_fee_rate_sat_per_kwu: 1_000,
+						is_unestablished: false,
+						cur_anchor_reserve_sats: 0,
+					},
+				);
+				assert_eq!(admitted.result.unwrap()[0].outpoint, ops[0]);
+			})
+			.unwrap();
+
+		let epoch = wallet.buy_reservations.lock().unwrap().promotion_epoch();
+		let dry_policy =
+			self_split::SplitUtxosPolicy { dry_run: true, ..default_test_split_policy() };
+		let dry_skipped = wallet
+			.split_utxos(dry_policy, 0, &HashSet::new(), epoch, AdmissionPolicy::default())
+			.await;
+		assert!(matches!(
+			dry_skipped.result.unwrap(),
+			self_split::SplitUtxosOutcome::Skipped {
+				reason: self_split::SplitSkipReason::InsufficientOversizedCoins,
+				..
+			}
+		));
+		assert!(dry_skipped.to_fail_back.is_empty());
+		assert!(wallet.buy_reservations.lock().unwrap().get(42).is_some());
+
+		let skipped = wallet
+			.split_utxos(
+				default_test_split_policy(),
+				0,
+				&HashSet::new(),
+				epoch,
+				AdmissionPolicy::default(),
+			)
+			.await
+			.result
+			.unwrap();
+		assert!(matches!(
+			skipped,
+			self_split::SplitUtxosOutcome::Skipped {
+				reason: self_split::SplitSkipReason::InsufficientOversizedCoins,
+				..
+			}
+		));
+
+		wallet.buy_reservations.lock().unwrap().release(42);
+		let epoch = wallet.buy_reservations.lock().unwrap().promotion_epoch();
+		let internal_idx_before_dry =
+			wallet.inner.lock().unwrap().next_unused_address(KeychainKind::Internal).index;
+		let staged_before_dry = wallet.inner.lock().unwrap().staged().is_some();
+		let dry_would = wallet
+			.split_utxos(dry_policy, 0, &HashSet::new(), epoch, AdmissionPolicy::default())
+			.await;
+		assert!(matches!(
+			dry_would.result.unwrap(),
+			self_split::SplitUtxosOutcome::DryRunWouldBroadcast { inputs_to_consume: 1, .. }
+		));
+		assert!(dry_would.to_fail_back.is_empty());
+		assert_eq!(
+			wallet.inner.lock().unwrap().next_unused_address(KeychainKind::Internal).index,
+			internal_idx_before_dry
+		);
+		assert_eq!(wallet.inner.lock().unwrap().staged().is_some(), staged_before_dry);
+		assert!(wallet.self_split_state.lock().unwrap().pending.is_none());
+		assert_no_broadcast(&wallet).await;
+
+		let broadcast = wallet
+			.split_utxos(
+				default_test_split_policy(),
+				0,
+				&HashSet::new(),
+				epoch,
+				AdmissionPolicy::default(),
+			)
+			.await
+			.result
+			.unwrap();
+		assert!(matches!(
+			broadcast,
+			self_split::SplitUtxosOutcome::Broadcast { inputs_consumed: 1, .. }
+		));
+
+		let store2: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet2 = new_test_wallet(Arc::clone(&store2), false).await;
+		wallet2.set_channel_liveness(TestLiveness::empty());
+		let _ops2 =
+			fund_confirmed_coins(&wallet2, &[(0xc3, 600_000), (0xc4, 600_000), (0xc5, 100_000)])
+				.await;
+		let non_expanding = wallet2
+			.split_utxos(
+				default_test_split_policy(),
+				25_000,
+				&HashSet::new(),
+				0,
+				AdmissionPolicy::default(),
+			)
+			.await
+			.result
+			.unwrap();
+		assert!(matches!(
+			non_expanding,
+			self_split::SplitUtxosOutcome::Skipped {
+				reason: self_split::SplitSkipReason::InsufficientOversizedCoins,
+				..
+			}
+		));
+	}
+
+	#[tokio::test]
+	async fn split_utxos_effective_value_reserve_preservation_and_last_coin_opt_in() {
+		let rate_10 = FeeRate::from_sat_per_vb_u32(10);
+		let set_rate_10 = |w: &Wallet| {
+			w.fee_estimator.set_fee_rate_cache(HashMap::from([
+				(ConfirmationTarget::OnchainPayment, rate_10),
+				(
+					ConfirmationTarget::Lightning(
+						lightning::chain::chaininterface::ConfirmationTarget::UrgentOnChainSweep,
+					),
+					rate_10,
+				),
+			]));
+		};
+
+		// [5M, 20k, 20k] at 10 sat/vB: skips at 50k reserve, splits 5M at 25k reserve.
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
+		set_rate_10(&wallet);
+		let ops =
+			fund_confirmed_coins(&wallet, &[(0xd1, 5_000_000), (0xd2, 20_000), (0xd3, 20_000)])
+				.await;
+
+		let blocked_50k = wallet
+			.split_utxos(
+				default_test_split_policy(),
+				50_000,
+				&HashSet::new(),
+				0,
+				AdmissionPolicy::default(),
+			)
+			.await
+			.result
+			.unwrap();
+		assert!(matches!(
+			blocked_50k,
+			self_split::SplitUtxosOutcome::Skipped {
+				reason: self_split::SplitSkipReason::ReservePreservationBlocksSplit,
+				..
+			}
+		));
+
+		let ok_25k = wallet
+			.split_utxos(
+				default_test_split_policy(),
+				25_000,
+				&HashSet::new(),
+				0,
+				AdmissionPolicy::default(),
+			)
+			.await
+			.result
+			.unwrap();
+		match ok_25k {
+			self_split::SplitUtxosOutcome::Broadcast {
+				txid,
+				inputs_consumed: 1,
+				used_last_coin_opt_in: false,
+				..
+			} => {
+				let locked = wallet.inner.lock().unwrap();
+				let tx = locked.tx_graph().get_tx(txid).unwrap();
+				assert_eq!(tx.input[0].previous_output, ops[0]);
+				assert!(locked.get_utxo(ops[1]).is_some());
+				assert!(locked.get_utxo(ops[2]).is_some());
+			},
+			other => panic!("expected clean split at 25k reserve, got {:?}", other),
+		}
+
+		// [5M, 600, 600] at 10 sat/vB ignores zero-effective-value dust.
+		let store_dust: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet_dust = new_test_wallet(Arc::clone(&store_dust), false).await;
+		wallet_dust.set_channel_liveness(TestLiveness::empty());
+		set_rate_10(&wallet_dust);
+		let _ = fund_confirmed_coins(&wallet_dust, &[(0xd4, 5_000_000), (0xd5, 600), (0xd6, 600)])
+			.await;
+		let blocked_dust = wallet_dust
+			.split_utxos(
+				default_test_split_policy(),
+				25_000,
+				&HashSet::new(),
+				0,
+				AdmissionPolicy::default(),
+			)
+			.await
+			.result
+			.unwrap();
+		assert!(matches!(
+			blocked_dust,
+			self_split::SplitUtxosOutcome::Skipped {
+				reason: self_split::SplitSkipReason::ReservePreservationBlocksSplit,
+				..
+			}
+		));
+
+		// [5M] with 25k reserve skips under allow_split_last_confirmed_coin = false and splits
+		// cleanly under allow_split_last_confirmed_coin = true.
+		let store_single: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet_single = new_test_wallet(Arc::clone(&store_single), false).await;
+		wallet_single.set_channel_liveness(TestLiveness::empty());
+		set_rate_10(&wallet_single);
+		let _ = fund_confirmed_coins(&wallet_single, &[(0xd7, 5_000_000)]).await;
+
+		let blocked_single = wallet_single
+			.split_utxos(
+				default_test_split_policy(),
+				25_000,
+				&HashSet::new(),
+				0,
+				AdmissionPolicy::default(),
+			)
+			.await
+			.result
+			.unwrap();
+		assert!(matches!(
+			blocked_single,
+			self_split::SplitUtxosOutcome::Skipped {
+				reason: self_split::SplitSkipReason::LastConfirmedCoinProtected,
+				..
+			}
+		));
+
+		let opt_in = self_split::SplitUtxosPolicy {
+			allow_split_last_confirmed_coin: true,
+			..default_test_split_policy()
+		};
+		let allowed_single = wallet_single
+			.split_utxos(opt_in, 25_000, &HashSet::new(), 0, AdmissionPolicy::default())
+			.await
+			.result
+			.unwrap();
+		assert!(matches!(
+			allowed_single,
+			self_split::SplitUtxosOutcome::Broadcast {
+				inputs_consumed: 1,
+				used_last_coin_opt_in: true,
+				..
+			}
+		));
+	}
+
+	#[cfg(feature = "chain-bitcoind")]
+	#[tokio::test]
+	async fn split_utxos_eviction_before_sighting_restores_and_protects_inputs() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		wallet.set_channel_liveness(TestLiveness::empty());
+		let _ops = fund_confirmed_coins(&wallet, &[(0xe1, 5_000_000), (0xe2, 100_000)]).await;
+
+		let outcome = wallet
+			.split_utxos(
+				default_test_split_policy(),
+				25_000,
+				&HashSet::new(),
+				0,
+				AdmissionPolicy::default(),
+			)
+			.await
+			.result
+			.unwrap();
+		let split_txid = match outcome {
+			self_split::SplitUtxosOutcome::Broadcast { txid, .. } => txid,
+			other => panic!("expected Broadcast, got {:?}", other),
+		};
+
+		let payment_id = PaymentId(split_txid.to_byte_array());
+		wallet.payment_stores.payment_tracker().remove(&payment_id).await.unwrap();
+		assert!(
+			wallet.pending_send_txids().await.unwrap().iter().any(|(txid, _)| *txid == split_txid),
+			"SelfSplitState must feed pending_send_txids even when tracker record is absent"
+		);
+
+		let evicted_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 60;
+		wallet.apply_mempool_txs(Vec::new(), vec![(split_txid, evicted_at)]).await.unwrap();
+
+		assert!(wallet.inner.lock().unwrap().get_tx(split_txid).is_some());
+		assert_eq!(
+			wallet.self_split_state.lock().unwrap().pending.as_ref().map(|p| p.txid),
+			Some(split_txid)
+		);
+
+		let second_split = wallet
+			.split_utxos(
+				default_test_split_policy(),
+				25_000,
+				&HashSet::new(),
+				0,
+				AdmissionPolicy::default(),
+			)
+			.await
+			.result
+			.unwrap();
+		assert!(matches!(
+			second_split,
+			self_split::SplitUtxosOutcome::Skipped {
+				reason: self_split::SplitSkipReason::PendingSplitInFlight,
+				..
+			}
+		));
+
+		let splice_out = vec![TxOut {
+			value: Amount::from_sat(4_000_000),
+			script_pubkey: external_address(&wallet, 301).script_pubkey(),
+		}];
+		assert!(wallet
+			.select_confirmed_utxos_for_buy(
+				None,
+				Vec::new(),
+				&splice_out,
+				FeeRate::from_sat_per_vb_u32(2),
+			)
+			.await
+			.is_err());
+
+		// Even if split_txid leaves BDK's canonical view, pending.inputs stays excluded.
+		let evict_ts = {
+			let mut locked = wallet.inner.lock().unwrap();
+			let next =
+				Wallet::next_seen_at(&locked, &locked.tx_graph().get_tx(split_txid).unwrap());
+			locked.apply_evicted_txs([(split_txid, next)]);
+			assert!(locked.get_tx(split_txid).is_none());
+			next
+		};
+		let details_evicted = wallet
+			.funding_coins_details(
+				None,
+				0,
+				1_000,
+				Instant::now(),
+				evict_ts,
+				&HashSet::new(),
+				0,
+				AdmissionPolicy::default(),
+			)
+			.unwrap();
+		assert_eq!(details_evicted.confirmed_unlocked_count, 1);
+		assert_eq!(details_evicted.confirmed_unlocked_sats, 100_000);
+		assert_eq!(details_evicted.pending_self_split_txid, Some(split_txid));
+
+		let selection = wallet.begin_selection().await.unwrap();
+		let open_res = wallet
+			.create_funding_transaction(
+				&selection,
+				100,
+				external_address(&wallet, 302).script_pubkey(),
+				Amount::from_sat(4_000_000),
+				ConfirmationTarget::ChannelFunding,
+				LockTime::ZERO,
+				Some(FeeRate::from_sat_per_vb_u32(2)),
+				None,
+			)
+			.await;
+		assert_eq!(open_res, Err(Error::InsufficientFunds));
+	}
+
+	#[tokio::test]
+	async fn split_utxos_per_write_crash_recovery_daily_budget_and_fail_stopped_refusal() {
+		// Case 1: SelfSplitState write fails -> FailStopped(SelfSplitRecordWrite, SelfSplit).
+		{
+			let fail_store = FailSwitchStore::failing_only_key(
+				crate::io::BDK_WALLET_SELF_SPLIT_PRIMARY_NAMESPACE,
+				crate::io::BDK_WALLET_SELF_SPLIT_KEY,
+			);
+			let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+			let (cell, _woken) = FailStopCell::new(None);
+			let wallet =
+				new_test_wallet_stopping_on(Arc::clone(&store), false, Arc::clone(&cell)).await;
+			wallet.set_channel_liveness(TestLiveness::empty());
+			let ops = fund_confirmed_coins(&wallet, &[(0xf1, 5_000_000), (0xf2, 100_000)]).await;
+
+			fail_store.fail_writes.store(true, Ordering::Release);
+			let err = wallet
+				.split_utxos(
+					default_test_split_policy(),
+					25_000,
+					&HashSet::new(),
+					0,
+					AdmissionPolicy::default(),
+				)
+				.await
+				.result
+				.unwrap_err();
+			assert_eq!(err, Error::FailStopped);
+			let stop = cell.get().expect("fail-stop set");
+			assert_eq!(stop.operation, FailStopOperation::SelfSplitRecordWrite);
+			let failed_txid = match stop.record {
+				FailStopRecord::SelfSplit(txid) => txid,
+				other => panic!("expected SelfSplit fail-stop record, got {:?}", other),
+			};
+			assert!(wallet.self_split_state.lock().unwrap().pending.is_none());
+			assert!(wallet.inner.lock().unwrap().get_tx(failed_txid).is_none());
+			assert_no_broadcast(&wallet).await;
+
+			// A queued sync after fail-stop must not restore, record, or broadcast the split.
+			let tip = wallet.inner.lock().unwrap().latest_checkpoint();
+			let next_height = tip.height() + 1;
+			let next_tip = tip.insert(block_id_at(next_height));
+			wallet
+				.apply_update(Update { chain: Some(next_tip), ..Default::default() })
+				.await
+				.unwrap();
+			let failed_payment_id = PaymentId(failed_txid.to_byte_array());
+			assert!(wallet.inner.lock().unwrap().get_tx(failed_txid).is_none());
+			assert!(wallet.payment_stores.payment(&failed_payment_id).await.unwrap().is_none());
+			assert!(wallet
+				.payment_stores
+				.tracked_payment(&failed_payment_id)
+				.await
+				.unwrap()
+				.is_none());
+			assert_no_broadcast(&wallet).await;
+
+			let failed_before = fail_store.failed_writes.load(Ordering::Acquire);
+			assert_eq!(
+				wallet
+					.split_utxos(
+						default_test_split_policy(),
+						25_000,
+						&HashSet::new(),
+						0,
+						AdmissionPolicy::default(),
+					)
+					.await
+					.result,
+				Err(Error::FailStopped)
+			);
+			assert_eq!(fail_store.failed_writes.load(Ordering::Acquire), failed_before);
+
+			// If the unknown SelfSplitState write landed without tx_graph, startup clears it.
+			let mut landed_state = self_split::SelfSplitState::default();
+			let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+			landed_state.record_pending(
+				self_split::TrackedSelfSplit {
+					txid: failed_txid,
+					inputs: vec![ops[0]],
+					created_at_height: 11,
+					created_at_unix_secs: now_secs,
+					output_count: 8,
+					output_amount_sats: 500_000,
+					fee_sats: 1_500,
+				},
+				now_secs,
+			);
+			fail_store.fail_writes.store(false, Ordering::Release);
+			wallet.persister.lock().await.write_self_split_state(&landed_state).await.unwrap();
+			drop(wallet);
+
+			let reloaded = new_test_wallet(Arc::clone(&store), true).await;
+			assert!(reloaded.self_split_state.lock().unwrap().pending.is_some());
+			reloaded.reconcile_self_split().await.unwrap();
+			assert!(reloaded.self_split_state.lock().unwrap().pending.is_none());
+			assert!(reloaded.self_split_state.lock().unwrap().recent_24h_fees.is_empty());
+		}
+
+		// Case 2a: BDK tx_graph write fails before landing -> startup clears pending.
+		{
+			let fail_store = FailSwitchStore::failing_only_key(
+				crate::io::BDK_WALLET_TX_GRAPH_PRIMARY_NAMESPACE,
+				crate::io::BDK_WALLET_TX_GRAPH_KEY,
+			);
+			let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+			let (cell, _woken) = FailStopCell::new(None);
+			let wallet =
+				new_test_wallet_stopping_on(Arc::clone(&store), false, Arc::clone(&cell)).await;
+			wallet.set_channel_liveness(TestLiveness::empty());
+			let _ = fund_confirmed_coins(&wallet, &[(0xf3, 5_000_000), (0xf4, 100_000)]).await;
+
+			fail_store.fail_writes.store(true, Ordering::Release);
+			let err = wallet
+				.split_utxos(
+					default_test_split_policy(),
+					25_000,
+					&HashSet::new(),
+					0,
+					AdmissionPolicy::default(),
+				)
+				.await
+				.result
+				.unwrap_err();
+			assert_eq!(err, Error::FailStopped);
+			let stop = cell.get().expect("fail-stop set");
+			assert_eq!(stop.operation, FailStopOperation::SelfSplitWalletWrite);
+			assert_eq!(stop.record, FailStopRecord::Wallet);
+			assert_no_broadcast(&wallet).await;
+			assert!(wallet.self_split_state.lock().unwrap().pending.is_some());
+
+			fail_store.fail_writes.store(false, Ordering::Release);
+			drop(wallet);
+			let reloaded = new_test_wallet(Arc::clone(&store), true).await;
+			assert!(reloaded.self_split_state.lock().unwrap().pending.is_some());
+			reloaded.reconcile_self_split().await.unwrap();
+			assert!(reloaded.self_split_state.lock().unwrap().pending.is_none());
+		}
+
+		// Case 2b: BDK tx_graph lands, later local_chain write fails -> startup recovers & rebroadcasts.
+		{
+			let fail_store = FailSwitchStore::failing_only_key(
+				crate::io::BDK_WALLET_LOCAL_CHAIN_PRIMARY_NAMESPACE,
+				crate::io::BDK_WALLET_LOCAL_CHAIN_KEY,
+			);
+			let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+			let (cell, _woken) = FailStopCell::new(None);
+			let wallet =
+				new_test_wallet_stopping_on(Arc::clone(&store), false, Arc::clone(&cell)).await;
+			wallet.set_channel_liveness(TestLiveness::empty());
+			let _ = fund_confirmed_coins(&wallet, &[(0xf7, 5_000_000), (0xf8, 100_000)]).await;
+
+			// Stage a local_chain change so persist_inner writes tx_graph before failing local_chain.
+			{
+				let mut locked = wallet.inner.lock().unwrap();
+				let tip = locked.latest_checkpoint();
+				let next_height = tip.height() + 1;
+				let next_tip = tip.insert(block_id_at(next_height));
+				locked
+					.apply_update(Update { chain: Some(next_tip), ..Default::default() })
+					.unwrap();
+			}
+
+			fail_store.fail_writes.store(true, Ordering::Release);
+			let err = wallet
+				.split_utxos(
+					default_test_split_policy(),
+					25_000,
+					&HashSet::new(),
+					0,
+					AdmissionPolicy::default(),
+				)
+				.await
+				.result
+				.unwrap_err();
+			assert_eq!(err, Error::FailStopped);
+			let stop = cell.get().expect("fail-stop set");
+			assert_eq!(stop.operation, FailStopOperation::SelfSplitWalletWrite);
+			assert_eq!(stop.record, FailStopRecord::Wallet);
+			assert_no_broadcast(&wallet).await;
+			let split_txid = wallet.self_split_state.lock().unwrap().pending.as_ref().unwrap().txid;
+
+			// Even if a queued mempool eviction arrives after SelfSplitWalletWrite fail-stop,
+			// startup reconcile returns the split to canonical view and rebroadcasts it.
+			fail_store.fail_writes.store(false, Ordering::Release);
+			#[cfg(feature = "chain-bitcoind")]
+			{
+				let evict_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 60;
+				wallet.apply_mempool_txs(Vec::new(), vec![(split_txid, evict_at)]).await.unwrap();
+				assert!(wallet.inner.lock().unwrap().get_tx(split_txid).is_some());
+			}
+			// Simulate the split also arriving non-canonical on disk with both records present.
+			{
+				let mut locked = wallet.inner.lock().unwrap();
+				let next =
+					Wallet::next_seen_at(&locked, &locked.tx_graph().get_tx(split_txid).unwrap());
+				locked.apply_evicted_txs([(split_txid, next)]);
+				let cs = locked.take_staged().unwrap_or_default();
+				wallet.persister.lock().await.persist_changeset(cs).await.unwrap();
+			}
+			drop(wallet);
+			let reloaded = new_test_wallet(Arc::clone(&store), true).await;
+			let payment_id = PaymentId(split_txid.to_byte_array());
+			assert!(reloaded.inner.lock().unwrap().get_tx(split_txid).is_none());
+			reloaded.reconcile_self_split().await.unwrap();
+			assert!(reloaded.inner.lock().unwrap().get_tx(split_txid).is_some());
+			assert_eq!(next_broadcast_txid(&reloaded).await, split_txid);
+			assert!(reloaded.payment_stores.payment(&payment_id).await.unwrap().is_some());
+			assert!(reloaded.payment_stores.tracked_payment(&payment_id).await.unwrap().is_some());
+		}
+
+		// Case 3: Payment-store write fails after BDK persist; startup and tip sync recover.
+		{
+			let fail_store = FailSwitchStore::failing_only(
+				crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+			);
+			let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+			let wallet = new_test_wallet(Arc::clone(&store), false).await;
+			wallet.set_channel_liveness(TestLiveness::empty());
+			let _ = fund_confirmed_coins(&wallet, &[(0xf5, 5_000_000), (0xf6, 100_000)]).await;
+
+			fail_store.fail_writes.store(true, Ordering::Release);
+			let err = wallet
+				.split_utxos(
+					default_test_split_policy(),
+					25_000,
+					&HashSet::new(),
+					0,
+					AdmissionPolicy::default(),
+				)
+				.await
+				.result
+				.unwrap_err();
+			assert_eq!(err, Error::PersistenceFailed);
+			assert_no_broadcast(&wallet).await;
+			let pending = wallet.self_split_state.lock().unwrap().pending.clone().unwrap();
+			let split_txid = pending.txid;
+			let split_fee = pending.fee_sats;
+
+			fail_store.fail_writes.store(false, Ordering::Release);
+			drop(wallet);
+			let reloaded = new_test_wallet(Arc::clone(&store), true).await;
+			let payment_id = PaymentId(split_txid.to_byte_array());
+			assert!(reloaded.payment_stores.payment(&payment_id).await.unwrap().is_none());
+			assert!(reloaded.payment_stores.tracked_payment(&payment_id).await.unwrap().is_none());
+			reloaded.reconcile_self_split().await.unwrap();
+			assert_eq!(next_broadcast_txid(&reloaded).await, split_txid);
+			let rec = reloaded.payment_stores.payment(&payment_id).await.unwrap().unwrap();
+			assert!(matches!(rec.kind, PaymentKind::Onchain { tx_type: None, .. }));
+			assert!(reloaded.payment_stores.tracked_payment(&payment_id).await.unwrap().is_some());
+
+			// Startup recovery when payment exists but tracker is missing.
+			reloaded.payment_stores.payment_tracker().remove(&payment_id).await.unwrap();
+			drop(reloaded);
+			let reloaded = new_test_wallet(Arc::clone(&store), true).await;
+			assert!(reloaded.payment_stores.payment(&payment_id).await.unwrap().is_some());
+			assert!(reloaded.payment_stores.tracked_payment(&payment_id).await.unwrap().is_none());
+			reloaded.reconcile_self_split().await.unwrap();
+			assert_eq!(next_broadcast_txid(&reloaded).await, split_txid);
+			assert!(reloaded.payment_stores.tracked_payment(&payment_id).await.unwrap().is_some());
+
+			// Chain-tip sync recovers a missing tracker record and rebroadcasts.
+			reloaded.payment_stores.payment_tracker().remove(&payment_id).await.unwrap();
+			let tip = reloaded.inner.lock().unwrap().latest_checkpoint();
+			let next_height = tip.height() + 1;
+			let next_tip = tip.insert(block_id_at(next_height));
+			reloaded
+				.apply_update(Update { chain: Some(next_tip), ..Default::default() })
+				.await
+				.unwrap();
+			assert_eq!(next_broadcast_txid(&reloaded).await, split_txid);
+			assert!(reloaded.payment_stores.tracked_payment(&payment_id).await.unwrap().is_some());
+
+			// Corrupt payment record with missing tracker must not block startup reconciliation.
+			reloaded.payment_stores.payment_tracker().remove(&payment_id).await.unwrap();
+			let payment_key = crate::hex_utils::to_string(&payment_id.0);
+			KVStore::write(
+				&*store,
+				crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+				crate::io::PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+				&payment_key,
+				vec![0xff],
+			)
+			.await
+			.unwrap();
+			drop(reloaded);
+			let reloaded_corrupt = new_test_wallet(Arc::clone(&store), true).await;
+			reloaded_corrupt.reconcile_self_split().await.unwrap();
+			assert_eq!(next_broadcast_txid(&reloaded_corrupt).await, split_txid);
+			drop(reloaded_corrupt);
+			KVStore::remove(
+				&*store,
+				crate::io::PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+				crate::io::PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+				&payment_key,
+				false,
+			)
+			.await
+			.unwrap();
+			let reloaded = new_test_wallet(Arc::clone(&store), true).await;
+			reloaded.reconcile_self_split().await.unwrap();
+			assert_eq!(next_broadcast_txid(&reloaded).await, split_txid);
+
+			// Confirm via sync, reload, and verify 24h budget persists across restarts.
+			let tx = reloaded.inner.lock().unwrap().tx_graph().get_tx(split_txid).unwrap();
+			reloaded.apply_update(confirming_update(&reloaded, tx.as_ref(), 1)).await.unwrap();
+			assert!(reloaded.self_split_state.lock().unwrap().pending.is_none());
+			drop(reloaded);
+
+			let reloaded2 = new_test_wallet(Arc::clone(&store), true).await;
+			reloaded2.set_channel_liveness(TestLiveness::empty());
+			let details = reloaded2
+				.funding_coins_details(
+					None,
+					0,
+					1_000,
+					Instant::now(),
+					SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
+					&HashSet::new(),
+					0,
+					AdmissionPolicy::default(),
+				)
+				.unwrap();
+			assert_eq!(details.pending_self_split_txid, None);
+			assert_eq!(details.rolling_24h_split_fees_sats, split_fee);
+
+			let tight_budget = self_split::SplitUtxosPolicy {
+				min_utxo_count: 20,
+				target_utxo_count: 25,
+				max_total_fee_sats: split_fee.max(500),
+				max_daily_fee_sats: split_fee.max(500),
+				..default_test_split_policy()
+			};
+			let budget_skip = reloaded2
+				.split_utxos(tight_budget, 0, &HashSet::new(), 0, AdmissionPolicy::default())
+				.await
+				.result
+				.unwrap();
+			assert!(matches!(
+				budget_skip,
+				self_split::SplitUtxosOutcome::Skipped {
+					reason: self_split::SplitSkipReason::DailyFeeBudgetExceeded,
+					..
+				}
+			));
 		}
 	}
 }

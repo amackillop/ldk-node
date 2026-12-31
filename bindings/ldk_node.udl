@@ -130,6 +130,8 @@ interface Node {
 	void remove_payment([ByRef]PaymentId payment_id);
 	BalanceDetails list_balances();
 	[Throws=NodeError]
+	FundingCoinsDetails funding_coins_details(u64? min_utxo_sats);
+	[Throws=NodeError]
 	PaymentDetailsPage list_payments(PageToken? page_token);
 	sequence<PeerDetails> list_peers();
 	sequence<ChannelDetails> list_channels();
@@ -247,6 +249,7 @@ enum NodeError {
 	"PreparedOnchainTxMismatch",
 	"CorruptPaymentRecord",
 	"ChannelCloseUnresolved",
+	"InvalidParams",
 };
 
 typedef dictionary NodeStatus;
@@ -372,6 +375,8 @@ enum BalanceSource {
 };
 
 typedef dictionary BalanceDetails;
+
+typedef dictionary FundingCoinsDetails;
 
 typedef dictionary ChannelConfig;
 

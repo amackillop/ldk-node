@@ -19240,3 +19240,128 @@ async fn bump_splice_out_fee_channel_only_and_outcomes() {
 	node_a.stop().unwrap();
 	node_b.stop().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn utxo_pool_funding_coins_details_and_split_utxos_end_to_end() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let node_a = setup_node(&chain_source, random_config());
+
+	let addr_1 = node_a.onchain_payment().new_address().unwrap();
+	let addr_2 = node_a.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![addr_1],
+		Amount::from_sat(5_000_000),
+	)
+	.await;
+	distribute_funds_unconfirmed(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![addr_2],
+		Amount::from_sat(100_000),
+	)
+	.await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_a.sync_wallets().unwrap();
+
+	let details_before = node_a.funding_coins_details(Some(500_000)).unwrap();
+	assert_eq!(details_before.confirmed_unlocked_count, 2);
+	assert_eq!(details_before.confirmed_unlocked_sats, 5_100_000);
+	assert_eq!(details_before.confirmed_unlocked_largest_sats, 5_000_000);
+	assert_eq!(details_before.confirmed_unlocked_count_at_least_min, Some(1));
+	assert_eq!(details_before.splittable_oversized_count, Some(1));
+	assert_eq!(details_before.pending_self_split_txid, None);
+	assert_eq!(details_before.rolling_24h_split_fees_sats, 0);
+
+	let dry_policy = ldk_node::SplitUtxosPolicy {
+		min_utxo_count: 4,
+		target_utxo_count: 6,
+		target_utxo_sats: 500_000,
+		max_outputs: 6,
+		max_fee_rate_sat_per_vb: 50,
+		max_total_fee_sats: 50_000,
+		max_daily_fee_sats: 250_000,
+		allow_split_last_confirmed_coin: false,
+		dry_run: true,
+	};
+	match node_a.onchain_payment().split_utxos(dry_policy).unwrap() {
+		ldk_node::SplitUtxosOutcome::DryRunWouldBroadcast {
+			inputs_to_consume,
+			eligible_outputs_to_create,
+			used_last_coin_opt_in,
+			..
+		} => {
+			assert_eq!(inputs_to_consume, 1);
+			assert!(eligible_outputs_to_create >= 6);
+			assert!(!used_last_coin_opt_in);
+		},
+		other => panic!("expected DryRunWouldBroadcast, got {:?}", other),
+	}
+	assert_eq!(node_a.funding_coins_details(None).unwrap().pending_self_split_txid, None);
+
+	let live_policy = ldk_node::SplitUtxosPolicy { dry_run: false, ..dry_policy };
+	let (split_txid, fee_sats) = match node_a.onchain_payment().split_utxos(live_policy).unwrap() {
+		ldk_node::SplitUtxosOutcome::Broadcast {
+			txid,
+			inputs_consumed,
+			eligible_outputs_created,
+			fee_sats,
+			used_last_coin_opt_in,
+			..
+		} => {
+			assert_eq!(inputs_consumed, 1);
+			assert!(eligible_outputs_created >= 6);
+			assert!(!used_last_coin_opt_in);
+			(txid, fee_sats)
+		},
+		other => panic!("expected Broadcast, got {:?}", other),
+	};
+
+	let details_pending = node_a.funding_coins_details(Some(500_000)).unwrap();
+	assert_eq!(details_pending.pending_self_split_txid, Some(split_txid));
+	assert_eq!(details_pending.pending_self_split_age_blocks, Some(0));
+	assert_eq!(details_pending.rolling_24h_split_fees_sats, fee_sats);
+
+	assert!(matches!(
+		node_a.onchain_payment().split_utxos(live_policy).unwrap(),
+		ldk_node::SplitUtxosOutcome::Skipped {
+			reason: ldk_node::SplitSkipReason::PendingSplitInFlight,
+			..
+		}
+	));
+
+	let split_payment_id = PaymentId(split_txid.to_byte_array());
+	assert_eq!(
+		node_a.onchain_payment().bump_fee_rbf(split_payment_id, None),
+		Err(NodeError::InvalidPaymentId)
+	);
+
+	let payment = node_a.payment(&split_payment_id).unwrap().expect("split payment recorded");
+	assert!(matches!(
+		payment.kind,
+		PaymentKind::Onchain { txid, tx_type: None, .. } if txid == split_txid
+	));
+
+	wait_for_tx(&electrsd.client, split_txid).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node_a.sync_wallets().unwrap();
+
+	let details_after = node_a.funding_coins_details(Some(500_000)).unwrap();
+	assert_eq!(details_after.pending_self_split_txid, None);
+	assert_eq!(details_after.pending_self_split_age_blocks, None);
+	assert!(details_after.confirmed_unlocked_count >= 7);
+	assert!(details_after.confirmed_unlocked_count_at_least_min.unwrap() >= 6);
+	assert_eq!(details_after.rolling_24h_split_fees_sats, fee_sats);
+
+	assert!(matches!(
+		node_a.onchain_payment().split_utxos(live_policy).unwrap(),
+		ldk_node::SplitUtxosOutcome::Skipped {
+			reason: ldk_node::SplitSkipReason::SufficientUtxos,
+			..
+		}
+	));
+
+	node_a.stop().unwrap();
+}

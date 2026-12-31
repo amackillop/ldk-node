@@ -24,7 +24,9 @@ use crate::io::utils::{
 };
 use crate::io::{
 	BDK_WALLET_ADDRESS_POOL_KEY, BDK_WALLET_ADDRESS_POOL_PRIMARY_NAMESPACE,
-	BDK_WALLET_ADDRESS_POOL_SECONDARY_NAMESPACE, PREPARED_ONCHAIN_TX_PERSISTENCE_PRIMARY_NAMESPACE,
+	BDK_WALLET_ADDRESS_POOL_SECONDARY_NAMESPACE, BDK_WALLET_SELF_SPLIT_KEY,
+	BDK_WALLET_SELF_SPLIT_PRIMARY_NAMESPACE, BDK_WALLET_SELF_SPLIT_SECONDARY_NAMESPACE,
+	PREPARED_ONCHAIN_TX_PERSISTENCE_PRIMARY_NAMESPACE,
 	PREPARED_ONCHAIN_TX_PERSISTENCE_SECONDARY_NAMESPACE,
 };
 use crate::logger::{log_error, LdkLogger, Logger};
@@ -32,6 +34,7 @@ use crate::payment::OnchainOperationId;
 use crate::types::DynStore;
 use crate::wallet::prepared_tx::{prepared_tx_key, PreparedOnchainTxRecord};
 use crate::wallet::provenance::ChannelTxFacts;
+use crate::wallet::self_split::SelfSplitState;
 use crate::Error;
 
 /// The persisted derivation indices of the wallet's address pool.
@@ -353,6 +356,46 @@ impl KVStoreWalletPersister {
 		)
 		.await
 	}
+
+	pub(super) async fn write_self_split_state(
+		&self, state: &SelfSplitState,
+	) -> Result<(), lightning::io::Error> {
+		KVStore::write(
+			&*self.kv_store,
+			BDK_WALLET_SELF_SPLIT_PRIMARY_NAMESPACE,
+			BDK_WALLET_SELF_SPLIT_SECONDARY_NAMESPACE,
+			BDK_WALLET_SELF_SPLIT_KEY,
+			state.encode(),
+		)
+		.await
+	}
+}
+
+/// Reads the persisted self-split tracking state, or an empty default if none was persisted yet.
+pub(crate) async fn read_self_split_state(
+	kv_store: &DynStore, logger: &Logger,
+) -> Result<SelfSplitState, std::io::Error> {
+	let bytes = match KVStore::read(
+		kv_store,
+		BDK_WALLET_SELF_SPLIT_PRIMARY_NAMESPACE,
+		BDK_WALLET_SELF_SPLIT_SECONDARY_NAMESPACE,
+		BDK_WALLET_SELF_SPLIT_KEY,
+	)
+	.await
+	{
+		Ok(bytes) => bytes,
+		Err(e) if e.kind() == lightning::io::ErrorKind::NotFound => {
+			return Ok(SelfSplitState::default())
+		},
+		Err(e) => return Err(e.into()),
+	};
+	SelfSplitState::decode(&bytes).map_err(|e| {
+		log_error!(logger, "Failed to deserialize self-split state: {:?}", e);
+		std::io::Error::new(
+			std::io::ErrorKind::InvalidData,
+			"Failed to deserialize self-split state",
+		)
+	})
 }
 
 /// Reads the persisted address-pool derivation indices, or an empty list if none were

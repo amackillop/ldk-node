@@ -2382,6 +2382,12 @@ fn build_with_store_internal(
 			log_error!(logger, "Failed to read the wallet's input owners from store: {}", e);
 			BuildError::ReadFailed
 		})?;
+	let self_split_state = runtime
+		.block_on(crate::wallet::persist::read_self_split_state(&*kv_store, &*logger))
+		.map_err(|e| {
+			log_error!(logger, "Failed to read self-split state from store: {}", e);
+			BuildError::ReadFailed
+		})?;
 
 	let wallet = Arc::new(Wallet::new(
 		bdk_wallet,
@@ -2399,6 +2405,7 @@ fn build_with_store_internal(
 		Arc::clone(&channel_tx_facts_store),
 		unreported_rounds,
 		OwnersState::new(input_owners_store, input_owners, Arc::clone(&fail_stop)),
+		self_split_state,
 	));
 
 	// Fill the address pool up front so LDK's sync `SignerProvider` callbacks can hand out

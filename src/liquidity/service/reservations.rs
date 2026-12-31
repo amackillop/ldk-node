@@ -302,6 +302,21 @@ impl BuyReservations {
 		self.by_buy.get(&user_channel_id)
 	}
 
+	pub(crate) fn active_count(&self) -> u32 {
+		self.by_buy.len() as u32
+	}
+
+	pub(crate) fn active_outflow_sats(&self) -> u64 {
+		self.by_buy.values().fold(0u64, |acc, r| acc.saturating_add(r.outflow_sats()))
+	}
+
+	pub(crate) fn oldest_signed_unnegotiated_splice_age_secs(&self, now: Instant) -> Option<u64> {
+		self.by_buy
+			.values()
+			.filter_map(|r| r.splice_signed_at.map(|t| now.saturating_duration_since(t).as_secs()))
+			.max()
+	}
+
 	/// Union of `allocated_coins` and `Funding.inputs` outside `current_buy_id`.
 	pub(crate) fn other_reserved_outpoints(
 		&self, current_buy_id: Option<u128>,

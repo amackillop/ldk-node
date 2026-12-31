@@ -2515,6 +2515,7 @@ mod tests {
 				facts_store,
 				HashSet::new(),
 				crate::wallet::owned_locks::OwnersState::new(owners_store, owners, fail_stop),
+				crate::wallet::self_split::SelfSplitState::default(),
 			))
 		}
 
@@ -6698,6 +6699,7 @@ mod tests {
 					facts_store,
 					HashSet::new(),
 					crate::wallet::owned_locks::OwnersState::new(owners_store, owners, fail_stop),
+					crate::wallet::self_split::SelfSplitState::default(),
 				));
 				let _ = set_confirmed_coin(&wallet, 0, 0xf1, 90_000, 100);
 				let _ = set_confirmed_coin(&wallet, 1, 0xf4, 90_000, 100);

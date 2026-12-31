@@ -237,6 +237,11 @@ pub use types::{
 pub use vss_client;
 pub use wallet::close_bump::{CloseBumpConfig, CloseBumpFundingNeeded};
 pub use wallet::input_owners::{InputOwnersReport, LostRecord};
+pub use wallet::self_split::{
+	FundingCoinsDetails, SplitSkipReason, SplitUtxosOutcome, SplitUtxosPolicy,
+	MAX_ALLOWED_SPLIT_FEE_RATE_SAT_PER_VB, MAX_SPLIT_OUTPUT_COUNT, MIN_SPLIT_OUTPUT_COUNT,
+	MIN_SPLIT_OUTPUT_SATS,
+};
 #[cfg(feature = "chain-esplora")]
 pub use wallet::static_remote_sweep::{
 	ChainQuery, PreviewedSweep, RequestError, StaticRemoteSweepError, StaticRemoteSweepReport,
@@ -495,6 +500,7 @@ impl Node {
 			}
 		}
 		self.liquidity_source.lsps2_service().apply_channel_splice_settings();
+		self.runtime.block_on(self.wallet.reconcile_self_split())?;
 		self.runtime.block_on(self.liquidity_source.lsps2_service().reconcile_on_startup())?;
 
 		// Synchronize Lightning chain state before peers or event processing can act on stale
@@ -1442,6 +1448,7 @@ impl Node {
 		OnchainPayment::new(
 			Arc::clone(&self.wallet),
 			Arc::clone(&self.channel_manager),
+			Arc::clone(&self.liquidity_source),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
 			Arc::clone(&self.fail_stop),
@@ -1456,6 +1463,7 @@ impl Node {
 		Arc::new(OnchainPayment::new(
 			Arc::clone(&self.wallet),
 			Arc::clone(&self.channel_manager),
+			Arc::clone(&self.liquidity_source),
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
 			Arc::clone(&self.fail_stop),
@@ -3772,6 +3780,38 @@ impl Node {
 			lightning_balances,
 			pending_balances_from_channel_closures,
 		}
+	}
+
+	/// Retrieves a snapshot of confirmed unlocked funding coins, active LSPS2 buy reservations,
+	/// and self-split tracking state.
+	///
+	/// When `min_utxo_sats` is `Some`, also counts confirmed unlocked coins at or above that
+	/// threshold (`confirmed_unlocked_count_at_least_min`) and strictly above it
+	/// (`splittable_oversized_count`).
+	pub fn funding_coins_details(
+		&self, min_utxo_sats: Option<u64>,
+	) -> Result<FundingCoinsDetails, Error> {
+		let cur_anchor_reserve_sats =
+			total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
+		let onchain_payment_fee_rate_sat_per_kwu = self
+			.fee_estimator
+			.estimate_fee_rate(ConfirmationTarget::OnchainPayment)
+			.to_sat_per_kwu();
+		let (snapshot_epoch, live_paid_ids, policy) =
+			self.liquidity_source.lsps2_service().snapshot_reconcile_inputs();
+		let now = Instant::now();
+		let now_unix_secs =
+			SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+		self.wallet.funding_coins_details(
+			min_utxo_sats,
+			cur_anchor_reserve_sats,
+			onchain_payment_fee_rate_sat_per_kwu,
+			now,
+			now_unix_secs,
+			&live_paid_ids,
+			snapshot_epoch,
+			policy,
+		)
 	}
 
 	/// Retrieves a page of payments, ordered from most recently created to least recently created.

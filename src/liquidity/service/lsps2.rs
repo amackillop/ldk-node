@@ -444,6 +444,19 @@ where
 		Ok(())
 	}
 
+	pub(crate) fn snapshot_reconcile_inputs(&self) -> (u64, HashSet<u128>, AdmissionPolicy) {
+		let (snapshot_epoch, live_paid_ids) = self.snapshot_live_paid_buy_ids();
+		let policy = match self.lsps2_service.as_ref() {
+			Some(service) => self.admission_policy(&service.service_config),
+			None => AdmissionPolicy::default(),
+		};
+		(snapshot_epoch, live_paid_ids, policy)
+	}
+
+	pub(crate) async fn fail_back_unestablished_buys(&self, to_fail_back: Vec<(PublicKey, u128)>) {
+		self.fail_back_unestablished(to_fail_back).await;
+	}
+
 	fn snapshot_live_paid_buy_ids(&self) -> (u64, HashSet<u128>) {
 		let snapshot_epoch = self.buy_reservations.lock().expect("lock").promotion_epoch();
 		let Some(handler) = self.liquidity_manager.lsps2_service_handler() else {

@@ -16,10 +16,15 @@ use crate::config::Config;
 use crate::error::Error;
 use crate::fail_stop::FailStopCell;
 use crate::ffi::{maybe_map_fee_rate, maybe_map_fee_rate_opt, FfiFeeRate};
+use crate::liquidity::LiquiditySource;
 use crate::logger::{log_info, LdkLogger, Logger};
 use crate::payment::ConfirmationStatus;
 use crate::runtime::Runtime;
 use crate::types::{ChannelManager, SpliceContribution, Wallet};
+pub use crate::wallet::self_split::{
+	SplitSkipReason, SplitUtxosOutcome, SplitUtxosPolicy, MAX_ALLOWED_SPLIT_FEE_RATE_SAT_PER_VB,
+	MAX_SPLIT_OUTPUT_COUNT, MIN_SPLIT_OUTPUT_COUNT, MIN_SPLIT_OUTPUT_SATS,
+};
 use crate::wallet::{OnchainSendAmount, PreparedSendAmount};
 
 /// Caller-supplied durable operation identifier for a prepared direct on-chain send.
@@ -177,6 +182,7 @@ pub struct WalletTxDelta {
 pub struct OnchainPayment {
 	wallet: Arc<Wallet>,
 	channel_manager: Arc<ChannelManager>,
+	liquidity_source: Arc<LiquiditySource<Arc<Logger>>>,
 	config: Arc<Config>,
 	is_running: Arc<RwLock<bool>>,
 	fail_stop: Arc<FailStopCell>,
@@ -185,12 +191,23 @@ pub struct OnchainPayment {
 }
 
 impl OnchainPayment {
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn new(
-		wallet: Arc<Wallet>, channel_manager: Arc<ChannelManager>, config: Arc<Config>,
+		wallet: Arc<Wallet>, channel_manager: Arc<ChannelManager>,
+		liquidity_source: Arc<LiquiditySource<Arc<Logger>>>, config: Arc<Config>,
 		is_running: Arc<RwLock<bool>>, fail_stop: Arc<FailStopCell>, runtime: Arc<Runtime>,
 		logger: Arc<Logger>,
 	) -> Self {
-		Self { wallet, channel_manager, config, is_running, fail_stop, runtime, logger }
+		Self {
+			wallet,
+			channel_manager,
+			liquidity_source,
+			config,
+			is_running,
+			fail_stop,
+			runtime,
+			logger,
+		}
 	}
 
 	pub(crate) async fn send_to_address_inner(
@@ -577,5 +594,40 @@ impl OnchainPayment {
 			fee_rate_opt,
 			cur_anchor_reserve_sats,
 		))
+	}
+
+	/// Splits confirmed unlocked coins into internal outputs of `policy.target_utxo_sats` to
+	/// maintain a pool of ready funding UTXOs.
+	///
+	/// Excludes coins pinned by active LSPS2 buy reservations, preserves the effective-value
+	/// confirmed anchor reserve unless `policy.allow_split_last_confirmed_coin` is set, and
+	/// enforces strict net expansion (`eligible_outputs_created > inputs_consumed`).
+	///
+	/// Note: if persisting the payment store fails after the self-split state and wallet change
+	/// set have been durably written, this call returns [`crate::NodeError::PersistenceFailed`],
+	/// and the next startup or chain tip reconciles the missing records and rebroadcasts the
+	/// transaction.
+	pub fn split_utxos(&self, policy: SplitUtxosPolicy) -> Result<SplitUtxosOutcome, Error> {
+		self.fail_stop.admit()?;
+		if !*self.is_running.read().expect("lock") {
+			return Err(Error::NotRunning);
+		}
+
+		let cur_anchor_reserve_sats =
+			crate::total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
+		let lsps2_service = self.liquidity_source.lsps2_service();
+		let (snapshot_epoch, live_paid_ids, admission_policy) =
+			lsps2_service.snapshot_reconcile_inputs();
+		let split = self.runtime.block_on(self.wallet.split_utxos(
+			policy,
+			cur_anchor_reserve_sats,
+			&live_paid_ids,
+			snapshot_epoch,
+			admission_policy,
+		));
+		if !split.to_fail_back.is_empty() && !matches!(split.result, Err(Error::FailStopped)) {
+			self.runtime.block_on(lsps2_service.fail_back_unestablished_buys(split.to_fail_back));
+		}
+		split.result
 	}
 }

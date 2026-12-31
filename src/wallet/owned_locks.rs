@@ -319,7 +319,7 @@ impl Wallet {
 
 	/// Persists what `persister` holds pending, stopping the node if the write fails or is
 	/// abandoned.
-	async fn persist_guarded(
+	pub(super) async fn persist_guarded(
 		&self, persister: &mut KVStoreWalletPersister, operation: FailStopOperation,
 	) -> Result<(), OwnerError> {
 		let armed = self.input_owners.fail_stop.arm_on(operation, FailStopRecord::Wallet);
