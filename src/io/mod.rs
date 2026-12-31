@@ -88,6 +88,12 @@ pub(crate) const LSPS2_CACHE_TARGET_PERSISTENCE_PRIMARY_NAMESPACE: &str = "lsps2
 pub(crate) const LSPS2_CACHE_TARGET_PERSISTENCE_SECONDARY_NAMESPACE: &str = "";
 pub(crate) const LSPS2_CACHE_TARGET_PERSISTENCE_KEY: &str = "targets";
 
+/// Established LSPS2 counterparties are persisted under this key.
+pub(crate) const LSPS2_ESTABLISHED_PEERS_PERSISTENCE_PRIMARY_NAMESPACE: &str =
+	"lsps2_established_peers";
+pub(crate) const LSPS2_ESTABLISHED_PEERS_PERSISTENCE_SECONDARY_NAMESPACE: &str = "";
+pub(crate) const LSPS2_ESTABLISHED_PEERS_PERSISTENCE_KEY: &str = "peers";
+
 /// The node metrics will be persisted under this key.
 pub(crate) const NODE_METRICS_PRIMARY_NAMESPACE: &str = "";
 pub(crate) const NODE_METRICS_SECONDARY_NAMESPACE: &str = "";

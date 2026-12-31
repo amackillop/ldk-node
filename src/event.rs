@@ -5740,6 +5740,154 @@ pub(crate) mod tests {
 	}
 
 	#[test]
+	fn lsps2_service_b2d_established_peers_persistence_and_classification() {
+		use std::sync::atomic::{AtomicBool, Ordering};
+
+		use bitcoin::secp256k1::{Secp256k1, SecretKey};
+		use lightning::util::persist::{
+			KVStore, PageToken, PaginatedKVStore, PaginatedListResponse,
+		};
+
+		use crate::io::LSPS2_ESTABLISHED_PEERS_PERSISTENCE_PRIMARY_NAMESPACE;
+		use crate::liquidity::LSPS2ServiceConfig;
+
+		#[derive(Clone)]
+		struct ToggleFailEstablishedStore {
+			inner: Arc<InMemoryStore>,
+			fail_writes: Arc<AtomicBool>,
+		}
+
+		impl KVStore for ToggleFailEstablishedStore {
+			fn read(
+				&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+			) -> impl std::future::Future<Output = Result<Vec<u8>, lightning::io::Error>>
+			       + Send
+			       + 'static {
+				KVStore::read(&*self.inner, primary_namespace, secondary_namespace, key)
+			}
+
+			fn write(
+				&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+			) -> impl std::future::Future<Output = Result<(), lightning::io::Error>> + Send + 'static
+			{
+				let should_fail = primary_namespace
+					== LSPS2_ESTABLISHED_PEERS_PERSISTENCE_PRIMARY_NAMESPACE
+					&& self.fail_writes.load(Ordering::SeqCst);
+				let inner = Arc::clone(&self.inner);
+				let primary = primary_namespace.to_string();
+				let secondary = secondary_namespace.to_string();
+				let key = key.to_string();
+				async move {
+					if should_fail {
+						return Err(lightning::io::Error::new(
+							lightning::io::ErrorKind::Other,
+							"injected established_peers write failure",
+						));
+					}
+					KVStore::write(&*inner, &primary, &secondary, &key, buf).await
+				}
+			}
+
+			fn remove(
+				&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+			) -> impl std::future::Future<Output = Result<(), lightning::io::Error>> + Send + 'static
+			{
+				KVStore::remove(&*self.inner, primary_namespace, secondary_namespace, key, lazy)
+			}
+
+			fn list(
+				&self, primary_namespace: &str, secondary_namespace: &str,
+			) -> impl std::future::Future<Output = Result<Vec<String>, lightning::io::Error>>
+			       + Send
+			       + 'static {
+				KVStore::list(&*self.inner, primary_namespace, secondary_namespace)
+			}
+		}
+
+		impl PaginatedKVStore for ToggleFailEstablishedStore {
+			fn list_paginated(
+				&self, primary_namespace: &str, secondary_namespace: &str,
+				page_token: Option<PageToken>,
+			) -> impl std::future::Future<
+				Output = Result<PaginatedListResponse, lightning::io::Error>,
+			> + Send
+			       + 'static {
+				PaginatedKVStore::list_paginated(
+					&*self.inner,
+					primary_namespace,
+					secondary_namespace,
+					page_token,
+				)
+			}
+		}
+
+		let lsps2_cfg = LSPS2ServiceConfig {
+			require_token: None,
+			advertise_service: false,
+			channel_opening_fee_ppm: 10_000,
+			channel_over_provisioning_ppm: 0,
+			min_channel_opening_fee_msat: 0,
+			min_channel_lifetime: 100,
+			max_client_to_self_delay: 1000,
+			min_payment_size_msat: 10_000_000,
+			max_payment_size_msat: 400_000_000,
+			client_trusts_lsp: false,
+			disable_client_reserve: false,
+			inbound_splice_min_depth: 1,
+			contribute_only_to_own_splices: true,
+			existing_client_buys: crate::liquidity::LSPS2ExistingClientBuys::SpliceOrOpen,
+		};
+		let fail_writes = Arc::new(AtomicBool::new(false));
+		let store = ToggleFailEstablishedStore {
+			inner: Arc::new(InMemoryStore::new()),
+			fail_writes: Arc::clone(&fail_writes),
+		};
+		let build_node = || {
+			let mut builder = NodeBuilder::from_config(Config::default());
+			builder.set_log_facade_logger();
+			builder.enable_liquidity_provider(lsps2_cfg.clone());
+			#[cfg(not(feature = "uniffi"))]
+			let entropy = NodeEntropy::from_seed_bytes([46; 64]);
+			#[cfg(feature = "uniffi")]
+			let entropy = NodeEntropy::from_seed_bytes(vec![46; 64]).unwrap();
+			builder.build_with_store(entropy, store.clone()).unwrap()
+		};
+
+		let node = build_node();
+		let lsps2 = node.liquidity_source.lsps2_service();
+
+		let secp = Secp256k1::new();
+		let peer_fee =
+			PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[21u8; 32]).unwrap());
+		let peer_zero =
+			PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[22u8; 32]).unwrap());
+
+		node.runtime
+			.block_on(lsps2.handle_payment_forwarded(None, Some(peer_zero), &[], 0))
+			.unwrap();
+		assert!(!lsps2.established_peers.lock().unwrap().contains(&peer_zero));
+
+		fail_writes.store(true, Ordering::SeqCst);
+		assert!(node
+			.runtime
+			.block_on(lsps2.handle_payment_forwarded(None, Some(peer_fee), &[], 1_000))
+			.is_err());
+		assert!(!lsps2.established_peers.lock().unwrap().contains(&peer_fee));
+
+		fail_writes.store(false, Ordering::SeqCst);
+		node.runtime
+			.block_on(lsps2.handle_payment_forwarded(None, Some(peer_fee), &[], 1_000))
+			.unwrap();
+		assert!(lsps2.established_peers.lock().unwrap().contains(&peer_fee));
+
+		drop(node);
+		let restarted = build_node();
+		let lsps2_restarted = restarted.liquidity_source.lsps2_service();
+		assert!(lsps2_restarted.established_peers.lock().unwrap().contains(&peer_fee));
+		assert!(!lsps2_restarted.established_peers.lock().unwrap().contains(&peer_zero));
+	}
+
+	#[test]
 	fn claimable_payment_is_refused_unless_withheld_fee_is_allowed() {
 		const MAX_TOTAL_OPENING_FEE_MSAT: u64 = 2_000;
 		let allowing_metadata = PaymentMetadata {

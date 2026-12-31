@@ -2811,7 +2811,7 @@ fn build_with_store_internal(
 		if let Some(lsc) = liquidity_source_config.as_ref() {
 			liquidity_source_builder.set_lsp_nodes(lsc.lsp_nodes.clone());
 
-			let promise_secret = {
+			let seed_promise_secret = {
 				let lsps_xpriv = derive_xprv(
 					Arc::clone(&config),
 					&seed_bytes,
@@ -2821,6 +2821,10 @@ fn build_with_store_internal(
 				lsps_xpriv.private_key.secret_bytes()
 			};
 			lsc.lsps2_service.as_ref().map(|config| {
+				let promise_secret = derive_lsps2_promise_secret(
+					seed_promise_secret,
+					config.require_token.as_deref(),
+				);
 				liquidity_source_builder.lsps2_service(promise_secret, config.clone())
 			});
 		}
@@ -3245,6 +3249,20 @@ fn derive_xprv(
 			log_error!(logger, "Failed to derive hardened child secret: {}", e);
 			BuildError::WalletSetupFailed
 		})
+}
+
+fn derive_lsps2_promise_secret(
+	seed_promise_secret: [u8; 32], require_token: Option<&str>,
+) -> [u8; 32] {
+	let Some(token) = require_token else {
+		return seed_promise_secret;
+	};
+	use bitcoin::hashes::{sha256, Hash, HashEngine};
+	let mut engine = sha256::Hash::engine();
+	engine.input(&seed_promise_secret);
+	engine.input(b"lsps2-require-token\0");
+	engine.input(token.as_bytes());
+	sha256::Hash::from_engine(engine).to_byte_array()
 }
 
 /// Sanitize the user-provided node alias to ensure that it is a valid protocol-specified UTF-8 string.
@@ -3736,5 +3754,25 @@ mod tests {
 		let generic_err =
 			lightning::io::Error::new(lightning::io::ErrorKind::Other, "permission denied");
 		assert_eq!(super::map_sqlite_setup_error(&generic_err), BuildError::KVStoreSetupFailed);
+	}
+
+	#[test]
+	fn derive_lsps2_promise_secret_mixes_require_token_digest() {
+		use bitcoin::hashes::{sha256, Hash, HashEngine};
+
+		let seed = [0x42u8; 32];
+		assert_eq!(super::derive_lsps2_promise_secret(seed, None), seed);
+
+		let mut engine = sha256::Hash::engine();
+		engine.input(&seed);
+		engine.input(b"lsps2-require-token\0");
+		engine.input(b"token-a");
+		let expected_a = sha256::Hash::from_engine(engine).to_byte_array();
+
+		let derived_a = super::derive_lsps2_promise_secret(seed, Some("token-a"));
+		let derived_b = super::derive_lsps2_promise_secret(seed, Some("token-b"));
+		assert_eq!(derived_a, expected_a);
+		assert_ne!(derived_a, seed);
+		assert_ne!(derived_a, derived_b);
 	}
 }

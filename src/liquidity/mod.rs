@@ -44,7 +44,9 @@ use crate::liquidity::client::lsps2::state::{
 	LeaseCacheTargetStore, PaymentLeaseStore, PendingLeaseRequestState,
 };
 use crate::liquidity::client::lsps2::LSPS2Client;
-use crate::liquidity::service::lsps2::{LSPS2Service, LSPS2ServiceLiquiditySource};
+use crate::liquidity::service::lsps2::{
+	read_established_peers, LSPS2Service, LSPS2ServiceLiquiditySource,
+};
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
 use crate::runtime::Runtime;
 use crate::types::{Broadcaster, ChannelManager, DynStore, KeysManager, LiquidityManager, Wallet};
@@ -312,7 +314,7 @@ where
 	}
 
 	pub(crate) async fn build(self) -> Result<LiquiditySource<L>, BuildError> {
-		let (leases, cache_targets) = tokio::join!(
+		let (leases, cache_targets, established_peers) = tokio::join!(
 			read_all_objects(
 				&*self.kv_store,
 				LSPS2_LEASE_PERSISTENCE_PRIMARY_NAMESPACE,
@@ -320,9 +322,11 @@ where
 				self.logger.clone(),
 			),
 			read_lease_cache_targets(&*self.kv_store, self.logger.clone()),
+			read_established_peers(&*self.kv_store, self.logger.clone()),
 		);
 		let leases = leases.map_err(|_| BuildError::ReadFailed)?;
 		let cache_targets = cache_targets.map_err(|_| BuildError::ReadFailed)?;
+		let established_peers = established_peers.map_err(|_| BuildError::ReadFailed)?;
 		let lease_store = Arc::new(PaymentLeaseStore::new(
 			leases.clone(),
 			KeepAllEntries,
@@ -453,6 +457,9 @@ where
 				expiry_canceled_splices: Mutex::new(HashSet::new()),
 				pin_released_splices: Mutex::new(HashSet::new()),
 				pin_released_awaiting_splice_lock: Mutex::new(HashMap::new()),
+				established_peers: Mutex::new(established_peers),
+				established_peers_persist_lock: tokio::sync::Mutex::new(()),
+				kv_store: self.kv_store,
 			}),
 			pending_lsps0_discovery: Mutex::new(HashMap::new()),
 			discovery_done_tx,

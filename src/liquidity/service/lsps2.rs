@@ -28,6 +28,8 @@ use lightning::ln::funding::FundingContributionError;
 use lightning::ln::types::ChannelId;
 use lightning::sign::EntropySource;
 use lightning::util::errors::APIError;
+use lightning::util::persist::KVStore;
+use lightning::util::ser::{Readable, Writeable};
 use lightning_liquidity::lsps0::ser::LSPSDateTime;
 use lightning_liquidity::lsps2::event::LSPS2ServiceEvent;
 use lightning_liquidity::lsps2::msgs::{LSPS2OpeningFeeParams, LSPS2RawOpeningFeeParams};
@@ -44,13 +46,17 @@ use crate::config::{splice_config_update, SpliceSettings};
 use crate::fee_estimator::{
 	max_funding_feerate, ConfirmationTarget, FeeEstimator, OnchainFeeEstimator,
 };
+use crate::io::{
+	LSPS2_ESTABLISHED_PEERS_PERSISTENCE_KEY, LSPS2_ESTABLISHED_PEERS_PERSISTENCE_PRIMARY_NAMESPACE,
+	LSPS2_ESTABLISHED_PEERS_PERSISTENCE_SECONDARY_NAMESPACE,
+};
 use crate::liquidity::service::reservations::{
 	AdmissionPolicy, BuyAdmissionRejection, BuyAdmissionRequest, BuyFundingKind, BuyReservations,
 	ExpiredWaitForStage, PromoteResult, QuoteRequest, ReconcileContext, DEFAULT_BUY_RESERVATION_TTL,
 	DEFAULT_MAX_ACTIVE_RESERVATIONS_PER_ESTABLISHED_PEER, MAX_WAIT_FOR_PIN_HOLD,
 };
 use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger};
-use crate::types::{ChannelManager, KeysManager, LiquidityManager, PeerManager, Wallet};
+use crate::types::{ChannelManager, DynStore, KeysManager, LiquidityManager, PeerManager, Wallet};
 use crate::wallet::{FundingCoinsSummary, Lsps2BuyCoinSelectionSource, Lsps2SpliceBuy};
 use crate::{total_anchor_channels_reserve_sats, Config, Error};
 
@@ -99,6 +105,13 @@ where
 	/// Buys whose soft pin was released at `120 s` while waiting on a negotiated client splice;
 	/// cleared per peer in `handle_channel_ready` and pruned against live `awaiting_channel` buys.
 	pub(crate) pin_released_awaiting_splice_lock: Mutex<HashMap<u128, PublicKey>>,
+	/// Counterparties that have settled at least one fee-bearing forward (`skimmed_fee_msat > 0`),
+	/// persisted in `kv_store`.
+	pub(crate) established_peers: Mutex<HashSet<PublicKey>>,
+	/// Serializes `established_peers` `KVStore::write` calls without holding a `std::Mutex` across
+	/// `.await`.
+	pub(crate) established_peers_persist_lock: tokio::sync::Mutex<()>,
+	pub(crate) kv_store: Arc<DynStore>,
 }
 
 /// Represents the configuration of the LSPS2 service.
@@ -305,7 +318,8 @@ where
 						let peer_channels = self
 							.channel_manager
 							.list_channels_with_counterparty(&ps.counterparty_node_id);
-						let is_unestablished = self.is_peer_unestablished(&peer_channels);
+						let is_unestablished =
+							self.is_peer_unestablished(&ps.counterparty_node_id, &peer_channels);
 						self.buy_reservations.lock().expect("lock").seed_signed_splice_funding(
 							ps.user_channel_id,
 							ps.counterparty_node_id,
@@ -361,7 +375,7 @@ where
 							.open_additional_anchor_reserve_sats(&peer, None),
 					}
 				};
-				let is_unestablished = self.is_peer_unestablished(&peer_channels);
+				let is_unestablished = self.is_peer_unestablished(&peer, &peer_channels);
 
 				for buy in lsps2_service_handler.buys_awaiting_channel(&peer) {
 					// Unfunded v1 opens are never persisted across restarts, so any listed channel
@@ -453,11 +467,19 @@ where
 	}
 
 	fn admission_policy(&self, service_config: &LSPS2ServiceConfig) -> AdmissionPolicy {
-		let established_channels_exist = self.channel_manager.list_channels().iter().any(|c| {
-			c.is_channel_ready
-				&& c.channel_shutdown_state
-					.is_none_or(|state| state == ChannelShutdownState::NotShuttingDown)
+		let established_peers = self.established_peers.lock().expect("lock").clone();
+		let all_channels = self.channel_manager.list_channels();
+		let mut client_funded_peers = HashSet::new();
+		for c in &all_channels {
+			if is_confirmed_client_funded_channel(c) {
+				client_funded_peers.insert(c.counterparty.node_id);
+			}
+		}
+		let established_channels_exist = all_channels.iter().any(|c| {
+			is_ready_active_channel(c)
 				&& self.sets_splice_settings(c)
+				&& (established_peers.contains(&c.counterparty.node_id)
+					|| client_funded_peers.contains(&c.counterparty.node_id))
 		});
 		AdmissionPolicy {
 			require_token: service_config.require_token.is_some(),
@@ -469,12 +491,45 @@ where
 		}
 	}
 
-	fn is_peer_unestablished(&self, channels: &[ChannelDetails]) -> bool {
-		!channels.iter().any(|c| {
-			c.is_channel_ready
-				&& c.channel_shutdown_state
-					.is_none_or(|state| state == ChannelShutdownState::NotShuttingDown)
-		})
+	fn is_peer_unestablished(&self, peer: &PublicKey, channels: &[ChannelDetails]) -> bool {
+		let established_peers = self.established_peers.lock().expect("lock");
+		!peer_is_established(peer, &established_peers, channels)
+	}
+
+	async fn record_established_peer(&self, peer: PublicKey) -> Result<(), ReplayEvent> {
+		if self.established_peers.lock().expect("lock").contains(&peer) {
+			return Ok(());
+		}
+		let _persist_guard = self.established_peers_persist_lock.lock().await;
+		let mut next_peers: Vec<PublicKey> = {
+			let guard = self.established_peers.lock().expect("lock");
+			if guard.contains(&peer) {
+				return Ok(());
+			}
+			guard.iter().copied().collect()
+		};
+		next_peers.push(peer);
+		next_peers.sort_unstable();
+		let data = EstablishedPeersRecord { peers: next_peers }.encode();
+		if let Err(e) = KVStore::write(
+			&*self.kv_store,
+			LSPS2_ESTABLISHED_PEERS_PERSISTENCE_PRIMARY_NAMESPACE,
+			LSPS2_ESTABLISHED_PEERS_PERSISTENCE_SECONDARY_NAMESPACE,
+			LSPS2_ESTABLISHED_PEERS_PERSISTENCE_KEY,
+			data,
+		)
+		.await
+		{
+			log_error!(
+				self.logger,
+				"Failed to persist established LSPS2 peer {}: {}",
+				peer,
+				e
+			);
+			return Err(ReplayEvent());
+		}
+		self.established_peers.lock().expect("lock").insert(peer);
+		Ok(())
 	}
 
 	fn peer_init_features(&self, counterparty_node_id: &PublicKey) -> Option<InitFeatures> {
@@ -954,6 +1009,11 @@ where
 				}
 			}
 		}
+		if skimmed_fee_msat > 0 {
+			if let Some(peer) = next_node_id {
+				self.record_established_peer(peer).await?;
+			}
+		}
 		// The HTLC to the peer settled, leaving room for a buy waiting on its channel.
 		if let Some(next_node_id) = next_node_id {
 			self.request_buys_served(next_node_id);
@@ -1137,7 +1197,8 @@ where
 							.to_sat_per_kwu();
 						let cur_anchor_reserve_sats =
 							total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
-						let is_unestablished = self.is_peer_unestablished(&channels);
+						let is_unestablished =
+							self.is_peer_unestablished(&counterparty_node_id, &channels);
 						let now = Instant::now();
 						self.wallet
 							.with_buy_reservations_and_snapshot(
@@ -1304,7 +1365,8 @@ where
 						.to_sat_per_kwu();
 					let cur_anchor_reserve_sats =
 						total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
-					let is_unestablished = self.is_peer_unestablished(&channels);
+					let is_unestablished =
+						self.is_peer_unestablished(&counterparty_node_id, &channels);
 					let now = Instant::now();
 
 					let admit_outcome = match self.wallet.with_buy_reservations_and_snapshot(
@@ -2301,7 +2363,7 @@ where
 				.to_sat_per_kwu();
 			let cur_anchor_reserve_sats =
 				total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
-			let is_unestablished = self.is_peer_unestablished(&channels);
+			let is_unestablished = self.is_peer_unestablished(their_network_key, &channels);
 			let now = Instant::now();
 			let promote_outcome = self.wallet.with_buy_reservations_and_snapshot(
 				|buy_res, snapshot, bdk_locked, bdk_spent| {
@@ -3340,6 +3402,66 @@ fn earliest_expiry_delay(
 	Some((target - now).to_std().unwrap_or(Duration::ZERO))
 }
 
+fn peer_is_established(
+	peer: &PublicKey, established_peers: &HashSet<PublicKey>, channels: &[ChannelDetails],
+) -> bool {
+	if !channels.iter().any(is_ready_active_channel) {
+		return false;
+	}
+	established_peers.contains(peer) || channels.iter().any(is_confirmed_client_funded_channel)
+}
+
+fn is_ready_active_channel(channel: &ChannelDetails) -> bool {
+	channel.is_channel_ready
+		&& channel
+			.channel_shutdown_state
+			.is_none_or(|state| state == ChannelShutdownState::NotShuttingDown)
+}
+
+fn is_confirmed_client_funded_channel(channel: &ChannelDetails) -> bool {
+	!channel.is_outbound
+		&& channel.confirmations.is_some_and(|confs| confs >= 1)
+		&& channel
+			.channel_shutdown_state
+			.is_none_or(|state| state == ChannelShutdownState::NotShuttingDown)
+}
+
+struct EstablishedPeersRecord {
+	peers: Vec<PublicKey>,
+}
+
+lightning::impl_writeable_tlv_based!(EstablishedPeersRecord, {
+	(0, peers, required_vec),
+});
+
+pub(crate) async fn read_established_peers<L: Deref>(
+	kv_store: &DynStore, logger: L,
+) -> Result<HashSet<PublicKey>, lightning::io::Error>
+where
+	L::Target: LdkLogger,
+{
+	match KVStore::read(
+		kv_store,
+		LSPS2_ESTABLISHED_PEERS_PERSISTENCE_PRIMARY_NAMESPACE,
+		LSPS2_ESTABLISHED_PEERS_PERSISTENCE_SECONDARY_NAMESPACE,
+		LSPS2_ESTABLISHED_PEERS_PERSISTENCE_KEY,
+	)
+	.await
+	{
+		Ok(data) => EstablishedPeersRecord::read(&mut &data[..])
+			.map(|record| record.peers.into_iter().collect())
+			.map_err(|error| {
+				log_error!(logger, "Failed to deserialize LSPS2 established peers: {}", error);
+				lightning::io::Error::new(
+					lightning::io::ErrorKind::InvalidData,
+					"Failed to deserialize LSPS2 established peers",
+				)
+			}),
+		Err(error) if error.kind() == lightning::io::ErrorKind::NotFound => Ok(HashSet::new()),
+		Err(error) => Err(error),
+	}
+}
+
 fn lsps2_error_to_replay(err: &LSPS2ServiceError) -> Result<(), ReplayEvent> {
 	match err {
 		LSPS2ServiceError::InvalidState(_) => Ok(()),
@@ -4083,6 +4205,105 @@ mod tests {
 			None,
 			AMOUNT_MSAT,
 			&[non_zero_depth],
+		));
+	}
+
+	#[test]
+	fn peer_is_established_requires_ready_channel_and_fee_or_confirmed_inbound() {
+		use bitcoin::secp256k1::{Secp256k1, SecretKey};
+		use lightning::ln::channel_state::ChannelCounterparty;
+
+		let secp = Secp256k1::new();
+		let peer_fee =
+			PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[21u8; 32]).unwrap());
+		let peer_zero =
+			PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[22u8; 32]).unwrap());
+		let peer_inbound =
+			PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[23u8; 32]).unwrap());
+		let established = HashSet::from([peer_fee]);
+
+		let make_channel = |peer: PublicKey,
+		                    is_outbound: bool,
+		                    is_channel_ready: bool,
+		                    confirmations: Option<u32>,
+		                    shutdown: Option<ChannelShutdownState>| ChannelDetails {
+			channel_id: ChannelId::from_bytes([0x11; 32]),
+			counterparty: ChannelCounterparty {
+				node_id: peer,
+				features: InitFeatures::empty(),
+				unspendable_punishment_reserve: 0,
+				forwarding_info: None,
+				outbound_htlc_minimum_msat: None,
+				outbound_htlc_maximum_msat: None,
+				outbound_max_htlc_value_in_flight_msat: None,
+			},
+			funding_txo: None,
+			funding_redeem_script: None,
+			channel_type: None,
+			short_channel_id: None,
+			outbound_scid_alias: None,
+			inbound_scid_alias: None,
+			channel_value_satoshis: 100_000,
+			unspendable_punishment_reserve: None,
+			user_channel_id: 1,
+			feerate_sat_per_1000_weight: None,
+			outbound_capacity_msat: 50_000_000,
+			next_outbound_htlc_limit_msat: 50_000_000,
+			next_outbound_htlc_minimum_msat: 1_000,
+			inbound_capacity_msat: 50_000_000,
+			confirmations_required: Some(1),
+			confirmations,
+			force_close_spend_delay: Some(144),
+			is_outbound,
+			is_channel_ready,
+			channel_shutdown_state: shutdown,
+			is_usable: is_channel_ready,
+			is_announced: false,
+			inbound_htlc_minimum_msat: None,
+			inbound_htlc_maximum_msat: None,
+			config: None,
+			pending_inbound_htlcs: Vec::new(),
+			pending_outbound_htlcs: Vec::new(),
+			splice_details: None,
+			next_splice_out_maximum_sat: 0,
+			current_dust_exposure_msat: None,
+		};
+
+		assert!(!peer_is_established(
+			&peer_zero,
+			&established,
+			&[make_channel(peer_zero, true, true, Some(6), None)]
+		));
+		assert!(peer_is_established(
+			&peer_fee,
+			&established,
+			&[make_channel(peer_fee, true, true, Some(0), None)]
+		));
+		assert!(!peer_is_established(
+			&peer_fee,
+			&established,
+			&[make_channel(peer_fee, true, false, Some(6), None)]
+		));
+		assert!(!peer_is_established(
+			&peer_inbound,
+			&established,
+			&[make_channel(peer_inbound, false, true, Some(0), None)]
+		));
+		assert!(peer_is_established(
+			&peer_inbound,
+			&established,
+			&[make_channel(peer_inbound, false, true, Some(1), None)]
+		));
+		assert!(!peer_is_established(
+			&peer_inbound,
+			&established,
+			&[make_channel(
+				peer_inbound,
+				false,
+				true,
+				Some(6),
+				Some(ChannelShutdownState::NegotiatingClosingFee)
+			)]
 		));
 	}
 }

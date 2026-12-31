@@ -17433,6 +17433,294 @@ async fn lsps2_service_releases_pin_at_120s_during_client_splice_and_completes_o
 	payer_node.stop().unwrap();
 }
 
+#[cfg(feature = "chain-bitcoind")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps2_service_token_gated_zero_fee_concurrent_buys_and_token_rotation() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let service_config = random_config();
+	let service_store =
+		TestSyncStore::new(service_config.node_config.storage_dir_path.clone().into());
+
+	let build_token_service =
+		|token: &str, store: TestSyncStore, logs: Option<Arc<CollectingLogWriter>>| {
+			setup_builder!(builder, service_config.node_config);
+			if let Some(writer) = logs {
+				builder.set_custom_logger(writer);
+			}
+			configure_chain_source(
+				&Lsps2Channels::Spliceable.chain_source(&bitcoind, &electrsd),
+				&mut builder,
+				&service_config,
+			);
+			builder.enable_liquidity_provider(LSPS2ServiceConfig {
+				require_token: Some(token.to_string()),
+				advertise_service: false,
+				channel_opening_fee_ppm: 0,
+				channel_over_provisioning_ppm: 100_000,
+				min_channel_opening_fee_msat: 0,
+				min_channel_lifetime: 100,
+				max_client_to_self_delay: 1000,
+				min_payment_size_msat: 5_000_000,
+				max_payment_size_msat: 1_000_000_000,
+				client_trusts_lsp: false,
+				disable_client_reserve: false,
+				inbound_splice_min_depth: 1,
+				contribute_only_to_own_splices: true,
+				existing_client_buys: LSPS2ExistingClientBuys::Open,
+			});
+			let node = builder
+				.build_with_store(service_config.node_entropy.clone().into(), store)
+				.unwrap();
+			node.start().unwrap();
+			node
+		};
+
+	let service_node = build_token_service("pilot-token-1", service_store.clone(), None);
+	let service_addr = service_node.listening_addresses().unwrap().first().unwrap().clone();
+
+	let build_client_with_token = |token: &str| {
+		let mut cfg = random_config();
+		cfg.node_config.anchor_channels_config.enable_zero_fee_commitments = true;
+		setup_builder!(builder, cfg.node_config);
+		configure_chain_source(
+			&Lsps2Channels::Spliceable.chain_source(&bitcoind, &electrsd),
+			&mut builder,
+			&cfg,
+		);
+		builder.add_liquidity_source(
+			service_node.node_id(),
+			service_addr.clone(),
+			Some(token.to_string()),
+			true,
+		);
+		let node = builder.build(cfg.node_entropy.into()).unwrap();
+		node.start().unwrap();
+		node
+	};
+
+	let client_1 = build_client_with_token("pilot-token-1");
+	let payer_config = random_config();
+	setup_builder!(payer_builder, payer_config.node_config);
+	configure_chain_source(&TestChainSource::Esplora(&electrsd), &mut payer_builder, &payer_config);
+	let payer_node = payer_builder.build(payer_config.node_entropy.into()).unwrap();
+	payer_node.start().unwrap();
+
+	premine_blocks(&bitcoind.client, &electrsd.client).await;
+	for (node, amount) in
+		[(&service_node, 500_000), (&client_1, 1_000_000), (&payer_node, 10_000_000)]
+	{
+		let addr = node.onchain_payment().new_address().unwrap();
+		distribute_funds_unconfirmed(
+			&bitcoind.client,
+			&electrsd.client,
+			vec![addr],
+			Amount::from_sat(amount),
+		)
+		.await;
+	}
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	service_node.sync_wallets().unwrap();
+	client_1.sync_wallets().unwrap();
+	payer_node.sync_wallets().unwrap();
+	fund_confirmed_utxo(&bitcoind, &electrsd, &service_node, 100_000).await;
+
+	open_channel(&payer_node, &service_node, 5_000_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	service_node.sync_wallets().unwrap();
+	payer_node.sync_wallets().unwrap();
+	expect_channel_ready_event!(payer_node, service_node.node_id());
+	expect_channel_ready_event!(service_node, payer_node.node_id());
+
+	let desc =
+		Bolt11InvoiceDescription::Direct(Description::new(String::from("token-gated")).unwrap());
+	let inv_1 = client_1
+		.bolt11_payment()
+		.receive_via_jit_channel(250_000_000, &desc.clone().into(), 1024)
+		.unwrap();
+	let inv_2 = client_1
+		.bolt11_payment()
+		.receive_via_jit_channel(60_000_000, &desc.clone().into(), 1024)
+		.unwrap();
+
+	let pid_2 = payer_node.bolt11_payment().send(&inv_2, None).unwrap();
+	let pid_1 = payer_node.bolt11_payment().send(&inv_1, None).unwrap();
+	assert_eq!(next_successful_payments(&payer_node, 2).await, HashSet::from([pid_1, pid_2]));
+	let client_events = next_events(&client_1, 6).await;
+	assert_eq!(count_events(&client_events, |e| matches!(e, Event::PaymentReceived { .. })), 2);
+
+	fund_confirmed_utxo(&bitcoind, &electrsd, &service_node, 500_000).await;
+	let offer_before_rotation =
+		client_1.bolt11_payment().lsps2_offers().unwrap().into_iter().next().unwrap();
+
+	service_node.stop().unwrap();
+	drop(service_node);
+	let rotated_logs = Arc::new(CollectingLogWriter::new());
+	let rotated_service =
+		build_token_service("pilot-token-2", service_store, Some(Arc::clone(&rotated_logs)));
+	let rotated_addr = rotated_service.listening_addresses().unwrap().first().unwrap().clone();
+
+	client_1.connect(rotated_service.node_id(), rotated_addr.clone(), false).unwrap();
+	assert_eq!(
+		client_1
+			.bolt11_payment()
+			.receive_via_jit_channel_with_offer(
+				60_000_000,
+				&desc.clone(),
+				1024,
+				offer_before_rotation,
+			)
+			.unwrap_err(),
+		NodeError::LiquidityRequestFailed,
+	);
+	assert!(!rotated_logs.contains("Rejecting LSPS2 buy request"));
+
+	let mut cfg_2 = random_config();
+	cfg_2.node_config.anchor_channels_config.enable_zero_fee_commitments = true;
+	setup_builder!(builder_2, cfg_2.node_config);
+	configure_chain_source(
+		&Lsps2Channels::Spliceable.chain_source(&bitcoind, &electrsd),
+		&mut builder_2,
+		&cfg_2,
+	);
+	builder_2.add_liquidity_source(
+		rotated_service.node_id(),
+		rotated_addr,
+		Some("pilot-token-2".to_string()),
+		true,
+	);
+	let client_2 = builder_2.build(cfg_2.node_entropy.into()).unwrap();
+	client_2.start().unwrap();
+	let inv_3 = client_2
+		.bolt11_payment()
+		.receive_via_jit_channel(60_000_000, &desc.into(), 1024)
+		.unwrap();
+	assert_eq!(inv_3.amount_milli_satoshis(), Some(60_000_000));
+
+	rotated_service.stop().unwrap();
+	client_1.stop().unwrap();
+	client_2.stop().unwrap();
+	payer_node.stop().unwrap();
+}
+
+#[cfg(feature = "chain-bitcoind")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps2_service_open_access_established_peers_persistence_and_unestablished_caps() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let service_config = random_config();
+	let service_store =
+		TestSyncStore::new(service_config.node_config.storage_dir_path.clone().into());
+	let service_logs = Arc::new(CollectingLogWriter::new());
+	let service_node = build_lsps2_service_node(
+		&bitcoind,
+		&electrsd,
+		&service_config,
+		service_store.clone(),
+		Lsps2Channels::Spliceable,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
+		Some(Arc::clone(&service_logs)),
+	);
+	let merchant =
+		build_lsps2_client(&bitcoind, &electrsd, &service_node, true, Lsps2Channels::Spliceable);
+	let payer_config = random_config();
+	setup_builder!(payer_builder, payer_config.node_config);
+	configure_chain_source(&TestChainSource::Esplora(&electrsd), &mut payer_builder, &payer_config);
+	let payer_node = payer_builder.build(payer_config.node_entropy.into()).unwrap();
+	payer_node.start().unwrap();
+
+	premine_blocks(&bitcoind.client, &electrsd.client).await;
+	for (node, amount) in
+		[(&service_node, 1_000_000), (&merchant, 1_000_000), (&payer_node, 10_000_000)]
+	{
+		let addr = node.onchain_payment().new_address().unwrap();
+		distribute_funds_unconfirmed(
+			&bitcoind.client,
+			&electrsd.client,
+			vec![addr],
+			Amount::from_sat(amount),
+		)
+		.await;
+	}
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	service_node.sync_wallets().unwrap();
+	merchant.sync_wallets().unwrap();
+	payer_node.sync_wallets().unwrap();
+
+	open_channel(&payer_node, &service_node, 5_000_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	service_node.sync_wallets().unwrap();
+	payer_node.sync_wallets().unwrap();
+	expect_channel_ready_event!(payer_node, service_node.node_id());
+	expect_channel_ready_event!(service_node, payer_node.node_id());
+
+	open_first_confirmed_jit_channel(
+		&bitcoind,
+		&electrsd,
+		&service_node,
+		&merchant,
+		&payer_node,
+		100_000_000,
+	)
+	.await;
+
+	service_node.stop().unwrap();
+	drop(service_node);
+	let restarted_logs = Arc::new(CollectingLogWriter::new());
+	let restarted = build_lsps2_service_node(
+		&bitcoind,
+		&electrsd,
+		&service_config,
+		service_store,
+		Lsps2Channels::Spliceable,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
+		Some(Arc::clone(&restarted_logs)),
+	);
+	let restarted_addr = restarted.listening_addresses().unwrap().first().unwrap().clone();
+	merchant.connect(restarted.node_id(), restarted_addr.clone(), false).unwrap();
+	payer_node.connect(restarted.node_id(), restarted_addr.clone(), false).unwrap();
+
+	for _ in 0..3 {
+		fund_confirmed_utxo(&bitcoind, &electrsd, &restarted, 1_000_000).await;
+	}
+
+	let sybil_1 =
+		build_lsps2_client(&bitcoind, &electrsd, &restarted, true, Lsps2Channels::Spliceable);
+	let sybil_2 =
+		build_lsps2_client(&bitcoind, &electrsd, &restarted, true, Lsps2Channels::Spliceable);
+	let desc =
+		Bolt11InvoiceDescription::Direct(Description::new(String::from("open-access")).unwrap());
+
+	let sybil_2_offer =
+		sybil_2.bolt11_payment().lsps2_offers().unwrap().into_iter().next().unwrap();
+	let _sybil_1_inv = sybil_1
+		.bolt11_payment()
+		.receive_via_jit_channel(50_000_000, &desc.clone().into(), 1024)
+		.unwrap();
+	assert_eq!(
+		sybil_2
+			.bolt11_payment()
+			.receive_via_jit_channel_with_offer(50_000_000, &desc, 1024, sybil_2_offer)
+			.unwrap_err(),
+		NodeError::LiquidityRequestFailed,
+	);
+	assert!(restarted_logs.contains("UnestablishedBudgetExhausted"));
+	assert!(sybil_2.bolt11_payment().lsps2_offers().unwrap().is_empty());
+
+	let _merchant_inv_1 = merchant
+		.bolt11_payment()
+		.receive_via_jit_channel(50_000_000, &desc.clone().into(), 1024)
+		.unwrap();
+	let _merchant_inv_2 = merchant
+		.bolt11_payment()
+		.receive_via_jit_channel(50_000_000, &desc.into(), 1024)
+		.unwrap();
+
+	restarted.stop().unwrap();
+	merchant.stop().unwrap();
+	sybil_1.stop().unwrap();
+	sybil_2.stop().unwrap();
+	payer_node.stop().unwrap();
+}
+
 /// Verifies the splice minimum-depth policy across new and restarted channels:
 /// - `LSPS2ServiceConfig`'s inbound splice depth, and the service's outbound depth of 0, apply
 ///   strictly to LSPS2 client channels (non-client routing channels keep `(6, 6)`), both at open
