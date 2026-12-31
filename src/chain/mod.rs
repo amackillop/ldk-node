@@ -36,6 +36,8 @@ use crate::payment::NodeOffersMessageHandler;
 use crate::splice_watch::SpliceWatch;
 use crate::tx_broadcaster::BroadcastPackage;
 use crate::types::{Broadcaster, ChainMonitor, ChannelManager, DynStore, Sweeper, Wallet};
+#[cfg(feature = "chain-esplora")]
+use crate::wallet::static_remote_sweep::{StaticRemoteSweepError, SweepBackend};
 use crate::wallet::HELD_BROADCAST_RETRY;
 use crate::{Error, PersistedNodeMetrics};
 
@@ -601,6 +603,19 @@ impl ChainSource {
 			ChainSourceKind::Bitcoind(bitcoind_chain_source) => {
 				bitcoind_chain_source.update_fee_rate_estimates().await
 			},
+		}
+	}
+
+	#[cfg(feature = "chain-esplora")]
+	pub(crate) fn static_remote_sweep_backend(
+		&self,
+	) -> Result<SweepBackend, StaticRemoteSweepError> {
+		match &self.kind {
+			ChainSourceKind::Esplora(esplora_chain_source) => esplora_chain_source
+				.static_remote_sweep_backend()
+				.map_err(|source| StaticRemoteSweepError::Client { source }),
+			#[cfg(feature = "chain-bitcoind")]
+			ChainSourceKind::Bitcoind(_) => Err(StaticRemoteSweepError::ChainSourceNotSupported),
 		}
 	}
 

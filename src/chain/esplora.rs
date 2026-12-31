@@ -36,11 +36,14 @@ use crate::payment::NodeOffersMessageHandler;
 use crate::splice_watch::SpliceWatch;
 use crate::tx_broadcaster::SortedTransactions;
 use crate::types::{ChainMonitor, ChannelManager, DynStore, Sweeper, Wallet};
+use crate::wallet::static_remote_sweep::SweepBackend;
 use crate::{Error, PersistedNodeMetrics};
 
 pub(super) struct EsploraChainSource {
 	pub(super) sync_config: EsploraSyncConfig,
 	esplora_client: EsploraAsyncClient,
+	server_url: String,
+	headers: HashMap<String, String>,
 	onchain_wallet_sync_status: Mutex<WalletSyncStatus>,
 	tx_sync: Arc<EsploraSyncClient<Arc<Logger>>>,
 	lightning_wallet_sync_status: Mutex<WalletSyncStatus>,
@@ -89,6 +92,8 @@ impl EsploraChainSource {
 		Ok(Self {
 			sync_config,
 			esplora_client,
+			server_url,
+			headers,
 			onchain_wallet_sync_status,
 			tx_sync,
 			lightning_wallet_sync_status,
@@ -99,6 +104,21 @@ impl EsploraChainSource {
 			node_metrics,
 			force_wallet_full_scan,
 			onchain_wallet_sync_concurrency,
+		})
+	}
+
+	pub(super) fn static_remote_sweep_backend(
+		&self,
+	) -> Result<SweepBackend, esplora_client::Error> {
+		let timeouts = &self.sync_config.timeouts_config;
+		Ok(SweepBackend {
+			client: bdk_client_builder(&self.server_url, &self.headers, &self.sync_config)
+				.max_retries(0)
+				.build_async()?,
+			server_url: self.server_url.clone(),
+			concurrency: self.onchain_wallet_sync_concurrency,
+			request_timeout: Duration::from_secs(timeouts.per_request_timeout_secs.into()),
+			broadcast_timeout: Duration::from_secs(timeouts.tx_broadcast_timeout_secs),
 		})
 	}
 

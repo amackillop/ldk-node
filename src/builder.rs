@@ -3117,6 +3117,8 @@ fn build_with_store_internal(
 		async_payments_role,
 		pending_funding_fee_rates: Arc::new(Mutex::new(std::collections::HashMap::new())),
 		close_bump_executor,
+		#[cfg(feature = "chain-esplora")]
+		static_remote_sweep_lock: tokio::sync::Mutex::new(()),
 		#[cfg(feature = "unified-payments")]
 		hrn_resolver,
 		prober,

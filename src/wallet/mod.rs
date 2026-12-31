@@ -175,6 +175,8 @@ pub(crate) mod persist;
 pub(crate) mod prepared_tx;
 pub(crate) mod provenance;
 pub(crate) mod ser;
+#[cfg(feature = "chain-esplora")]
+pub(crate) mod static_remote_sweep;
 #[cfg(test)]
 pub(crate) mod test_utils;
 

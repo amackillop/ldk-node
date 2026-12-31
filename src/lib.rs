@@ -236,6 +236,11 @@ pub use types::{
 pub use vss_client;
 pub use wallet::close_bump::{CloseBumpConfig, CloseBumpFundingNeeded};
 pub use wallet::input_owners::{InputOwnersReport, LostRecord};
+#[cfg(feature = "chain-esplora")]
+pub use wallet::static_remote_sweep::{
+	ChainQuery, PreviewedSweep, RequestError, StaticRemoteSweepError, StaticRemoteSweepReport,
+	SweptBatch,
+};
 
 use crate::config::{LIQUIDITY_DISCOVERY_RETRY_INITIAL_DELAY, LIQUIDITY_DISCOVERY_RETRY_MAX_DELAY};
 use crate::ffi::{maybe_deref, maybe_map_fee_rate, maybe_map_fee_rate_opt, maybe_wrap, FfiFeeRate};
@@ -329,6 +334,8 @@ pub struct Node {
 	async_payments_role: Option<AsyncPaymentsRole>,
 	pending_funding_fee_rates: Arc<Mutex<std::collections::HashMap<u128, bitcoin::FeeRate>>>,
 	close_bump_executor: Arc<wallet::close_bump::CloseBumpExecutor>,
+	#[cfg(feature = "chain-esplora")]
+	static_remote_sweep_lock: tokio::sync::Mutex<()>,
 	#[cfg(feature = "unified-payments")]
 	hrn_resolver: HRNResolver,
 	prober: Option<Arc<Prober>>,
