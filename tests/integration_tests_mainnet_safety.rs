@@ -20,10 +20,11 @@ use common::{
 	expect_channel_ready_event, expect_event, generate_blocks_and_wait, open_channel_push_amt,
 	premine_and_distribute_funds, random_config, setup_bitcoind_and_electrsd, setup_node,
 	setup_node_on_esplora_url, wait_for_outpoint_spend, wait_for_tx, TestChainSource, TestConfig,
-	TestNode, TestSyncStore,
+	TestNode, TestStoreType, TestSyncStore,
 };
 use electrsd::corepc_node::Node as BitcoinD;
 use electrsd::ElectrsD;
+use ldk_node::config::ZeroFeeCommitmentsPolicy;
 use ldk_node::{Event, StaticRemoteSweepError, StaticRemoteSweepReport};
 
 const FUNDS_SATS: u64 = 2_000_000;
@@ -363,5 +364,79 @@ async fn outputs_a_channel_monitor_tracks_are_left_to_it() {
 
 	let report = node.sweep_v2_static_remote_outputs(None, None, false).unwrap();
 	assert_eq!(report, StaticRemoteSweepReport { scanned_scripts: 2_000, ..Default::default() });
+	node.stop().unwrap();
+}
+
+/// Asks `funder` to open a channel to `acceptor` and returns once `acceptor` refused it.
+async fn assert_refused(funder: &TestNode, acceptor: &TestNode) {
+	let address = acceptor.listening_addresses().unwrap().first().unwrap().clone();
+	funder.open_channel(acceptor.node_id(), address, CHANNEL_SATS, None, None, None).unwrap();
+	expect_event!(funder, ChannelClosed);
+	assert!(funder.list_channels().is_empty());
+	assert!(acceptor.list_channels().is_empty());
+}
+
+async fn assert_accepted(
+	funder: &TestNode, acceptor: &TestNode, electrsd: &ElectrsD, zero_fee: bool,
+) {
+	open_channel_push_amt(funder, acceptor, CHANNEL_SATS, None, false, electrsd).await;
+	let channel_type = acceptor.list_channels()[0].channel_type.clone().unwrap();
+	assert_eq!(channel_type.requires_anchor_zero_fee_commitments(), zero_fee);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn required_zero_fee_commitments_refuse_other_inbound_channels() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::BitcoindRpcSync(&bitcoind);
+	let mut config = random_config();
+	config.node_config.zero_fee_commitments_policy = ZeroFeeCommitmentsPolicy::RequiredForInbound;
+	let acceptor = setup_node(&chain_source, config);
+	let keyed_anchor = setup_node(&chain_source, random_config());
+	let zero_fee = setup_node(&chain_source, zero_fee_config());
+	fund(&bitcoind, &electrsd, &[&acceptor, &keyed_anchor, &zero_fee]).await;
+
+	assert_refused(&keyed_anchor, &acceptor).await;
+	assert_accepted(&zero_fee, &acceptor, &electrsd, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_peer_allowlist_refuses_inbound_channels_from_other_peers() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::BitcoindRpcSync(&bitcoind);
+	let allowed = setup_node(&chain_source, zero_fee_config());
+	let other = setup_node(&chain_source, zero_fee_config());
+	let mut config = zero_fee_config();
+	config.node_config.inbound_channel_peer_allowlist = Some(vec![allowed.node_id()]);
+	let acceptor = setup_node(&chain_source, config);
+	fund(&bitcoind, &electrsd, &[&acceptor, &allowed, &other]).await;
+
+	assert_refused(&other, &acceptor).await;
+	assert_accepted(&allowed, &acceptor, &electrsd, true).await;
+}
+
+/// The channel a node already has must load whatever it now requires of new ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn requiring_zero_fee_commitments_keeps_a_keyed_anchor_channel() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::BitcoindRpcSync(&bitcoind);
+	let peer = setup_node(&chain_source, random_config());
+	let mut config = random_config();
+	config.store_type = TestStoreType::Sqlite;
+	let node = setup_node(&chain_source, config.clone());
+	fund(&bitcoind, &electrsd, &[&node, &peer]).await;
+	assert_accepted(&peer, &node, &electrsd, false).await;
+	let channel_type = node.list_channels()[0].channel_type.clone().unwrap();
+	assert!(channel_type.requires_anchors_zero_fee_htlc_tx());
+	node.stop().unwrap();
+	drop(node);
+
+	config.node_config.zero_fee_commitments_policy = ZeroFeeCommitmentsPolicy::RequiredForInbound;
+	let node = setup_node(&chain_source, config);
+	let channel_types: Vec<bool> = node
+		.list_channels()
+		.iter()
+		.map(|c| c.channel_type.as_ref().unwrap().requires_anchors_zero_fee_htlc_tx())
+		.collect();
+	assert_eq!(channel_types, [true]);
 	node.stop().unwrap();
 }

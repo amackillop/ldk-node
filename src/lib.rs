@@ -101,6 +101,7 @@ mod ffi;
 mod gossip;
 pub mod graph;
 mod hex_utils;
+mod inbound_channel_policy;
 pub mod io;
 pub mod liquidity;
 mod lnurl_auth;
@@ -277,8 +278,8 @@ impl LeakChecker {
 fn peer_may_negotiate_anchor_channel_type(
 	config: &Config, their_init_features: &InitFeatures,
 ) -> bool {
-	their_init_features.supports_anchors_zero_fee_htlc_tx()
-		|| (config.anchor_channels_config.enable_zero_fee_commitments
+	(config.negotiates_keyed_anchors() && their_init_features.supports_anchors_zero_fee_htlc_tx())
+		|| (config.negotiates_zero_fee_commitments()
 			&& their_init_features.supports_anchor_zero_fee_commitments())
 }
 
@@ -415,7 +416,7 @@ impl Node {
 			});
 		let zero_fee_commitments_support_required = manager_owns_any_0fc_channels
 			|| monitor_owns_any_0fc_channels
-			|| self.config.anchor_channels_config.enable_zero_fee_commitments;
+			|| self.config.negotiates_zero_fee_commitments();
 
 		// Record the node's channel outputs for channels not reported by a producer: ones opened
 		// before this node recorded channel facts, and ones whose report failed in an earlier session.

@@ -23,6 +23,7 @@ use lightning::util::config::{
 	MaxDustHTLCExposure as LdkMaxDustHTLCExposure, UserConfig,
 };
 
+pub use crate::inbound_channel_policy::ZeroFeeCommitmentsPolicy;
 use crate::logger::LogLevel;
 
 // Config defaults
@@ -280,6 +281,8 @@ impl Default for ForwardedPaymentTrackingMode {
 /// | `announcement_addresses`               | None                                 |
 /// | `node_alias`                           | None                                 |
 /// | `trusted_peers_0conf`                  | []                                   |
+/// | `inbound_channel_peer_allowlist`       | None                                 |
+/// | `zero_fee_commitments_policy`          | Optional                             |
 /// | `probing_liquidity_limit_multiplier`   | 3                                    |
 /// | `lsps2_max_total_lsp_fee_limit_msat`   | None                                 |
 /// | `anchor_channels_config`               | AnchorChannelsConfig::default()      |
@@ -343,6 +346,11 @@ pub struct Config {
 	/// funding transaction ends up never being confirmed on-chain. Zero-confirmation channels
 	/// should therefore only be accepted from trusted peers.
 	pub trusted_peers_0conf: Vec<PublicKey>,
+	/// The only peers which may open channels to us, or `None` for any peer. A request from
+	/// another peer is refused. Channels we open ourselves are not affected.
+	pub inbound_channel_peer_allowlist: Option<Vec<PublicKey>>,
+	/// Whether inbound channels must use zero-fee commitments.
+	pub zero_fee_commitments_policy: ZeroFeeCommitmentsPolicy,
 	/// The liquidity factor by which we filter the outgoing channels used for sending probes.
 	///
 	/// Channels with available liquidity less than the required amount times this value won't be
@@ -450,6 +458,8 @@ impl Default for Config {
 			disable_lightning_connections: false,
 			announcement_addresses: None,
 			trusted_peers_0conf: Vec::new(),
+			inbound_channel_peer_allowlist: None,
+			zero_fee_commitments_policy: ZeroFeeCommitmentsPolicy::default(),
 			probing_liquidity_limit_multiplier: DEFAULT_PROBING_LIQUIDITY_LIMIT_MULTIPLIER,
 			lsps2_max_total_lsp_fee_limit_msat: None,
 			anchor_channels_config: AnchorChannelsConfig::default(),
@@ -470,6 +480,17 @@ impl Default for Config {
 			emit_onchain_wallet_synced_events: false,
 			emit_splice_tx_status_changed_events: false,
 		}
+	}
+}
+
+impl Config {
+	pub(crate) fn negotiates_keyed_anchors(&self) -> bool {
+		self.zero_fee_commitments_policy != ZeroFeeCommitmentsPolicy::RequiredForInbound
+	}
+
+	pub(crate) fn negotiates_zero_fee_commitments(&self) -> bool {
+		self.anchor_channels_config.enable_zero_fee_commitments
+			|| self.zero_fee_commitments_policy == ZeroFeeCommitmentsPolicy::RequiredForInbound
 	}
 }
 
@@ -668,7 +689,9 @@ pub(crate) fn default_user_config(config: &Config) -> UserConfig {
 	user_config.channel_handshake_limits.force_announced_channel_preference = false;
 	user_config.channel_handshake_config.negotiate_scid_privacy = true;
 	user_config.channel_handshake_config.negotiate_anchor_zero_fee_commitments =
-		config.anchor_channels_config.enable_zero_fee_commitments;
+		config.negotiates_zero_fee_commitments();
+	user_config.channel_handshake_config.negotiate_anchors_zero_fee_htlc_tx =
+		config.negotiates_keyed_anchors();
 	user_config.reject_inbound_splices = false;
 	if let Some(inbound_splice_min_depth) = config.inbound_splice_min_depth {
 		user_config.channel_config.inbound_splice_min_depth = inbound_splice_min_depth;

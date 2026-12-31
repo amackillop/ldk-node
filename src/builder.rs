@@ -60,9 +60,10 @@ use crate::chain::ChainSource;
 use crate::config::BitcoindRestClientConfig;
 use crate::config::{
 	default_user_config, may_announce_channel, AnnounceError, AsyncPaymentsRole, Config,
-	EsploraSyncConfig, HRNResolverConfig, TorConfig, CHANNEL_TX_FACTS_CACHE_CAPACITY,
-	CHANNEL_TX_FACTS_CACHE_WARMUP_COUNT, DEFAULT_ESPLORA_SERVER_URL, DEFAULT_LOG_FILENAME,
-	DEFAULT_LOG_LEVEL, PAYMENT_CACHE_CAPACITY, PAYMENT_CACHE_WARMUP_COUNT, RGS_SYNC_TIMEOUT_SECS,
+	EsploraSyncConfig, HRNResolverConfig, TorConfig, ZeroFeeCommitmentsPolicy,
+	CHANNEL_TX_FACTS_CACHE_CAPACITY, CHANNEL_TX_FACTS_CACHE_WARMUP_COUNT,
+	DEFAULT_ESPLORA_SERVER_URL, DEFAULT_LOG_FILENAME, DEFAULT_LOG_LEVEL, PAYMENT_CACHE_CAPACITY,
+	PAYMENT_CACHE_WARMUP_COUNT, RGS_SYNC_TIMEOUT_SECS,
 };
 use crate::connection::ConnectionManager;
 use crate::data_store::{DataStore, KeepAllEntries, KeepLeastRecentlyUsed};
@@ -543,6 +544,24 @@ impl NodeBuilder {
 		&mut self, handler: impl Fn(&FailStop) + Send + Sync + 'static,
 	) -> &mut Self {
 		self.fail_stop_handler = Some(FailStopHandler(Arc::new(handler)));
+		self
+	}
+
+	/// Sets [`Config::inbound_channel_peer_allowlist`].
+	#[cfg_attr(feature = "uniffi", allow(dead_code))]
+	pub fn set_inbound_channel_peer_allowlist(
+		&mut self, peers: Option<Vec<PublicKey>>,
+	) -> &mut Self {
+		self.config.inbound_channel_peer_allowlist = peers;
+		self
+	}
+
+	/// Sets [`Config::zero_fee_commitments_policy`].
+	#[cfg_attr(feature = "uniffi", allow(dead_code))]
+	pub fn set_zero_fee_commitments_policy(
+		&mut self, policy: ZeroFeeCommitmentsPolicy,
+	) -> &mut Self {
+		self.config.zero_fee_commitments_policy = policy;
 		self
 	}
 
@@ -1576,6 +1595,16 @@ impl Builder {
 	/// The provided alias must be a valid UTF-8 string and no longer than 32 bytes in total.
 	pub fn set_node_alias(&self, node_alias: String) -> Result<(), BuildError> {
 		self.inner.write().expect("lock").set_node_alias(node_alias).map(|_| ())
+	}
+
+	/// Sets [`Config::inbound_channel_peer_allowlist`].
+	pub fn set_inbound_channel_peer_allowlist(&self, peers: Option<Vec<PublicKey>>) {
+		self.inner.write().expect("lock").set_inbound_channel_peer_allowlist(peers);
+	}
+
+	/// Sets [`Config::zero_fee_commitments_policy`].
+	pub fn set_zero_fee_commitments_policy(&self, policy: ZeroFeeCommitmentsPolicy) {
+		self.inner.write().expect("lock").set_zero_fee_commitments_policy(policy);
 	}
 
 	/// Sets the role of the node in an asynchronous payments context.

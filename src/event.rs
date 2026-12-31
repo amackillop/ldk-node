@@ -52,12 +52,13 @@ use crate::fail_stop::{FailStopCell, FailStopOperation};
 use crate::fee_estimator::ConfirmationTarget;
 #[cfg(feature = "uniffi")]
 use crate::ffi::PaidBolt12Invoice;
+use crate::inbound_channel_policy::check_inbound_channel;
 use crate::io::{
 	EVENT_QUEUE_PERSISTENCE_KEY, EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
 	EVENT_QUEUE_PERSISTENCE_SECONDARY_NAMESPACE,
 };
 use crate::liquidity::LiquiditySource;
-use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger};
+use crate::logger::{log_debug, log_error, log_info, log_trace, log_warn, LdkLogger, Logger};
 use crate::payment::asynchronous::om_mailbox::OnionMessageMailbox;
 use crate::payment::asynchronous::static_invoice_store::StaticInvoiceStore;
 use crate::payment::attempt::{
@@ -3063,6 +3064,30 @@ where
 				is_announced,
 				params: _,
 			} => {
+				if let Err(refusal) = check_inbound_channel(
+					self.config.inbound_channel_peer_allowlist.as_deref(),
+					self.config.zero_fee_commitments_policy,
+					&counterparty_node_id,
+					&channel_type,
+				) {
+					log_warn!(
+						self.logger,
+						"Rejecting inbound channel from peer {}: {}",
+						counterparty_node_id,
+						refusal,
+					);
+					self.channel_manager
+						.force_close_broadcasting_latest_txn(
+							&temporary_channel_id,
+							&counterparty_node_id,
+							refusal.to_string(),
+						)
+						.unwrap_or_else(|e| {
+							log_error!(self.logger, "Failed to reject channel: {:?}", e);
+						});
+					return Ok(());
+				}
+
 				if is_announced {
 					if let Err(err) = may_announce_channel(&*self.config) {
 						log_error!(self.logger, "Rejecting inbound announced channel from peer {} due to missing configuration: {}", counterparty_node_id, err);
