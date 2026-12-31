@@ -11532,35 +11532,15 @@ async fn do_lsps2_client_service_integration(client_trusts_lsp: bool) {
 		.unwrap();
 	client_node.start().unwrap();
 
-	let fee_test_description =
-		Bolt11InvoiceDescription::Direct(Description::new(String::from("fee limit")).unwrap())
-			.into();
-	// Distinguish client fee rejection from the LSP's LiquidityRequestFailed.
-	for (amount, expected) in [
-		(999, Err(NodeError::LiquidityFeeTooHigh)),
-		(1_000, Err(NodeError::LiquidityRequestFailed)),
-		(1_001, Ok(())),
-	] {
-		assert_eq!(
-			client_node
-				.bolt11_payment()
-				.receive_via_jit_channel(amount, &fee_test_description, 1024)
-				.map(|_| ()),
-			expected
-		);
-	}
-
 	let payer_config = random_config();
 	setup_builder!(payer_builder, payer_config.node_config);
 	payer_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
 	let payer_node = payer_builder.build(payer_config.node_entropy.into()).unwrap();
 	payer_node.start().unwrap();
 
-	// The service opens four JIT channels below without syncing in between. Each needs a coin of
-	// its own: the wallet learns of a funding transaction's change only from a sync, and the
-	// inputs of a funding transaction withheld for an unclaimed payment stay locked.
+	// 3 funded buys spend a coin each; the 4th pins a 3rd unpaid coin, and 3 <= 3N/4 needs N >= 4.
 	let mut funded_addrs: Vec<_> =
-		(0..4).map(|_| service_node.onchain_payment().new_address().unwrap()).collect();
+		(0..7).map(|_| service_node.onchain_payment().new_address().unwrap()).collect();
 	let client_addr = client_node.onchain_payment().new_address().unwrap();
 	let payer_addr = payer_node.onchain_payment().new_address().unwrap();
 
@@ -11578,6 +11558,24 @@ async fn do_lsps2_client_service_integration(client_trusts_lsp: bool) {
 	service_node.sync_wallets().unwrap();
 	client_node.sync_wallets().unwrap();
 	payer_node.sync_wallets().unwrap();
+
+	let fee_test_description =
+		Bolt11InvoiceDescription::Direct(Description::new(String::from("fee limit")).unwrap())
+			.into();
+	// Distinguish client fee rejection from the LSP's LiquidityRequestFailed.
+	for (amount, expected) in [
+		(999, Err(NodeError::LiquidityFeeTooHigh)),
+		(1_000, Err(NodeError::LiquidityRequestFailed)),
+		(1_001, Ok(())),
+	] {
+		assert_eq!(
+			client_node
+				.bolt11_payment()
+				.receive_via_jit_channel(amount, &fee_test_description, 1024)
+				.map(|_| ()),
+			expected
+		);
+	}
 
 	// Open a channel payer -> service that will allow paying the JIT invoice
 	println!("Opening channel payer_node -> service_node!");
@@ -11908,11 +11906,9 @@ async fn bolt12_lsps2_client_service_integration() {
 	let client_addr = client_node.listening_addresses().unwrap().first().unwrap().clone();
 	payer_node.connect(client_node.node_id(), client_addr, false).unwrap();
 
-	// The service opens three JIT channels below without mining or syncing in between. Each
-	// needs a coin of its own: a funding transaction's inputs stay locked until the wallet sees
-	// it confirm, and the wallet learns of its change only from a sync.
+	// 2 fixed opens spend a coin each; 4 more leave room for refill and variable buys under 3N/4.
 	let mut funded_addrs: Vec<_> =
-		(0..3).map(|_| service_node.onchain_payment().new_address().unwrap()).collect();
+		(0..6).map(|_| service_node.onchain_payment().new_address().unwrap()).collect();
 	let client_onchain_addr = client_node.onchain_payment().new_address().unwrap();
 	let payer_onchain_addr = payer_node.onchain_payment().new_address().unwrap();
 	funded_addrs.extend([client_onchain_addr, payer_onchain_addr]);
@@ -13889,11 +13885,10 @@ async fn lsps2_service_splices_two_clients_at_once_from_disjoint_inputs() {
 	let client_b =
 		build_lsps2_client(&bitcoind, &electrsd, &service_node, false, Lsps2Channels::Spliceable);
 
-	// A coin for each splice, and the anchor reserve without which client_b rejects the channel.
-	let addrs = vec![
-		service_node.onchain_payment().new_address().unwrap(),
-		client_b.onchain_payment().new_address().unwrap(),
-	];
+	// Onboarding client_b needs N/4 >= 1 and a coin <= S/4; without a reserve it rejects channels.
+	let mut addrs: Vec<_> =
+		(0..4).map(|_| service_node.onchain_payment().new_address().unwrap()).collect();
+	addrs.push(client_b.onchain_payment().new_address().unwrap());
 	distribute_funds_unconfirmed(
 		&bitcoind.client,
 		&electrsd.client,
@@ -17780,16 +17775,17 @@ async fn lsps2_splice_min_depth_policy() {
 	payer_node.start().unwrap();
 	let payer_node_id = payer_node.node_id();
 
+	// 5 equal service coins satisfy open-access N/4 and S/4 caps when onboarding client2_node.
+	let mut funded_addrs: Vec<_> =
+		(0..5).map(|_| service_node.onchain_payment().new_address().unwrap()).collect();
+	funded_addrs.extend([
+		client_node.onchain_payment().new_address().unwrap(),
+		payer_node.onchain_payment().new_address().unwrap(),
+	]);
 	premine_and_distribute_funds(
 		&bitcoind.client,
 		&electrsd.client,
-		vec![
-			service_node.onchain_payment().new_address().unwrap(),
-			service_node.onchain_payment().new_address().unwrap(),
-			service_node.onchain_payment().new_address().unwrap(),
-			client_node.onchain_payment().new_address().unwrap(),
-			payer_node.onchain_payment().new_address().unwrap(),
-		],
+		funded_addrs,
 		Amount::from_sat(5_000_000),
 	)
 	.await;
