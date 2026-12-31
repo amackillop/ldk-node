@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bitcoin::secp256k1::PublicKey;
-use bitcoin::{Amount, Transaction};
+use bitcoin::{Amount, OutPoint, Transaction};
 use chrono::{DateTime, Utc};
 use lightning::events::{
 	HTLCHandlingFailureType, InboundHTLCLocator, NegotiationFailureReason, ReplayEvent,
@@ -22,6 +22,7 @@ use lightning::ln::channel_state::{
 };
 use lightning::ln::channelmanager::{
 	CancelFundingOutcome, InterceptId, InterceptedHTLCFailureReason, SpliceContributionError,
+	UnfundedCloseOutcome,
 };
 use lightning::ln::funding::FundingContributionError;
 use lightning::ln::types::ChannelId;
@@ -45,7 +46,7 @@ use crate::fee_estimator::{
 };
 use crate::liquidity::service::reservations::{
 	AdmissionPolicy, BuyAdmissionRejection, BuyAdmissionRequest, BuyFundingKind, BuyReservations,
-	PromoteResult, QuoteRequest, ReconcileContext, DEFAULT_BUY_RESERVATION_TTL,
+	ExpiredWaitForStage, PromoteResult, QuoteRequest, ReconcileContext, DEFAULT_BUY_RESERVATION_TTL,
 	DEFAULT_MAX_ACTIVE_RESERVATIONS_PER_ESTABLISHED_PEER, MAX_WAIT_FOR_PIN_HOLD,
 };
 use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger};
@@ -89,8 +90,15 @@ where
 	pub(crate) deferred_peers: Mutex<HashSet<PublicKey>>,
 	/// Earliest retry time for `fail_expired_buys` after a `PersistenceFailed` error.
 	pub(crate) expiry_retry_at: Mutex<Option<DateTime<Utc>>>,
-	/// `user_splice_id`s already canceled on `valid_until` expiry, preventing spin on Stage 3b.
+	/// `user_splice_id`s already canceled on `valid_until` or `120 s` stall expiry, preventing
+	/// spin on Stage 3b while awaiting `SpliceNegotiationFailed` or post-signing settlement.
 	pub(crate) expiry_canceled_splices: Mutex<HashSet<u128>>,
+	/// `user_splice_id`s canceled at `120 s` only to release the soft pin while a client splice
+	/// awaits confirmation (`LocallyCanceled` maps to `Abandon`, not `Fail`).
+	pub(crate) pin_released_splices: Mutex<HashSet<u128>>,
+	/// Buys whose soft pin was released at `120 s` while waiting on a negotiated client splice;
+	/// cleared per peer in `handle_channel_ready` and pruned against live `awaiting_channel` buys.
+	pub(crate) pin_released_awaiting_splice_lock: Mutex<HashMap<u128, PublicKey>>,
 }
 
 /// Represents the configuration of the LSPS2 service.
@@ -643,6 +651,16 @@ where
 		self.buy_reservations.lock().expect("lock").release(user_channel_id);
 	}
 
+	pub(crate) fn mark_splice_signed(
+		&self, counterparty_node_id: &PublicKey, signed_inputs: &[OutPoint],
+	) {
+		self.buy_reservations.lock().expect("lock").mark_splice_signed(
+			counterparty_node_id,
+			signed_inputs,
+			Instant::now(),
+		);
+	}
+
 	pub(crate) async fn handle_channel_open_initiated(
 		&self, counterparty_node_id: &PublicKey, user_channel_id: u128, channel_id: &ChannelId,
 		channel_value_satoshis: u64,
@@ -732,12 +750,21 @@ where
 					"LSPS2 service failed to handle ChannelReady event: {:?}",
 					e
 				);
-				return lsps2_error_to_replay(&e);
+				lsps2_error_to_replay(&e)?;
 			}
 		}
+		self.pin_released_awaiting_splice_lock
+			.lock()
+			.expect("lock")
+			.retain(|_, peer| peer != counterparty_node_id);
 		if let Some(splice_id) = user_splice_id {
 			self.expiry_canceled_splices.lock().expect("lock").remove(&splice_id);
+			self.pin_released_splices.lock().expect("lock").remove(&splice_id);
 		}
+		self.buy_reservations.lock().expect("lock").refresh_splice_deadlines_for_peer(
+			counterparty_node_id,
+			Instant::now() + MAX_WAIT_FOR_PIN_HOLD,
+		);
 		Ok(())
 	}
 
@@ -762,6 +789,7 @@ where
 		if let Some(splice_id) = user_splice_id {
 			self.buy_reservations.lock().expect("lock").release_by_splice_id(splice_id);
 			self.expiry_canceled_splices.lock().expect("lock").remove(&splice_id);
+			self.pin_released_splices.lock().expect("lock").remove(&splice_id);
 		}
 		Ok(())
 	}
@@ -771,17 +799,21 @@ where
 		reason: &NegotiationFailureReason, user_splice_id: Option<u128>,
 	) -> Result<(), ReplayEvent> {
 		let mut action = None;
+		let mut splice_buy_id = None;
+		let is_pin_released = user_splice_id
+			.is_some_and(|id| self.pin_released_splices.lock().expect("lock").contains(&id));
 		if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
 			let now = Utc::now();
-			let expired = lsps2_service_handler
-				.pending_splices(Some(counterparty_node_id))
-				.into_iter()
-				.any(|ps| {
-					ps.channel_id == *channel_id
-						&& user_splice_id == Some(ps.user_splice_id)
-						&& now >= ps.valid_until.0
-				});
-			let resolved = splice_failure_action(reason, expired);
+			let mut expired = false;
+			for ps in lsps2_service_handler.pending_splices(Some(counterparty_node_id)) {
+				if ps.channel_id == *channel_id && user_splice_id == Some(ps.user_splice_id) {
+					splice_buy_id = Some(ps.user_channel_id);
+					if now >= ps.valid_until.0 {
+						expired = true;
+					}
+				}
+			}
+			let resolved = splice_failure_action(reason, expired, is_pin_released);
 			action = Some(resolved);
 			let res = match resolved {
 				SpliceFailureAction::Abandon => {
@@ -811,7 +843,23 @@ where
 			}
 		}
 		if let Some(splice_id) = user_splice_id {
+			self.pin_released_splices.lock().expect("lock").remove(&splice_id);
 			match action {
+				Some(SpliceFailureAction::Abandon) if is_pin_released => {
+					let released_buy_id = self
+						.buy_reservations
+						.lock()
+						.expect("lock")
+						.release_by_splice_id(splice_id)
+						.map(|r| r.user_channel_id)
+						.or(splice_buy_id);
+					if let Some(buy_id) = released_buy_id {
+						self.pin_released_awaiting_splice_lock
+							.lock()
+							.expect("lock")
+							.insert(buy_id, *counterparty_node_id);
+					}
+				},
 				Some(SpliceFailureAction::Abandon) => {
 					self.wallet.demote_funding_by_splice_id(splice_id);
 				},
@@ -1508,9 +1556,18 @@ where
 		}
 	}
 
-	/// Time until the earliest `valid_until` across deferred buys and unnegotiated pending splices.
+	fn canceled_or_pin_released_splices(&self) -> HashSet<u128> {
+		let mut skip = self.expiry_canceled_splices.lock().expect("lock").clone();
+		skip.extend(self.pin_released_splices.lock().expect("lock").iter().copied());
+		skip
+	}
+
+	/// Time until the earliest `valid_until` or `120 s` deferral deadline across deferred buys,
+	/// unnegotiated pending splices, and active `BuyReservations`.
 	pub(crate) fn next_valid_until_deadline(&self) -> Option<Duration> {
 		let lsps2_service_handler = self.liquidity_manager.lsps2_service_handler()?;
+		let now_utc = Utc::now();
+		let now_mono = Instant::now();
 		let peers: Vec<PublicKey> =
 			self.deferred_peers.lock().expect("lock").iter().copied().collect();
 		let mut expiries = Vec::new();
@@ -1533,8 +1590,20 @@ where
 				expiries.push(ps.valid_until.0);
 			}
 		}
+		let skip_splices = self.canceled_or_pin_released_splices();
+		let wait_deadlines = self
+			.buy_reservations
+			.lock()
+			.expect("lock")
+			.pending_wait_for_deadlines(&skip_splices);
+		for deadline in wait_deadlines {
+			let remaining = deadline.saturating_duration_since(now_mono);
+			let target_utc = now_utc
+				+ chrono::Duration::from_std(remaining).expect("valid wait_for_deadline duration");
+			expiries.push(target_utc);
+		}
 		let retry_at = *self.expiry_retry_at.lock().expect("lock");
-		earliest_expiry_delay(Utc::now(), expiries, retry_at)
+		earliest_expiry_delay(now_utc, expiries, retry_at)
 	}
 
 	fn schedule_expiry_persist_retry(&self) {
@@ -1557,28 +1626,195 @@ where
 			.lock()
 			.expect("lock")
 			.retain(|id| active_unnegotiated.contains(id));
+		self.pin_released_splices
+			.lock()
+			.expect("lock")
+			.retain(|id| active_unnegotiated.contains(id));
+		let live_awaiting = lsps2_service_handler.live_paid_buy_ids().awaiting_channel;
+		self.pin_released_awaiting_splice_lock
+			.lock()
+			.expect("lock")
+			.retain(|buy_id, _| live_awaiting.contains(buy_id));
 	}
 
-	/// Fails deferred buys whose `valid_until` has passed with `UnknownNextPeer` and cancels
-	/// expired unnegotiated pending splices.
+	fn is_waiting_on_client_splice(
+		&self, peer: &PublicKey, buy_id: u128, channels: &[ChannelDetails],
+		service_config: &LSPS2ServiceConfig,
+	) -> bool {
+		let client_channels: Vec<ClientChannel> = channels.iter().map(client_channel).collect();
+		let init_features = self.peer_init_features(peer);
+		let amt_to_forward_msat = self
+			.liquidity_manager
+			.lsps2_service_handler()
+			.and_then(|h| {
+				h.buys_awaiting_channel(peer)
+					.into_iter()
+					.find(|b| b.user_channel_id == buy_id)
+					.map(|b| b.amt_to_forward_msat)
+			})
+			.unwrap_or(0);
+		waiting_on_client_splice_for_channels(
+			service_config.existing_client_buys,
+			service_config.client_trusts_lsp,
+			init_features.as_ref().map(|f| f.supports_splicing()),
+			amt_to_forward_msat,
+			&client_channels,
+		)
+	}
+
+	async fn handle_expired_open_buy(
+		&self, peer: &PublicKey, buy_id: u128, is_open_funding: bool,
+		opening_channel_id: Option<ChannelId>, persist_failed: &mut bool,
+	) {
+		let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() else {
+			return;
+		};
+		let mut channels = self.channel_manager.list_channels_with_counterparty(peer);
+		let mut retried_unavailable = false;
+		loop {
+			if let Some(channel) = channels.iter().find(|ch| ch.user_channel_id == buy_id) {
+				match self.channel_manager.close_unfunded_outbound_v1_channel(
+					&channel.channel_id,
+					peer,
+					"LSPS2 pending channel open timed out".to_string(),
+				) {
+					Ok(UnfundedCloseOutcome::AlreadyFunded) => {
+						log_info!(
+							self.logger,
+							"LSPS2 open {} on channel {} with {} already funded at 120 s deadline",
+							buy_id,
+							channel.channel_id,
+							peer,
+						);
+						self.buy_reservations
+							.lock()
+							.expect("lock")
+							.handle_already_funded_open(buy_id);
+						return;
+					},
+					Ok(UnfundedCloseOutcome::Closed) => {
+						log_info!(
+							self.logger,
+							"Closed timed-out unfunded LSPS2 open {} on channel {} with {}",
+							buy_id,
+							channel.channel_id,
+							peer,
+						);
+						match lsps2_service_handler
+							.channel_open_failed_for_channel(
+								peer,
+								buy_id,
+								&channel.channel_id,
+								InterceptedHTLCFailureReason::TemporaryChannelFailure,
+							)
+							.await
+						{
+							Ok(()) | Err(LSPS2ServiceError::InvalidState(_)) => {
+								self.buy_reservations.lock().expect("lock").release(buy_id);
+								self.buy_max_client_to_self_delay
+									.lock()
+									.expect("lock")
+									.remove(&buy_id);
+							},
+							Err(LSPS2ServiceError::PersistenceFailed(e)) => {
+								log_error!(
+									self.logger,
+									"Failed to persist timed-out LSPS2 open {} failure on channel {}: {:?}",
+									buy_id,
+									channel.channel_id,
+									e,
+								);
+								*persist_failed = true;
+							},
+						}
+						return;
+					},
+					Err(APIError::ChannelUnavailable { .. }) if !retried_unavailable => {
+						retried_unavailable = true;
+						if self.buy_reservations.lock().expect("lock").get(buy_id).is_none() {
+							return;
+						}
+						channels = self.channel_manager.list_channels_with_counterparty(peer);
+						continue;
+					},
+					Err(e) => {
+						log_debug!(
+							self.logger,
+							"Did not close timed-out LSPS2 open {} on channel {}: {:?}",
+							buy_id,
+							channel.channel_id,
+							e,
+						);
+						self.buy_reservations.lock().expect("lock").clear_wait_for_deadline(buy_id);
+						return;
+					},
+				}
+			}
+			if is_open_funding {
+				if let Some(ch_id) = opening_channel_id {
+					match lsps2_service_handler
+						.channel_open_failed_for_channel(
+							peer,
+							buy_id,
+							&ch_id,
+							InterceptedHTLCFailureReason::TemporaryChannelFailure,
+						)
+						.await
+					{
+						Ok(()) | Err(LSPS2ServiceError::InvalidState(_)) => {
+							self.buy_reservations.lock().expect("lock").release(buy_id);
+							self.buy_max_client_to_self_delay
+								.lock()
+								.expect("lock")
+								.remove(&buy_id);
+						},
+						Err(LSPS2ServiceError::PersistenceFailed(e)) => {
+							log_error!(
+								self.logger,
+								"Failed to persist timed-out LSPS2 open {} failure on missing channel {}: {:?}",
+								buy_id,
+								ch_id,
+								e,
+							);
+							*persist_failed = true;
+						},
+					}
+				} else if matches!(
+					self.fail_channel_open_with_reason(
+						peer,
+						buy_id,
+						InterceptedHTLCFailureReason::TemporaryChannelFailure,
+					)
+					.await,
+					Err(LSPS2ServiceError::PersistenceFailed(_))
+				) {
+					*persist_failed = true;
+				}
+			}
+			return;
+		}
+	}
+
+	/// Fails deferred buys whose `valid_until` has passed with `UnknownNextPeer`, cancels expired
+	/// unnegotiated pending splices, and enforces `120 s` `wait_for_deadline` expiries.
 	pub(crate) async fn fail_expired_buys(&self) {
 		let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() else {
 			return;
 		};
 		let now = Utc::now();
-		let peers: Vec<PublicKey> =
+		let now_mono = Instant::now();
+		let mut touched_peers: HashSet<PublicKey> =
 			self.deferred_peers.lock().expect("lock").iter().copied().collect();
 		let mut persist_failed = false;
-		for peer in peers {
+
+		for &peer in &touched_peers {
 			let open_user_channel_ids: HashSet<u128> = self
 				.channel_manager
 				.list_channels_with_counterparty(&peer)
 				.into_iter()
 				.map(|channel| channel.user_channel_id)
 				.collect();
-			let buys = lsps2_service_handler.buys_awaiting_channel(&peer);
-			let mut still_deferred = false;
-			for buy in buys {
+			for buy in lsps2_service_handler.buys_awaiting_channel(&peer) {
 				if open_user_channel_ids.contains(&buy.user_channel_id) {
 					continue;
 				}
@@ -1599,53 +1835,301 @@ where
 					{
 						Ok(()) | Err(LSPS2ServiceError::InvalidState(_)) => {},
 						Err(LSPS2ServiceError::PersistenceFailed(_)) => {
-							still_deferred = true;
 							persist_failed = true;
 						},
 					}
-				} else {
-					still_deferred = true;
 				}
 			}
-			if !still_deferred {
-				self.deferred_peers.lock().expect("lock").remove(&peer);
-			}
 		}
-		if persist_failed {
-			self.schedule_expiry_persist_retry();
-		} else {
-			*self.expiry_retry_at.lock().expect("lock") = None;
-		}
-		let pending_splices = lsps2_service_handler.pending_splices(None);
-		let active_unnegotiated: HashSet<u128> = pending_splices
-			.iter()
-			.filter(|ps| !ps.negotiated)
-			.map(|ps| ps.user_splice_id)
-			.collect();
-		self.expiry_canceled_splices
-			.lock()
-			.expect("lock")
-			.retain(|id| active_unnegotiated.contains(id));
-		for ps in pending_splices {
+
+		self.prune_expiry_canceled_splices();
+		for ps in lsps2_service_handler.pending_splices(None) {
 			if !ps.negotiated && now >= ps.valid_until.0 {
 				let first_cancel =
 					self.expiry_canceled_splices.lock().expect("lock").insert(ps.user_splice_id);
 				if first_cancel {
-					if let Err(e) = self.channel_manager.cancel_funding_contributed_for(
+					// Retain ps.user_splice_id on every outcome so next_valid_until_deadline never
+					// spins; prune_expiry_canceled_splices clears it once the splice exits PendingSplice.
+					match self.channel_manager.cancel_funding_contributed_for_checked(
 						&ps.channel_id,
 						&ps.counterparty_node_id,
 						ps.user_splice_id,
 					) {
-						log_debug!(
-							self.logger,
-							"Did not cancel expired LSPS2 splice {} on channel {}: {:?}",
-							ps.user_splice_id,
-							ps.channel_id,
-							e,
-						);
+						Ok(CancelFundingOutcome::Canceled) => {},
+						Ok(CancelFundingOutcome::AlreadySigned) => {
+							log_info!(
+								self.logger,
+								"Expired LSPS2 splice {} (buy {}) on channel {} with {} is already signed",
+								ps.user_splice_id,
+								ps.user_channel_id,
+								ps.channel_id,
+								ps.counterparty_node_id,
+							);
+							self.buy_reservations
+								.lock()
+								.expect("lock")
+								.mark_splice_signed_by_splice_id(ps.user_splice_id, now_mono);
+						},
+						Ok(CancelFundingOutcome::NotFound) => {
+							log_debug!(
+								self.logger,
+								"Expired LSPS2 splice {} (buy {}) on channel {} with {} not found in ChannelManager",
+								ps.user_splice_id,
+								ps.user_channel_id,
+								ps.channel_id,
+								ps.counterparty_node_id,
+							);
+							self.buy_reservations
+								.lock()
+								.expect("lock")
+								.clear_wait_for_deadline(ps.user_channel_id);
+						},
+						Err(e) => {
+							log_debug!(
+								self.logger,
+								"Did not cancel expired LSPS2 splice {} on channel {}: {:?}",
+								ps.user_splice_id,
+								ps.channel_id,
+								e,
+							);
+							self.buy_reservations
+								.lock()
+								.expect("lock")
+								.clear_wait_for_deadline(ps.user_channel_id);
+						},
 					}
 				}
 			}
+		}
+
+		let skip_splices = self.canceled_or_pin_released_splices();
+		let expired_wait = self
+			.buy_reservations
+			.lock()
+			.expect("lock")
+			.expired_wait_for_reservations(now_mono, &skip_splices);
+		let service_config = self.lsps2_service.as_ref().map(|s| s.service_config.clone());
+		for entry in expired_wait {
+			let peer = entry.counterparty_node_id;
+			let buy_id = entry.user_channel_id;
+			// Re-check deadline and stage after any prior .await.
+			if !self
+				.buy_reservations
+				.lock()
+				.expect("lock")
+				.matches_expired_wait_for(buy_id, entry.stage, Instant::now())
+			{
+				continue;
+			}
+			touched_peers.insert(peer);
+			match entry.stage {
+				ExpiredWaitForStage::SpliceFunding { user_splice_id } => {
+					let pending = lsps2_service_handler.pending_splices(Some(&peer));
+					let Some(ps) = pending
+						.into_iter()
+						.find(|ps| !ps.negotiated && ps.user_splice_id == user_splice_id)
+					else {
+						log_debug!(
+							self.logger,
+							"Timed-out LSPS2 splice {} (buy {}) with {} absent from pending_splices; clearing deadline",
+							user_splice_id,
+							buy_id,
+							peer,
+						);
+						self.buy_reservations.lock().expect("lock").clear_wait_for_deadline(buy_id);
+						continue;
+					};
+					let channels = self.channel_manager.list_channels_with_counterparty(&peer);
+					let waiting_on_client_splice = channels
+						.iter()
+						.find(|ch| ch.channel_id == ps.channel_id)
+						.is_some_and(|ch| client_channel(ch).has_negotiated_splice);
+					if waiting_on_client_splice {
+						self.pin_released_splices.lock().expect("lock").insert(user_splice_id);
+					} else {
+						self.expiry_canceled_splices.lock().expect("lock").insert(user_splice_id);
+					}
+					match self.channel_manager.cancel_funding_contributed_for_checked(
+						&ps.channel_id,
+						&peer,
+						user_splice_id,
+					) {
+						Ok(CancelFundingOutcome::Canceled) => {
+							if waiting_on_client_splice {
+								log_info!(
+									self.logger,
+									"Releasing soft pin for timed-out LSPS2 splice {} (buy {}) on channel {} while client splice awaits confirmation",
+									user_splice_id,
+									buy_id,
+									ps.channel_id,
+								);
+							} else {
+								log_info!(
+									self.logger,
+									"Canceling timed-out LSPS2 splice {} (buy {}) on channel {} with {}",
+									user_splice_id,
+									buy_id,
+									ps.channel_id,
+									peer,
+								);
+							}
+						},
+						Ok(CancelFundingOutcome::AlreadySigned) => {
+							log_info!(
+								self.logger,
+								"Timed-out LSPS2 splice {} (buy {}) on channel {} with {} is already signed",
+								user_splice_id,
+								buy_id,
+								ps.channel_id,
+								peer,
+							);
+							self.pin_released_splices.lock().expect("lock").remove(&user_splice_id);
+							self.expiry_canceled_splices
+								.lock()
+								.expect("lock")
+								.remove(&user_splice_id);
+							self.buy_reservations
+								.lock()
+								.expect("lock")
+								.mark_splice_signed_by_splice_id(user_splice_id, now_mono);
+						},
+						Ok(CancelFundingOutcome::NotFound) => {
+							log_debug!(
+								self.logger,
+								"Timed-out LSPS2 splice {} (buy {}) on channel {} with {} not found in ChannelManager",
+								user_splice_id,
+								buy_id,
+								ps.channel_id,
+								peer,
+							);
+							self.pin_released_splices.lock().expect("lock").remove(&user_splice_id);
+							self.expiry_canceled_splices
+								.lock()
+								.expect("lock")
+								.remove(&user_splice_id);
+							self.buy_reservations
+								.lock()
+								.expect("lock")
+								.clear_wait_for_deadline(buy_id);
+						},
+						Err(e) => {
+							log_debug!(
+								self.logger,
+								"Did not cancel timed-out LSPS2 splice {} (buy {}) on channel {}: {:?}",
+								user_splice_id,
+								buy_id,
+								ps.channel_id,
+								e,
+							);
+							self.pin_released_splices.lock().expect("lock").remove(&user_splice_id);
+							self.expiry_canceled_splices
+								.lock()
+								.expect("lock")
+								.remove(&user_splice_id);
+							self.buy_reservations
+								.lock()
+								.expect("lock")
+								.clear_wait_for_deadline(buy_id);
+						},
+					}
+				},
+				ExpiredWaitForStage::OpenFunding { opening_channel_id } => {
+					self.handle_expired_open_buy(
+						&peer,
+						buy_id,
+						true,
+						opening_channel_id,
+						&mut persist_failed,
+					)
+					.await;
+				},
+				ExpiredWaitForStage::PaidInFlight => {
+					let channels = self.channel_manager.list_channels_with_counterparty(&peer);
+					if channels.iter().any(|ch| ch.user_channel_id == buy_id) {
+						self.handle_expired_open_buy(
+							&peer,
+							buy_id,
+							false,
+							None,
+							&mut persist_failed,
+						)
+						.await;
+					} else {
+						let waiting_on_client_splice = service_config.as_ref().is_some_and(|cfg| {
+							self.is_waiting_on_client_splice(&peer, buy_id, &channels, cfg)
+						});
+						if waiting_on_client_splice {
+							log_info!(
+								self.logger,
+								"Releasing soft pin for timed-out LSPS2 buy {} of {} while client splice awaits confirmation",
+								buy_id,
+								peer,
+							);
+							self.pin_released_awaiting_splice_lock
+								.lock()
+								.expect("lock")
+								.insert(buy_id, peer);
+							self.buy_reservations.lock().expect("lock").release(buy_id);
+						} else {
+							let past_valid_until = lsps2_service_handler
+								.buys_awaiting_channel(&peer)
+								.into_iter()
+								.any(|b| b.user_channel_id == buy_id && now >= b.valid_until.0);
+							if past_valid_until {
+								continue;
+							}
+							log_info!(
+								self.logger,
+								"Failing timed-out LSPS2 buy {} of {} back with TemporaryChannelFailure",
+								buy_id,
+								peer,
+							);
+							if matches!(
+								self.fail_channel_open_with_reason(
+									&peer,
+									buy_id,
+									InterceptedHTLCFailureReason::TemporaryChannelFailure,
+								)
+								.await,
+								Err(LSPS2ServiceError::PersistenceFailed(_))
+							) {
+								persist_failed = true;
+							}
+						}
+					}
+				},
+			}
+		}
+
+		let skip_splices = self.canceled_or_pin_released_splices();
+		for peer in touched_peers {
+			let open_user_channel_ids: HashSet<u128> = self
+				.channel_manager
+				.list_channels_with_counterparty(&peer)
+				.into_iter()
+				.map(|channel| channel.user_channel_id)
+				.collect();
+			let has_wait_deadline = self
+				.buy_reservations
+				.lock()
+				.expect("lock")
+				.has_pending_wait_for_deadline_for_peer(&peer, &skip_splices);
+			let still_deferred = has_wait_deadline
+				|| lsps2_service_handler
+					.buys_awaiting_channel(&peer)
+					.into_iter()
+					.any(|buy| !open_user_channel_ids.contains(&buy.user_channel_id));
+			if still_deferred {
+				self.deferred_peers.lock().expect("lock").insert(peer);
+			} else {
+				self.deferred_peers.lock().expect("lock").remove(&peer);
+			}
+		}
+
+		if persist_failed {
+			self.schedule_expiry_persist_retry();
+		} else {
+			*self.expiry_retry_at.lock().expect("lock") = None;
 		}
 	}
 
@@ -1678,10 +2162,17 @@ where
 			.into_iter()
 			.map(|channel| channel.user_channel_id)
 			.collect();
-		let has_deferred = lsps2_service_handler
-			.buys_awaiting_channel(counterparty_node_id)
-			.into_iter()
-			.any(|buy| !open_user_channel_ids.contains(&buy.user_channel_id));
+		let skip_splices = self.canceled_or_pin_released_splices();
+		let has_wait_deadline = self
+			.buy_reservations
+			.lock()
+			.expect("lock")
+			.has_pending_wait_for_deadline_for_peer(counterparty_node_id, &skip_splices);
+		let has_deferred = has_wait_deadline
+			|| lsps2_service_handler
+				.buys_awaiting_channel(counterparty_node_id)
+				.into_iter()
+				.any(|buy| !open_user_channel_ids.contains(&buy.user_channel_id));
 		if has_deferred {
 			self.deferred_peers.lock().expect("lock").insert(*counterparty_node_id);
 		} else {
@@ -1738,7 +2229,11 @@ where
 				// client to reconnect, as a deferred buy does.
 				self.fail_channel_open(their_network_key, buy.user_channel_id).await;
 			} else {
-				// Served again once the client reconnects.
+				// Served again once the client reconnects, bounded by MAX_WAIT_FOR_PIN_HOLD.
+				self.buy_reservations.lock().expect("lock").set_wait_for_deadline_if_absent(
+					buy.user_channel_id,
+					Instant::now() + MAX_WAIT_FOR_PIN_HOLD,
+				);
 				log_debug!(
 					self.logger,
 					"Deferring LSPS2 buy {} until {} reconnects",
@@ -1757,6 +2252,37 @@ where
 			buy.amt_to_forward_msat,
 			&client_channels,
 		);
+		let pin_released_waiting = self
+			.pin_released_awaiting_splice_lock
+			.lock()
+			.expect("lock")
+			.contains_key(&buy.user_channel_id);
+		if pin_released_waiting {
+			let target_has_negotiated_splice = match plan {
+				JitLiquidityPlan::Splice(ch_id) | JitLiquidityPlan::WaitFor(ch_id) => {
+					client_channels
+						.iter()
+						.find(|c| c.channel_id == ch_id)
+						.is_some_and(|c| c.has_negotiated_splice)
+				},
+				JitLiquidityPlan::Open
+				| JitLiquidityPlan::OpenBeside(_)
+				| JitLiquidityPlan::FailBack(_) => false,
+			};
+			if target_has_negotiated_splice {
+				log_debug!(
+					self.logger,
+					"Skipping re-pin for LSPS2 buy {} of {} while client splice awaits confirmation",
+					buy.user_channel_id,
+					their_network_key,
+				);
+				return;
+			}
+			self.pin_released_awaiting_splice_lock
+				.lock()
+				.expect("lock")
+				.remove(&buy.user_channel_id);
+		}
 		log_debug!(
 			self.logger,
 			"Providing LSPS2 liquidity for buy {} of {}: {:?}",
@@ -1866,7 +2392,12 @@ where
 			},
 			// Served again on that channel's `ChannelReady`, or once an HTLC to the client settles or
 			// fails back.
-			JitLiquidityPlan::WaitFor(_) => {},
+			JitLiquidityPlan::WaitFor(_) => {
+				self.buy_reservations.lock().expect("lock").set_wait_for_deadline_if_absent(
+					buy.user_channel_id,
+					Instant::now() + MAX_WAIT_FOR_PIN_HOLD,
+				);
+			},
 		}
 	}
 
@@ -2022,10 +2553,14 @@ where
 
 		match result {
 			Ok(temp_channel_id) => {
-				self.buy_reservations
-					.lock()
-					.expect("lock")
-					.set_opening_channel_id(user_channel_id, temp_channel_id);
+				{
+					let mut buy_res = self.buy_reservations.lock().expect("lock");
+					buy_res.set_opening_channel_id(user_channel_id, temp_channel_id);
+					buy_res.set_wait_for_deadline_if_absent(
+						user_channel_id,
+						Instant::now() + MAX_WAIT_FOR_PIN_HOLD,
+					);
+				}
 				if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler()
 				{
 					if let Err(e) = lsps2_service_handler
@@ -2083,6 +2618,10 @@ where
 			.await
 		{
 			// The buy stays listed, to be served once the channel is free.
+			self.buy_reservations.lock().expect("lock").set_wait_for_deadline_if_absent(
+				buy.user_channel_id,
+				Instant::now() + MAX_WAIT_FOR_PIN_HOLD,
+			);
 			log_info!(
 				self.logger,
 				"Deferring LSPS2 buy {} as channel {} can't be spliced for it yet: {:?}",
@@ -2124,6 +2663,10 @@ where
 				// A buy left bound is not served again, so only an unbound one can wait.
 				if unbound {
 					// Served again on the pending splice's `ChannelReady` or failure.
+					self.buy_reservations.lock().expect("lock").set_wait_for_deadline_if_absent(
+						buy.user_channel_id,
+						Instant::now() + MAX_WAIT_FOR_PIN_HOLD,
+					);
 					log_info!(
 						self.logger,
 						"Deferring LSPS2 buy {} as channel {} took another splice first: {}",
@@ -2175,6 +2718,10 @@ where
 			self.buy_reservations.lock().expect("lock").release(buy.user_channel_id);
 			return;
 		}
+		self.buy_reservations.lock().expect("lock").set_wait_for_deadline_if_absent(
+			buy.user_channel_id,
+			Instant::now() + MAX_WAIT_FOR_PIN_HOLD,
+		);
 		log_info!(
 			self.logger,
 			"Splicing {}sats into channel {} for LSPS2 buy {} (splice_id {})",
@@ -2726,9 +3273,52 @@ enum SpliceFailureAction {
 	Fail(InterceptedHTLCFailureReason),
 }
 
-fn splice_failure_action(reason: &NegotiationFailureReason, expired: bool) -> SpliceFailureAction {
+fn waiting_on_client_splice_for_channels(
+	existing_client_buys: LSPS2ExistingClientBuys, client_trusts_lsp: bool,
+	client_supports_splicing: Option<bool>, amt_to_forward_msat: u64,
+	client_channels: &[ClientChannel],
+) -> bool {
+	if existing_client_buys == LSPS2ExistingClientBuys::Open {
+		return false;
+	}
+	if let Some(supports_splicing) = client_supports_splicing {
+		match plan_jit_liquidity(
+			supports_splicing,
+			client_trusts_lsp,
+			existing_client_buys,
+			amt_to_forward_msat,
+			client_channels,
+		) {
+			JitLiquidityPlan::Splice(ch_id) | JitLiquidityPlan::WaitFor(ch_id) => client_channels
+				.iter()
+				.find(|c| c.channel_id == ch_id)
+				.is_some_and(|c| c.has_negotiated_splice),
+			JitLiquidityPlan::Open
+			| JitLiquidityPlan::OpenBeside(_)
+			| JitLiquidityPlan::FailBack(_) => false,
+		}
+	} else {
+		let mut any = false;
+		for c in client_channels.iter().filter(|c| {
+			c.state != ClientChannelState::ShuttingDown && c.outbound_splice_min_depth_is_zero
+		}) {
+			any = true;
+			if !c.has_negotiated_splice {
+				return false;
+			}
+		}
+		any
+	}
+}
+
+fn splice_failure_action(
+	reason: &NegotiationFailureReason, expired: bool, pin_released: bool,
+) -> SpliceFailureAction {
 	if expired {
 		return SpliceFailureAction::Fail(InterceptedHTLCFailureReason::UnknownNextPeer);
+	}
+	if pin_released && matches!(reason, NegotiationFailureReason::LocallyCanceled) {
+		return SpliceFailureAction::Abandon;
 	}
 	match reason {
 		NegotiationFailureReason::CannotInitiateRbf | NegotiationFailureReason::FeeRateTooLow => {
@@ -3260,24 +3850,28 @@ mod tests {
 	#[test]
 	fn splice_failure_action_maps_expiry_and_rbf_conflicts() {
 		assert_eq!(
-			splice_failure_action(&NegotiationFailureReason::CannotInitiateRbf, false),
+			splice_failure_action(&NegotiationFailureReason::CannotInitiateRbf, false, false),
 			SpliceFailureAction::Abandon
 		);
 		assert_eq!(
-			splice_failure_action(&NegotiationFailureReason::FeeRateTooLow, false),
+			splice_failure_action(&NegotiationFailureReason::FeeRateTooLow, false, false),
 			SpliceFailureAction::Abandon
 		);
 		assert_eq!(
-			splice_failure_action(&NegotiationFailureReason::LocallyCanceled, false),
+			splice_failure_action(&NegotiationFailureReason::LocallyCanceled, false, false),
 			SpliceFailureAction::Fail(InterceptedHTLCFailureReason::TemporaryChannelFailure)
+		);
+		assert_eq!(
+			splice_failure_action(&NegotiationFailureReason::LocallyCanceled, false, true),
+			SpliceFailureAction::Abandon
 		);
 		// Expired buys fail permanently with `UnknownNextPeer` regardless of the failure reason.
 		assert_eq!(
-			splice_failure_action(&NegotiationFailureReason::CannotInitiateRbf, true),
+			splice_failure_action(&NegotiationFailureReason::CannotInitiateRbf, true, false),
 			SpliceFailureAction::Fail(InterceptedHTLCFailureReason::UnknownNextPeer)
 		);
 		assert_eq!(
-			splice_failure_action(&NegotiationFailureReason::LocallyCanceled, true),
+			splice_failure_action(&NegotiationFailureReason::LocallyCanceled, true, true),
 			SpliceFailureAction::Fail(InterceptedHTLCFailureReason::UnknownNextPeer)
 		);
 	}
@@ -3430,5 +4024,65 @@ mod tests {
 			),
 			configured
 		);
+	}
+
+	#[test]
+	fn waiting_on_client_splice_tracks_online_plan_and_offline_channels() {
+		let mut negotiated = usable(1, 200_000);
+		negotiated.has_negotiated_splice = true;
+		let idle = usable(2, 100_000);
+		let mut non_zero_depth = usable(3, 200_000);
+		non_zero_depth.outbound_splice_min_depth_is_zero = false;
+		non_zero_depth.has_negotiated_splice = true;
+
+		assert!(waiting_on_client_splice_for_channels(
+			LSPS2ExistingClientBuys::SpliceOrOpen,
+			false,
+			Some(true),
+			AMOUNT_MSAT,
+			&[negotiated],
+		));
+		assert!(!waiting_on_client_splice_for_channels(
+			LSPS2ExistingClientBuys::SpliceOrOpen,
+			false,
+			Some(true),
+			AMOUNT_MSAT,
+			&[negotiated, idle],
+		));
+		assert!(!waiting_on_client_splice_for_channels(
+			LSPS2ExistingClientBuys::Open,
+			false,
+			Some(true),
+			AMOUNT_MSAT,
+			&[negotiated],
+		));
+		assert!(!waiting_on_client_splice_for_channels(
+			LSPS2ExistingClientBuys::SpliceOrOpen,
+			false,
+			Some(false),
+			AMOUNT_MSAT,
+			&[negotiated],
+		));
+		assert!(waiting_on_client_splice_for_channels(
+			LSPS2ExistingClientBuys::SpliceOrOpen,
+			false,
+			None,
+			AMOUNT_MSAT,
+			&[negotiated],
+		));
+		assert!(!waiting_on_client_splice_for_channels(
+			LSPS2ExistingClientBuys::SpliceOrOpen,
+			false,
+			None,
+			AMOUNT_MSAT,
+			&[negotiated, idle],
+		));
+		assert!(!waiting_on_client_splice_for_channels(
+			LSPS2ExistingClientBuys::SpliceOrOpen,
+			false,
+			None,
+			AMOUNT_MSAT,
+			&[non_zero_depth],
+		));
 	}
 }

@@ -451,6 +451,8 @@ where
 				deferred_peers: Mutex::new(HashSet::new()),
 				expiry_retry_at: Mutex::new(None),
 				expiry_canceled_splices: Mutex::new(HashSet::new()),
+				pin_released_splices: Mutex::new(HashSet::new()),
+				pin_released_awaiting_splice_lock: Mutex::new(HashMap::new()),
 			}),
 			pending_lsps0_discovery: Mutex::new(HashMap::new()),
 			discovery_done_tx,

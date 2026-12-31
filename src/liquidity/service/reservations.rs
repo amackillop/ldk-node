@@ -16,6 +16,20 @@ use crate::fee_estimator::MAX_FEERATE_SATS_PER_KW;
 use crate::liquidity::service::lsps2::{jit_liquidity_sats, JitLiquidityPlan};
 use crate::wallet::FundingCoinsSummary;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExpiredWaitForStage {
+	SpliceFunding { user_splice_id: u128 },
+	OpenFunding { opening_channel_id: Option<ChannelId> },
+	PaidInFlight,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExpiredWaitForReservation {
+	pub(crate) user_channel_id: u128,
+	pub(crate) counterparty_node_id: PublicKey,
+	pub(crate) stage: ExpiredWaitForStage,
+}
+
 pub(crate) const DEFAULT_BUY_RESERVATION_TTL: Duration = Duration::from_secs(600);
 pub(crate) const MAX_WAIT_FOR_PIN_HOLD: Duration = Duration::from_secs(120);
 pub(crate) const DEFAULT_MAX_ACTIVE_RESERVATIONS_PER_ESTABLISHED_PEER: usize = 3;
@@ -412,6 +426,179 @@ impl BuyReservations {
 		} else {
 			false
 		}
+	}
+
+	pub(crate) fn clear_wait_for_deadline(&mut self, user_channel_id: u128) -> bool {
+		if let Some(r) = self.by_buy.get_mut(&user_channel_id) {
+			r.wait_for_deadline = None;
+			true
+		} else {
+			false
+		}
+	}
+
+	pub(crate) fn matches_expired_wait_for(
+		&self, user_channel_id: u128, expected_stage: ExpiredWaitForStage, now: Instant,
+	) -> bool {
+		let Some(r) = self.by_buy.get(&user_channel_id) else {
+			return false;
+		};
+		if !r.wait_for_deadline.is_some_and(|deadline| now >= deadline) {
+			return false;
+		}
+		match (&r.stage, expected_stage) {
+			(
+				ReservationStage::Funding { user_splice_id: Some(sid), .. },
+				ExpiredWaitForStage::SpliceFunding { user_splice_id },
+			) => *sid == user_splice_id,
+			(
+				ReservationStage::Funding { user_splice_id: None, .. },
+				ExpiredWaitForStage::OpenFunding { .. },
+			) => true,
+			(
+				ReservationStage::PaidInFlight | ReservationStage::Unpaid { .. },
+				ExpiredWaitForStage::PaidInFlight,
+			) => true,
+			_ => false,
+		}
+	}
+
+	/// Handles `UnfundedCloseOutcome::AlreadyFunded`: preserves `Funding` until `ChannelPending`
+	/// while clearing its deadline, and releases any non-`Funding` entry immediately.
+	pub(crate) fn handle_already_funded_open(&mut self, user_channel_id: u128) {
+		if self.by_buy.get(&user_channel_id).is_some_and(|r| r.is_funding()) {
+			self.clear_wait_for_deadline(user_channel_id);
+		} else {
+			self.release(user_channel_id);
+		}
+	}
+
+	/// Resets `wait_for_deadline` on `peer`'s splice `PaidInFlight` and unsigned splice `Funding`
+	/// entries on `handle_channel_ready`.
+	pub(crate) fn refresh_splice_deadlines_for_peer(
+		&mut self, peer: &PublicKey, deadline: Instant,
+	) {
+		for r in self.by_buy.values_mut() {
+			if &r.counterparty_node_id != peer {
+				continue;
+			}
+			let is_refreshable_splice = match &r.stage {
+				ReservationStage::PaidInFlight => r.kind == BuyFundingKind::Splice,
+				ReservationStage::Funding { user_splice_id: Some(_), .. } => {
+					r.splice_signed_at.is_none()
+				},
+				ReservationStage::Unpaid { .. }
+				| ReservationStage::Funding { user_splice_id: None, .. } => false,
+			};
+			if is_refreshable_splice {
+				r.wait_for_deadline = Some(deadline);
+			}
+		}
+	}
+
+	/// Overwrites `splice_signed_at` and clears `wait_for_deadline` on the peer's splice `Funding`
+	/// reservation overlapping `signed_inputs` right after `funding_transaction_signed` succeeds.
+	pub(crate) fn mark_splice_signed(
+		&mut self, counterparty_node_id: &PublicKey, signed_inputs: &[OutPoint], now: Instant,
+	) -> bool {
+		if signed_inputs.is_empty() {
+			return false;
+		}
+		let mut matched = false;
+		for r in self.by_buy.values_mut() {
+			if &r.counterparty_node_id != counterparty_node_id {
+				continue;
+			}
+			if let ReservationStage::Funding { inputs, user_splice_id: Some(_), .. } = &r.stage {
+				if inputs.iter().any(|op| signed_inputs.contains(op)) {
+					r.splice_signed_at = Some(now);
+					r.wait_for_deadline = None;
+					matched = true;
+				}
+			}
+		}
+		matched
+	}
+
+	/// Race fallback when `cancel_funding_contributed_for_checked` reports `AlreadySigned`.
+	pub(crate) fn mark_splice_signed_by_splice_id(
+		&mut self, user_splice_id: u128, now: Instant,
+	) -> bool {
+		let Some(buy_id) = self.buy_id_for_splice(user_splice_id) else {
+			return false;
+		};
+		if let Some(r) = self.by_buy.get_mut(&buy_id) {
+			r.splice_signed_at.get_or_insert(now);
+			r.wait_for_deadline = None;
+			true
+		} else {
+			false
+		}
+	}
+
+	pub(crate) fn pending_wait_for_deadlines(&self, skip_splices: &HashSet<u128>) -> Vec<Instant> {
+		self.by_buy
+			.values()
+			.filter_map(|r| {
+				let deadline = r.wait_for_deadline?;
+				if let ReservationStage::Funding { user_splice_id: Some(sid), .. } = &r.stage {
+					if skip_splices.contains(sid) {
+						return None;
+					}
+				}
+				Some(deadline)
+			})
+			.collect()
+	}
+
+	pub(crate) fn has_pending_wait_for_deadline_for_peer(
+		&self, peer: &PublicKey, skip_splices: &HashSet<u128>,
+	) -> bool {
+		self.by_buy.values().any(|r| {
+			if &r.counterparty_node_id != peer || r.wait_for_deadline.is_none() {
+				return false;
+			}
+			if let ReservationStage::Funding { user_splice_id: Some(sid), .. } = &r.stage {
+				if skip_splices.contains(sid) {
+					return false;
+				}
+			}
+			true
+		})
+	}
+
+	pub(crate) fn expired_wait_for_reservations(
+		&self, now: Instant, skip_splices: &HashSet<u128>,
+	) -> Vec<ExpiredWaitForReservation> {
+		let mut expired = Vec::new();
+		for r in self.by_buy.values() {
+			let Some(deadline) = r.wait_for_deadline else {
+				continue;
+			};
+			if now < deadline {
+				continue;
+			}
+			let stage = match &r.stage {
+				ReservationStage::Funding { user_splice_id: Some(sid), .. } => {
+					if skip_splices.contains(sid) {
+						continue;
+					}
+					ExpiredWaitForStage::SpliceFunding { user_splice_id: *sid }
+				},
+				ReservationStage::Funding { user_splice_id: None, .. } => {
+					ExpiredWaitForStage::OpenFunding { opening_channel_id: r.opening_channel_id }
+				},
+				ReservationStage::PaidInFlight | ReservationStage::Unpaid { .. } => {
+					ExpiredWaitForStage::PaidInFlight
+				},
+			};
+			expired.push(ExpiredWaitForReservation {
+				user_channel_id: r.user_channel_id,
+				counterparty_node_id: r.counterparty_node_id,
+				stage,
+			});
+		}
+		expired
 	}
 
 	pub(crate) fn transition_to_funding(&mut self, tx: FundingTransition) {
@@ -2823,5 +3010,133 @@ mod tests {
 			res_sib.admit_buy(ctx_sib, open_req(2, test_peer(2), 80_000, false)).result,
 			Err(BuyAdmissionRejection::InsufficientSpendableReserve)
 		);
+	}
+
+	#[test]
+	fn splice_deadlines_signing_age_and_expiry_queries() {
+		let now = Instant::now();
+		let earlier = now - Duration::from_secs(30);
+		let past = now - Duration::from_secs(5);
+		let future = now + Duration::from_secs(60);
+		let refreshed = now + MAX_WAIT_FOR_PIN_HOLD;
+		let peer_a = test_peer(1);
+		let peer_b = test_peer(2);
+		let op1 = coin(1, 500_000).outpoint;
+		let op2 = coin(2, 400_000).outpoint;
+		let op3 = coin(3, 300_000).outpoint;
+
+		let mut res = BuyReservations::new();
+		let snap = snapshot_of(
+			vec![
+				coin(1, 500_000),
+				coin(2, 400_000),
+				coin(3, 300_000),
+				coin(4, 200_000),
+				coin(5, 200_000),
+			],
+			0,
+		);
+		let live = HashSet::from([1u128, 2, 3, 4, 5]);
+		let locked_ops = HashSet::from([op1, op2, op3]);
+		let empty_ops = HashSet::new();
+		let policy = AdmissionPolicy { require_token: true, ..AdmissionPolicy::default() };
+		let ctx = ctx_for(&snap, now, &live, 0, &locked_ops, &empty_ops, policy);
+
+		assert!(res
+			.promote_or_insert_paid(ctx, splice_req(1, peer_a, 100_000, false))
+			.result
+			.is_ok());
+		assert!(res.set_wait_for_deadline_if_absent(1, past));
+		res.transition_to_funding(FundingTransition {
+			user_channel_id: 2,
+			counterparty_node_id: peer_a,
+			kind: BuyFundingKind::Splice,
+			jit_sats: 100_000,
+			buffered_fee_rate_sat_per_kwu: 375,
+			is_unestablished: false,
+			inputs: vec![op1],
+			inputs_sats: 500_000,
+			user_splice_id: Some(20),
+			opening_channel_id: None,
+		});
+		assert!(res.set_wait_for_deadline_if_absent(2, past));
+		res.transition_to_funding(FundingTransition {
+			user_channel_id: 3,
+			counterparty_node_id: peer_a,
+			kind: BuyFundingKind::Splice,
+			jit_sats: 100_000,
+			buffered_fee_rate_sat_per_kwu: 375,
+			is_unestablished: false,
+			inputs: vec![op2],
+			inputs_sats: 400_000,
+			user_splice_id: Some(30),
+			opening_channel_id: None,
+		});
+		assert!(res.set_wait_for_deadline_if_absent(3, past));
+		assert!(res.mark_splice_signed_by_splice_id(30, earlier));
+		assert_eq!(res.get(3).unwrap().splice_signed_at, Some(earlier));
+		assert_eq!(res.get(3).unwrap().wait_for_deadline, None);
+		assert!(!res.mark_splice_signed(&peer_a, &[], now));
+		assert!(!res.mark_splice_signed(&peer_b, &[op2], now));
+		assert!(res.mark_splice_signed(&peer_a, &[op2], now));
+		assert_eq!(res.get(3).unwrap().splice_signed_at, Some(now));
+		assert!(res.mark_splice_signed_by_splice_id(30, refreshed));
+		assert_eq!(res.get(3).unwrap().splice_signed_at, Some(now));
+
+		res.transition_to_funding(FundingTransition {
+			user_channel_id: 4,
+			counterparty_node_id: peer_a,
+			kind: BuyFundingKind::Open { additional_anchor_reserve_sats: 25_000 },
+			jit_sats: 100_000,
+			buffered_fee_rate_sat_per_kwu: 375,
+			is_unestablished: false,
+			inputs: vec![op3],
+			inputs_sats: 300_000,
+			user_splice_id: None,
+			opening_channel_id: Some(ChannelId([4; 32])),
+		});
+		assert!(res.set_wait_for_deadline_if_absent(4, future));
+		assert!(res
+			.promote_or_insert_paid(ctx, splice_req(5, peer_b, 50_000, false))
+			.result
+			.is_ok());
+		assert!(res.set_wait_for_deadline_if_absent(5, past));
+
+		let skip = HashSet::from([20u128]);
+		let expired_skip = res.expired_wait_for_reservations(now, &skip);
+		let expired_ids: HashSet<u128> = expired_skip.iter().map(|e| e.user_channel_id).collect();
+		assert_eq!(expired_ids, HashSet::from([1u128, 5]));
+		assert!(res.has_pending_wait_for_deadline_for_peer(&peer_a, &skip));
+		assert_eq!(res.pending_wait_for_deadlines(&skip).len(), 3);
+
+		res.refresh_splice_deadlines_for_peer(&peer_a, refreshed);
+		assert_eq!(res.get(1).unwrap().wait_for_deadline, Some(refreshed));
+		assert_eq!(res.get(2).unwrap().wait_for_deadline, Some(refreshed));
+		assert_eq!(res.get(3).unwrap().wait_for_deadline, None);
+		assert_eq!(res.get(4).unwrap().wait_for_deadline, Some(future));
+		assert_eq!(res.get(5).unwrap().wait_for_deadline, Some(past));
+
+		assert!(res.matches_expired_wait_for(5, ExpiredWaitForStage::PaidInFlight, now));
+		assert!(!res.matches_expired_wait_for(
+			5,
+			ExpiredWaitForStage::SpliceFunding { user_splice_id: 99 },
+			now
+		));
+		assert!(res.clear_wait_for_deadline(5));
+		assert!(!res.matches_expired_wait_for(5, ExpiredWaitForStage::PaidInFlight, now));
+		assert!(!res.has_pending_wait_for_deadline_for_peer(&peer_b, &HashSet::new()));
+
+		res.handle_already_funded_open(4);
+		assert!(res.get(4).unwrap().is_funding());
+		assert_eq!(res.get(4).unwrap().wait_for_deadline, None);
+		res.handle_already_funded_open(1);
+		assert!(res.get(1).is_none());
+
+		assert!(res.admit_buy(ctx, splice_req(6, peer_b, 50_000, false)).result.is_ok());
+		assert!(res.set_wait_for_deadline_if_absent(6, past));
+		let unpaid_expired = res.expired_wait_for_reservations(now, &HashSet::new());
+		assert_eq!(unpaid_expired.len(), 1);
+		assert_eq!(unpaid_expired[0].user_channel_id, 6);
+		assert_eq!(unpaid_expired[0].stage, ExpiredWaitForStage::PaidInFlight);
 	}
 }

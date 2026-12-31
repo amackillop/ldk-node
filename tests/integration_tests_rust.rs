@@ -13551,6 +13551,22 @@ async fn assert_spliced_buys_paid(
 }
 
 #[cfg(feature = "chain-bitcoind")]
+async fn fund_confirmed_utxo(
+	bitcoind: &BitcoinD, electrsd: &ElectrsD, node: &Node, amount_sat: u64,
+) {
+	let addr = node.onchain_payment().new_address().unwrap();
+	distribute_funds_unconfirmed(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![addr],
+		Amount::from_sat(amount_sat),
+	)
+	.await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	node.sync_wallets().unwrap();
+}
+
+#[cfg(feature = "chain-bitcoind")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn lsps2_service_splices_concurrent_buys_of_a_client_one_at_a_time() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
@@ -13577,6 +13593,8 @@ async fn lsps2_service_splices_concurrent_buys_of_a_client_one_at_a_time() {
 		100_000_000,
 	)
 	.await;
+	fund_confirmed_utxo(&bitcoind, &electrsd, &service_node, 1_000_000).await;
+	fund_confirmed_utxo(&bitcoind, &electrsd, &service_node, 1_000_000).await;
 
 	let amounts_msat = [30_000_000, 20_000_000];
 	let payment_ids: HashSet<PaymentId> = amounts_msat
@@ -13633,6 +13651,7 @@ async fn lsps2_service_serves_a_buy_after_the_operators_pending_splice() {
 		100_000_000,
 	)
 	.await;
+	fund_confirmed_utxo(&bitcoind, &electrsd, &service_node, 1_000_000).await;
 
 	let user_channel_id = service_node
 		.list_channels()
@@ -13695,6 +13714,8 @@ async fn lsps2_service_keeps_a_buy_for_an_offline_client_until_it_reconnects() {
 		100_000_000,
 	)
 	.await;
+
+	fund_confirmed_utxo(&bitcoind, &electrsd, &service_node, 1_000_000).await;
 
 	// The buy waits for the operator's splice.
 	let existing_channel = service_node
@@ -13813,6 +13834,7 @@ async fn lsps2_service_splices_a_buy_made_while_the_jit_channel_is_pending() {
 		Some(Arc::clone(&service_logs)),
 	)
 	.await;
+	fund_confirmed_utxo(&bitcoind, &electrsd, &service_node, 1_000_000).await;
 
 	let opening_amount_msat = 100_000_000;
 	let opening_payment_id = pay_jit_invoice(&client_node, &payer_node, opening_amount_msat);
@@ -14993,6 +15015,8 @@ async fn lsps2_service_fails_deferred_buy_past_valid_until_with_unknown_next_pee
 	)
 	.await;
 
+	fund_confirmed_utxo(&bitcoind, &electrsd, &service_node, 1_000_000).await;
+
 	// Defer a second buy behind an operator splice, then stop the service and shorten the
 	// persisted `valid_until` timestamps to expire in 2 seconds.
 	let user_channel_id = service_node
@@ -15109,6 +15133,8 @@ async fn lsps2_service_expires_channel_less_deferred_buy_after_restart() {
 		100_000_000,
 	)
 	.await;
+
+	fund_confirmed_utxo(&bitcoind, &electrsd, &service_node, 1_000_000).await;
 
 	// Defer a second buy behind an operator splice.
 	let client_node_id = client_node.node_id();
@@ -15248,6 +15274,8 @@ async fn lsps2_service_retries_expired_buy_after_persistence_failure() {
 		100_000_000,
 	)
 	.await;
+
+	fund_confirmed_utxo(&bitcoind, &electrsd, &service_node, 1_000_000).await;
 
 	let user_channel_id = service_node
 		.list_channels()
@@ -17190,6 +17218,218 @@ async fn lsps2_service_crash_after_channel_pending_skips_listed_channel_on_resta
 
 	restarted.stop().unwrap();
 	client_2.stop().unwrap();
+	payer_node.stop().unwrap();
+}
+
+#[cfg(feature = "chain-bitcoind")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps2_service_expires_persistent_offline_buy_at_120s() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
+	let service_logs = Arc::new(CollectingLogWriter::new());
+	let (service_node, client_node, payer_node) = setup_lsps2_nodes_with(
+		&bitcoind,
+		&electrsd,
+		service_store,
+		10_000_000,
+		false,
+		Lsps2Channels::Spliceable,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
+		Some(Arc::clone(&service_logs)),
+	)
+	.await;
+	open_first_confirmed_jit_channel(
+		&bitcoind,
+		&electrsd,
+		&service_node,
+		&client_node,
+		&payer_node,
+		100_000_000,
+	)
+	.await;
+
+	fund_confirmed_utxo(&bitcoind, &electrsd, &service_node, 1_000_000).await;
+
+	let existing_channel = service_node
+		.list_channels()
+		.into_iter()
+		.find(|channel| channel.counterparty.node_id == client_node.node_id())
+		.unwrap();
+	let user_channel_id = existing_channel.user_channel_id;
+	service_node
+		.splice_in(&user_channel_id, client_node.node_id(), 200_000, None, None, UserSpliceId(0))
+		.unwrap();
+	expect_splice_negotiated_event!(service_node, client_node.node_id());
+
+	let _payer_payment_id = pay_jit_invoice(&client_node, &payer_node, 30_000_000);
+	assert_logged(&service_logs, "already has a negotiated splice or local splice contribution")
+		.await;
+
+	client_node.stop().unwrap();
+	tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), async {
+		while service_node
+			.list_peers()
+			.iter()
+			.any(|p| p.node_id == client_node.node_id() && p.is_connected)
+		{
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+	})
+	.await
+	.expect("the service should notice the client disconnecting");
+
+	service_node.force_close_channel(&user_channel_id, client_node.node_id(), None).unwrap();
+	events_until(&service_node, |e| matches!(e, Event::ChannelClosed { .. })).await;
+	assert_logged(&service_logs, "reconnects").await;
+
+	tokio::time::timeout(Duration::from_secs(150), async {
+		loop {
+			if matches!(payer_node.next_event_async().await, Event::PaymentFailed { .. }) {
+				payer_node.event_handled().unwrap();
+				break;
+			}
+			payer_node.event_handled().unwrap();
+		}
+	})
+	.await
+	.expect("persistent offline buy should fail back after 120 s");
+	assert!(service_logs.contains("Failing timed-out LSPS2 buy"));
+
+	service_node.stop().unwrap();
+	payer_node.stop().unwrap();
+}
+
+#[cfg(feature = "chain-bitcoind")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps2_service_releases_pin_at_120s_during_client_splice_and_completes_on_lock() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
+	let service_config = random_config();
+	let service_logs = Arc::new(CollectingLogWriter::new());
+	let service_node = build_lsps2_service_node(
+		&bitcoind,
+		&electrsd,
+		&service_config,
+		service_store,
+		Lsps2Channels::Spliceable,
+		LSPS2ExistingClientBuys::SpliceOrOpen,
+		Some(Arc::clone(&service_logs)),
+	);
+
+	let client_store = ContendedStore::new(Some(("channel_tx_facts", None)));
+	let service_addr = service_node.listening_addresses().unwrap().first().unwrap().clone();
+	let mut client_config = random_config();
+	client_config.node_config.anchor_channels_config.enable_zero_fee_commitments = true;
+	setup_builder!(client_builder, client_config.node_config);
+	configure_chain_source(
+		&Lsps2Channels::Spliceable.chain_source(&bitcoind, &electrsd),
+		&mut client_builder,
+		&client_config,
+	);
+	client_builder.add_liquidity_source(service_node.node_id(), service_addr, None, false);
+	let client_node = client_builder
+		.build_with_store(client_config.node_entropy.into(), client_store.clone())
+		.unwrap();
+	client_node.start().unwrap();
+
+	let payer_config = random_config();
+	setup_builder!(payer_builder, payer_config.node_config);
+	configure_chain_source(&TestChainSource::Esplora(&electrsd), &mut payer_builder, &payer_config);
+	let payer_node = payer_builder.build(payer_config.node_entropy.into()).unwrap();
+	payer_node.start().unwrap();
+
+	premine_blocks(&bitcoind.client, &electrsd.client).await;
+	for node in [&service_node, &client_node, &payer_node] {
+		let addr = node.onchain_payment().new_address().unwrap();
+		distribute_funds_unconfirmed(
+			&bitcoind.client,
+			&electrsd.client,
+			vec![addr],
+			Amount::from_sat(10_000_000),
+		)
+		.await;
+	}
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	service_node.sync_wallets().unwrap();
+	client_node.sync_wallets().unwrap();
+	payer_node.sync_wallets().unwrap();
+
+	open_channel(&payer_node, &service_node, 5_000_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	service_node.sync_wallets().unwrap();
+	payer_node.sync_wallets().unwrap();
+	expect_channel_ready_event!(payer_node, service_node.node_id());
+	expect_channel_ready_event!(service_node, payer_node.node_id());
+
+	open_first_confirmed_jit_channel(
+		&bitcoind,
+		&electrsd,
+		&service_node,
+		&client_node,
+		&payer_node,
+		100_000_000,
+	)
+	.await;
+
+	let desc = Bolt11InvoiceDescription::Direct(
+		Description::new(String::from("client-splice-120s")).unwrap(),
+	);
+	let jit_invoice = client_node
+		.bolt11_payment()
+		.receive_via_jit_channel(30_000_000, &desc.into(), 1024)
+		.unwrap();
+
+	let client_user_channel_id = client_node.list_channels().first().unwrap().user_channel_id;
+	let hold_client = Arc::clone(&client_store.serializer).write_owned().await;
+	client_node
+		.splice_in(
+			&client_user_channel_id,
+			service_node.node_id(),
+			200_000,
+			None,
+			None,
+			UserSpliceId(0),
+		)
+		.unwrap();
+	client_store.wait_for_serialized_write().await;
+
+	let payer_payment_id = payer_node.bolt11_payment().send(&jit_invoice, None).unwrap();
+	assert_logged(&service_logs, "Splicing ").await;
+
+	drop(hold_client);
+	let client_splice_txo = expect_splice_negotiated_event!(client_node, service_node.node_id());
+	wait_for_tx(&electrsd.client, client_splice_txo.txid).await;
+
+	assert!(client_node.bolt11_payment().lsps2_offers().unwrap().is_empty());
+
+	tokio::time::timeout(Duration::from_secs(150), async {
+		loop {
+			if !client_node.bolt11_payment().lsps2_offers().unwrap().is_empty() {
+				break;
+			}
+			tokio::time::sleep(Duration::from_secs(2)).await;
+		}
+	})
+	.await
+	.expect("soft pin should release at 120 s while client splice awaits confirmation");
+	assert!(service_logs.contains("Releasing soft pin for timed-out LSPS2 splice"));
+	assert!(payer_node.next_event().is_none(), "HTLC must remain held during pin release");
+
+	confirm_and_sync(&bitcoind, &electrsd, &[&service_node, &client_node]).await;
+	let events = events_until(&service_node, |e| matches!(e, Event::SpliceNegotiated { .. })).await;
+	let buy_splice_txid = negotiated_splice_txid(&events);
+	assert_ne!(buy_splice_txid, client_splice_txo.txid);
+	wait_for_tx(&electrsd.client, buy_splice_txid).await;
+
+	confirm_and_sync(&bitcoind, &electrsd, &[&service_node, &client_node]).await;
+	expect_channel_ready_event!(service_node, client_node.node_id());
+	expect_event!(service_node, PaymentForwarded);
+	let _ = events_until(&client_node, |e| matches!(e, Event::PaymentReceived { .. })).await;
+	expect_payment_successful_event!(payer_node, payer_payment_id, None);
+	assert_eq!(client_node.list_channels().len(), 1);
+
+	service_node.stop().unwrap();
+	client_node.stop().unwrap();
 	payer_node.stop().unwrap();
 }
 

@@ -2004,18 +2004,24 @@ where
 								channel_value_satoshis,
 							);
 						}
-						self.channel_manager
-							.force_close_broadcasting_latest_txn(
-								&temporary_channel_id,
-								&counterparty_node_id,
-								"Failed to create funding transaction".to_string(),
-							)
-							.unwrap_or_else(|e| {
-								log_error!(self.logger, "Failed to force close channel after funding generation failed: {:?}", e);
-								debug_assert!(false,
+						match self.channel_manager.force_close_broadcasting_latest_txn(
+							&temporary_channel_id,
+							&counterparty_node_id,
+							"Failed to create funding transaction".to_string(),
+						) {
+							Ok(()) | Err(APIError::ChannelUnavailable { .. }) => {},
+							Err(e) => {
+								log_error!(
+									self.logger,
+									"Failed to force close channel after funding generation failed: {:?}",
+									e
+								);
+								debug_assert!(
+									false,
 									"Failed to force close channel after funding generation failed"
 								);
-							});
+							},
+						}
 					},
 				}
 			},
@@ -4265,6 +4271,9 @@ where
 							partially_signed_tx,
 						) {
 							Ok(()) => {
+								self.liquidity_source
+									.lsps2_service()
+									.mark_splice_signed(&counterparty_node_id, &signed_inputs);
 								log_info!(
 								self.logger,
 								"Signed funding transaction for channel {} with counterparty {}",
@@ -5531,6 +5540,203 @@ pub(crate) mod tests {
 		);
 		assert_eq!(seeded.wait_for_deadline, None);
 		assert_eq!(seeded.splice_signed_at, Some(now));
+	}
+
+	#[test]
+	fn lsps2_service_b2c_deadlines_live_expiry_and_signing_age() {
+		use std::time::{Duration, Instant};
+
+		use bitcoin::hashes::Hash;
+		use bitcoin::secp256k1::{Secp256k1, SecretKey};
+		use bitcoin::{OutPoint, Txid};
+		use lightning::events::NegotiationFailureReason;
+		use lightning::ln::types::ChannelId;
+
+		use crate::liquidity::service::reservations::{BuyFundingKind, FundingTransition};
+		use crate::liquidity::LSPS2ServiceConfig;
+
+		let mut builder = NodeBuilder::from_config(Config::default());
+		builder.set_log_facade_logger();
+		builder.enable_liquidity_provider(LSPS2ServiceConfig {
+			require_token: None,
+			advertise_service: false,
+			channel_opening_fee_ppm: 10_000,
+			channel_over_provisioning_ppm: 0,
+			min_channel_opening_fee_msat: 0,
+			min_channel_lifetime: 100,
+			max_client_to_self_delay: 1000,
+			min_payment_size_msat: 10_000_000,
+			max_payment_size_msat: 400_000_000,
+			client_trusts_lsp: false,
+			disable_client_reserve: false,
+			inbound_splice_min_depth: 1,
+			contribute_only_to_own_splices: true,
+			existing_client_buys: crate::liquidity::LSPS2ExistingClientBuys::SpliceOrOpen,
+		});
+		#[cfg(not(feature = "uniffi"))]
+		let entropy = NodeEntropy::from_seed_bytes([45; 64]);
+		#[cfg(feature = "uniffi")]
+		let entropy = NodeEntropy::from_seed_bytes(vec![45; 64]).unwrap();
+		let node = builder.build_with_store(entropy, InMemoryStore::new()).unwrap();
+		let lsps2 = node.liquidity_source.lsps2_service();
+		let buy_res = node.wallet.buy_reservations();
+
+		let secp = Secp256k1::new();
+		let peer = PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[9u8; 32]).unwrap());
+		let op1 = OutPoint::new(Txid::from_byte_array([11; 32]), 0);
+		let op2 = OutPoint::new(Txid::from_byte_array([12; 32]), 0);
+		let now = Instant::now();
+		let past = now - Duration::from_secs(5);
+
+		buy_res.lock().unwrap().transition_to_funding(FundingTransition {
+			user_channel_id: 1001,
+			counterparty_node_id: peer,
+			kind: BuyFundingKind::Splice,
+			jit_sats: 100_000,
+			buffered_fee_rate_sat_per_kwu: 375,
+			is_unestablished: false,
+			inputs: vec![op1],
+			inputs_sats: 300_000,
+			user_splice_id: Some(2001),
+			opening_channel_id: None,
+		});
+		buy_res.lock().unwrap().set_wait_for_deadline_if_absent(1001, past);
+		assert_eq!(lsps2.next_valid_until_deadline(), Some(Duration::ZERO));
+		node.runtime.block_on(lsps2.fail_expired_buys());
+		assert_eq!(buy_res.lock().unwrap().get(1001).unwrap().wait_for_deadline, None);
+		assert_eq!(lsps2.next_valid_until_deadline(), None);
+
+		buy_res
+			.lock()
+			.unwrap()
+			.set_wait_for_deadline_if_absent(1001, now + Duration::from_secs(60));
+		let earlier = now - Duration::from_secs(20);
+		assert!(buy_res.lock().unwrap().mark_splice_signed_by_splice_id(2001, earlier));
+		assert_eq!(buy_res.lock().unwrap().get(1001).unwrap().splice_signed_at, Some(earlier));
+		assert_eq!(buy_res.lock().unwrap().get(1001).unwrap().wait_for_deadline, None);
+		lsps2.mark_splice_signed(&peer, &[op1]);
+		let stamped = buy_res.lock().unwrap().get(1001).unwrap().splice_signed_at.unwrap();
+		assert!(stamped > earlier);
+		buy_res.lock().unwrap().release(1001);
+
+		buy_res.lock().unwrap().transition_to_funding(FundingTransition {
+			user_channel_id: 1002,
+			counterparty_node_id: peer,
+			kind: BuyFundingKind::Splice,
+			jit_sats: 100_000,
+			buffered_fee_rate_sat_per_kwu: 375,
+			is_unestablished: false,
+			inputs: vec![op2],
+			inputs_sats: 300_000,
+			user_splice_id: Some(2002),
+			opening_channel_id: None,
+		});
+		lsps2.pin_released_splices.lock().unwrap().insert(2002);
+		node.runtime
+			.block_on(lsps2.handle_splice_negotiation_failed(
+				&peer,
+				&ChannelId::from_bytes([0x22; 32]),
+				&NegotiationFailureReason::LocallyCanceled,
+				Some(2002),
+			))
+			.unwrap();
+		assert!(buy_res.lock().unwrap().get(1002).is_none());
+		assert!(!lsps2.pin_released_splices.lock().unwrap().contains(&2002));
+		assert_eq!(lsps2.pin_released_awaiting_splice_lock.lock().unwrap().get(&1002), Some(&peer));
+
+		buy_res.lock().unwrap().transition_to_funding(FundingTransition {
+			user_channel_id: 1003,
+			counterparty_node_id: peer,
+			kind: BuyFundingKind::Splice,
+			jit_sats: 100_000,
+			buffered_fee_rate_sat_per_kwu: 375,
+			is_unestablished: false,
+			inputs: vec![op2],
+			inputs_sats: 300_000,
+			user_splice_id: Some(2003),
+			opening_channel_id: None,
+		});
+		buy_res.lock().unwrap().set_wait_for_deadline_if_absent(1003, past);
+		node.runtime
+			.block_on(lsps2.handle_channel_ready(
+				1003,
+				&ChannelId::from_bytes([0x22; 32]),
+				&peer,
+				None,
+			))
+			.unwrap();
+		assert!(lsps2.pin_released_awaiting_splice_lock.lock().unwrap().is_empty());
+		let refreshed = buy_res.lock().unwrap().get(1003).unwrap().wait_for_deadline.unwrap();
+		assert!(refreshed > now + Duration::from_secs(60));
+		buy_res.lock().unwrap().release(1003);
+
+		buy_res.lock().unwrap().transition_to_funding(FundingTransition {
+			user_channel_id: 1004,
+			counterparty_node_id: peer,
+			kind: BuyFundingKind::Open { additional_anchor_reserve_sats: 25_000 },
+			jit_sats: 100_000,
+			buffered_fee_rate_sat_per_kwu: 375,
+			is_unestablished: false,
+			inputs: vec![op1],
+			inputs_sats: 300_000,
+			user_splice_id: None,
+			opening_channel_id: Some(ChannelId::from_bytes([0x44; 32])),
+		});
+		buy_res.lock().unwrap().set_wait_for_deadline_if_absent(1004, past);
+		node.runtime.block_on(lsps2.fail_expired_buys());
+		assert!(buy_res.lock().unwrap().get(1004).is_none());
+		assert_eq!(lsps2.next_valid_until_deadline(), None);
+
+		lightning::ln::msgs::BaseMessageHandler::peer_connected(
+			node.channel_manager.as_ref(),
+			peer,
+			&lightning::ln::msgs::Init {
+				features: lightning::ln::msgs::BaseMessageHandler::provided_init_features(
+					node.channel_manager.as_ref(),
+					peer,
+				),
+				networks: None,
+				remote_network_address: None,
+			},
+			false,
+		)
+		.unwrap();
+		let stalled_temp_id =
+			node.channel_manager.create_channel(peer, 100_000, 0, 1006, None, None).unwrap();
+		assert_eq!(node.channel_manager.list_channels_with_counterparty(&peer).len(), 1);
+		buy_res.lock().unwrap().transition_to_funding(FundingTransition {
+			user_channel_id: 1006,
+			counterparty_node_id: peer,
+			kind: BuyFundingKind::Open { additional_anchor_reserve_sats: 25_000 },
+			jit_sats: 100_000,
+			buffered_fee_rate_sat_per_kwu: 375,
+			is_unestablished: false,
+			inputs: vec![op1],
+			inputs_sats: 300_000,
+			user_splice_id: None,
+			opening_channel_id: Some(stalled_temp_id),
+		});
+		buy_res.lock().unwrap().set_wait_for_deadline_if_absent(1006, past);
+		node.runtime.block_on(lsps2.fail_expired_buys());
+		assert!(node.channel_manager.list_channels_with_counterparty(&peer).is_empty());
+		assert!(buy_res.lock().unwrap().get(1006).is_none());
+		assert_eq!(lsps2.next_valid_until_deadline(), None);
+
+		let event_handler = event_handler_for(&node);
+		let res = node.runtime.block_on(event_handler.handle_event(
+			LdkEvent::FundingGenerationReady {
+				temporary_channel_id: ChannelId::from_bytes([0x55; 32]),
+				counterparty_node_id: peer,
+				channel_value_satoshis: 100_000,
+				output_script: bitcoin::ScriptBuf::new(),
+				user_channel_id: 1005,
+			},
+		));
+		assert!(res.is_ok());
+
+		assert!(lsps2.pin_released_splices.lock().unwrap().is_empty());
+		assert!(lsps2.pin_released_awaiting_splice_lock.lock().unwrap().is_empty());
+		assert!(lsps2.expiry_canceled_splices.lock().unwrap().is_empty());
 	}
 
 	#[test]
